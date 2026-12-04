@@ -641,27 +641,21 @@ class batPipe:
     def lc_tstart(self):
         """Return the light curve extraction start time in Swift MET seconds.
 
-        Accounts for ``timezero`` and half a bin width so that the first bin
-        centre aligns with ``lc_t1t2[0]``.
-
         Returns:
             Absolute start time in seconds (MET).
         """
 
-        return self.lc_t1t2[0] + self.timezero + self.lc_binsize / 2
+        return self.lc_t1t2[0] + self.timezero
 
     @property
     def lc_tstop(self):
         """Return the light curve extraction stop time in Swift MET seconds.
 
-        Accounts for ``timezero`` and half a bin width so that the last bin
-        centre aligns with ``lc_t1t2[1]``.
-
         Returns:
             Absolute stop time in seconds (MET).
         """
 
-        return self.lc_t1t2[1] + self.timezero + self.lc_binsize / 2
+        return self.lc_t1t2[1] + self.timezero
 
     @property
     def lc_ebin(self):
@@ -703,22 +697,26 @@ class batPipe:
 
         self._batbinevt_curve(std=std)
 
-        lc_hdu = fits.open(self.lcfile)
-        self.lc_time = np.array(lc_hdu['RATE'].data['TIME'], dtype=float) - self.timezero
-        self.lc_net_rate = np.array(lc_hdu['RATE'].data['RATE'], dtype=float)
-        self.lc_net_rate_err = np.array(lc_hdu['RATE'].data['ERROR'], dtype=float)
-        self.ngoodpix = lc_hdu['RATE'].header['NGOODPIX']
-        lc_hdu.close()
+        with fits.open(self.lcfile) as lc_hdu:
+            rate_hdu = lc_hdu['RATE']
+            raw_time = np.array(rate_hdu.data['TIME'], dtype=float) - self.timezero
+            self.lc_net_rate = np.array(rate_hdu.data['RATE'], dtype=float)
+            self.lc_net_rate_err = np.array(rate_hdu.data['ERROR'], dtype=float)
+            self.ngoodpix = rate_hdu.header['NGOODPIX']
+            timepixr = float(rate_hdu.header.get('TIMEPIXR', 0.0))
+            timedel = float(rate_hdu.header.get('TIMEDEL', self.lc_binsize))
 
-        lbins, rbins = self.lc_time - self.lc_binsize / 2, self.lc_time + self.lc_binsize / 2
+        # Reconstruct true bin edges from FITS TIMEPIXR (0 = left edge, 0.5 = center)
+        # while keeping lc_time at bin centers for downstream consumers.
+        lbins = raw_time - timepixr * timedel
+        rbins = lbins + timedel
+        self.lc_time = 0.5 * (lbins + rbins)
         self.lc_bin_list = np.vstack((lbins, rbins)).T
-        self.lc_bins = np.append(
-            self.lc_time - self.lc_binsize / 2, self.lc_time[-1] + self.lc_binsize / 2
-        )
+        self.lc_bins = np.append(lbins, rbins[-1])
 
         self.lc_net_crate = np.cumsum(self.lc_net_rate)
-        self.lc_net_cts = self.lc_net_rate * self.lc_binsize
-        self.lc_net_cts_err = self.lc_net_rate_err * self.lc_binsize
+        self.lc_net_cts = self.lc_net_rate * timedel
+        self.lc_net_cts_err = self.lc_net_rate_err * timedel
 
     @property
     def gs_p0(self):
