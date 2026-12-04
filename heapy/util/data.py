@@ -616,22 +616,29 @@ def find_peak(dt, mode='unbinned', ts=None, edges=None, counts=None, intervals=N
             pairs = normalize_time_intervals(intervals)
             tol = 1e-9 * max(1.0, abs(float(dt)))
             # An optimal [a, b] inside [t1, t2] can always be shifted left until either b hits
-            # a photon in [t1 + dt, t2] or a hits t1 (giving b = t1 + dt).
-            candidate_groups = []
+            # a photon in [t1 + dt, t2] or a hits t1 (giving [t1, min(t1 + dt, t2)]). Store
+            # explicit (start, stop) pairs so float rounding on (t1 + dt) - dt never drops t1.
+            start_groups = []
+            stop_groups = []
             for t1, t2 in pairs:
                 if t2 - t1 < dt - tol:
                     continue
-                candidate_groups.append(np.array([t1 + dt], dtype=float))
-                in_range = (photon_times >= t1 + dt - tol) & (photon_times <= t2 + tol)
+                start_groups.append(np.array([t1], dtype=float))
+                stop_groups.append(np.array([min(t1 + dt, t2)], dtype=float))
+                in_range = (photon_times >= t1 + dt - tol) & (photon_times <= t2)
                 if np.any(in_range):
-                    candidate_groups.append(photon_times[in_range])
-            if not candidate_groups:
+                    stops = photon_times[in_range]
+                    start_groups.append(np.maximum(t1, stops - dt))
+                    stop_groups.append(stops)
+            if not start_groups:
                 raise ValueError(f'no candidate window fits within intervals {pairs}')
-            candidate_stops = np.concatenate(candidate_groups)
+            candidate_starts = np.concatenate(start_groups)
+            candidate_stops = np.concatenate(stop_groups)
             right_index = np.searchsorted(photon_times, candidate_stops, side='right')
-            left_index = np.searchsorted(photon_times, candidate_stops - dt, side='left')
+            left_index = np.searchsorted(photon_times, candidate_starts, side='left')
             counts_in_window = right_index - left_index
             peak_index = int(np.argmax(counts_in_window))
+            window_start = float(candidate_starts[peak_index])
             window_stop = float(candidate_stops[peak_index])
             peak_counts = int(counts_in_window[peak_index])
         else:
@@ -639,9 +646,10 @@ def find_peak(dt, mode='unbinned', ts=None, edges=None, counts=None, intervals=N
             counts_in_window = np.arange(photon_times.size) - window_start_index + 1
             peak_index = int(np.argmax(counts_in_window))
             window_stop = float(photon_times[peak_index])
+            window_start = window_stop - dt
             peak_counts = int(counts_in_window[peak_index])
 
-        return window_stop - dt, window_stop, peak_counts, peak_counts / dt
+        return window_start, window_stop, peak_counts, peak_counts / dt
 
     if mode == 'binned':
         if edges is None or counts is None:
