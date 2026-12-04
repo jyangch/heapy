@@ -496,7 +496,73 @@ def multi_rebin(
     return new_bins, new_cts_list, new_cts_err_list, new_bcts_list, new_bcts_err_list
 
 
-def find_peak(dt, mode='unbinned', ts=None, edges=None, counts=None):
+def normalize_time_intervals(intervals):
+    """Validate and normalize one or more ``(t_start, t_stop)`` intervals.
+
+    Args:
+        intervals: A single ``(t_start, t_stop)`` pair or a non-empty sequence
+            of pairs defining allowed time intervals in seconds.
+
+    Returns:
+        List of validated ``(float, float)`` ``(t_start, t_stop)`` tuples.
+
+    Raises:
+        ValueError: If ``intervals`` has an invalid shape, is empty, or
+            contains non-finite or non-increasing bounds.
+    """
+
+    arr = np.asarray(intervals, dtype=float)
+    if arr.ndim == 1:
+        if arr.size != 2:
+            raise ValueError(f'expected a (t_start, t_stop) pair, got length {arr.size}')
+        pairs = [(float(arr[0]), float(arr[1]))]
+    elif arr.ndim == 2 and arr.shape[1] == 2 and arr.shape[0] >= 1:
+        pairs = [(float(row[0]), float(row[1])) for row in arr]
+    else:
+        raise ValueError(
+            'intervals must be a (t_start, t_stop) pair or a non-empty sequence of pairs'
+        )
+
+    for t1, t2 in pairs:
+        if not (np.isfinite(t1) and np.isfinite(t2)) or t1 >= t2:
+            raise ValueError(
+                f'each interval must satisfy finite t_start < t_stop, got ({t1}, {t2})'
+            )
+
+    return pairs
+
+
+def get_valid_window_mask(window_starts, window_stops, intervals, tol=0.0):
+    """Return a boolean mask of candidate windows fully contained in any interval.
+
+    Args:
+        window_starts: 1-D array of candidate window start times.
+        window_stops: 1-D array of candidate window stop times matching
+            ``window_starts``.
+        intervals: A ``(t_start, t_stop)`` pair or sequence of pairs.
+        tol: Non-negative floating-point boundary tolerance in seconds.
+
+    Returns:
+        Boolean array with the same shape as ``window_starts`` marking windows
+        fully contained inside at least one interval.
+
+    Raises:
+        ValueError: If ``intervals`` is invalid or no candidate window fits
+            inside any interval.
+    """
+
+    pairs = normalize_time_intervals(intervals)
+    valid = np.zeros(window_starts.shape, dtype=bool)
+    for t1, t2 in pairs:
+        valid |= (window_starts >= t1 - tol) & (window_stops <= t2 + tol)
+
+    if not np.any(valid):
+        raise ValueError(f'no candidate window fits within intervals {pairs}')
+
+    return valid
+
+
+def find_peak(dt, mode='unbinned', ts=None, edges=None, counts=None, intervals=None):
     """Find the ``dt``-second window with the largest counts in a light curve.
 
     A fixed-width window of duration ``dt`` is slid along the time axis and the
@@ -522,6 +588,9 @@ def find_peak(dt, mode='unbinned', ts=None, edges=None, counts=None):
         ts: Photon arrival times for ``mode='unbinned'``.  Sorted internally.
         edges: Bin edges (length ``N+1``) for ``mode='binned'``.
         counts: Counts per bin (length ``N``) for ``mode='binned'``.
+        intervals: Optional ``(t_start, t_stop)`` pair or sequence of pairs
+            restricting candidate windows so the entire ``dt`` window lies
+            inside at least one interval.
 
     Returns:
         A tuple ``(t_start, t_stop, peak_counts, peak_rate)`` describing the
@@ -531,8 +600,9 @@ def find_peak(dt, mode='unbinned', ts=None, edges=None, counts=None):
 
     Raises:
         ValueError: If ``mode`` is unknown, required inputs are missing or
-            empty, the binned ``edges``/``counts`` lengths are inconsistent, or
-            the binned edges are not equal width.
+            empty, the binned ``edges``/``counts`` lengths are inconsistent,
+            the binned edges are not equal width, or ``intervals`` is invalid
+            or contains no candidate window.
     """
 
     if mode == 'unbinned':
@@ -542,11 +612,34 @@ def find_peak(dt, mode='unbinned', ts=None, edges=None, counts=None):
         if photon_times.size == 0:
             raise ValueError('ts is empty')
 
-        window_start_index = np.searchsorted(photon_times, photon_times - dt, side='left')
-        counts_in_window = np.arange(photon_times.size) - window_start_index + 1
-        peak_index = int(np.argmax(counts_in_window))
-        window_stop = float(photon_times[peak_index])
-        peak_counts = int(counts_in_window[peak_index])
+        if intervals is not None:
+            pairs = normalize_time_intervals(intervals)
+            tol = 1e-9 * max(1.0, abs(float(dt)))
+            # An optimal [a, b] inside [t1, t2] can always be shifted left until either b hits
+            # a photon in [t1 + dt, t2] or a hits t1 (giving b = t1 + dt).
+            candidate_groups = []
+            for t1, t2 in pairs:
+                if t2 - t1 < dt - tol:
+                    continue
+                candidate_groups.append(np.array([t1 + dt], dtype=float))
+                in_range = (photon_times >= t1 + dt - tol) & (photon_times <= t2 + tol)
+                if np.any(in_range):
+                    candidate_groups.append(photon_times[in_range])
+            if not candidate_groups:
+                raise ValueError(f'no candidate window fits within intervals {pairs}')
+            candidate_stops = np.concatenate(candidate_groups)
+            right_index = np.searchsorted(photon_times, candidate_stops, side='right')
+            left_index = np.searchsorted(photon_times, candidate_stops - dt, side='left')
+            counts_in_window = right_index - left_index
+            peak_index = int(np.argmax(counts_in_window))
+            window_stop = float(candidate_stops[peak_index])
+            peak_counts = int(counts_in_window[peak_index])
+        else:
+            window_start_index = np.searchsorted(photon_times, photon_times - dt, side='left')
+            counts_in_window = np.arange(photon_times.size) - window_start_index + 1
+            peak_index = int(np.argmax(counts_in_window))
+            window_stop = float(photon_times[peak_index])
+            peak_counts = int(counts_in_window[peak_index])
 
         return window_stop - dt, window_stop, peak_counts, peak_counts / dt
 
@@ -586,7 +679,17 @@ def find_peak(dt, mode='unbinned', ts=None, edges=None, counts=None):
         counts_in_window = (
             cumulative_counts[bins_per_window:] - cumulative_counts[:-bins_per_window]
         )
-        peak_index = int(np.argmax(counts_in_window))
+        if intervals is not None:
+            valid = get_valid_window_mask(
+                bin_edges[:-bins_per_window],
+                bin_edges[bins_per_window:],
+                intervals,
+                tol=1e-6 * bin_width,
+            )
+            valid_indices = np.flatnonzero(valid)
+            peak_index = int(valid_indices[np.argmax(counts_in_window[valid_indices])])
+        else:
+            peak_index = int(np.argmax(counts_in_window))
         peak_counts = counts_in_window[peak_index].item()
         window_start = float(bin_edges[peak_index])
         window_stop = float(bin_edges[peak_index + bins_per_window])
@@ -596,7 +699,7 @@ def find_peak(dt, mode='unbinned', ts=None, edges=None, counts=None):
     raise ValueError(f"unsupported mode: {mode!r}; expected 'unbinned' or 'binned'")
 
 
-def simulate_peak_rate(dt, edges, counts, bkg_counts=None, counts_err=None):
+def simulate_peak_rate(dt, edges, counts, bkg_counts=None, counts_err=None, intervals=None):
     """Bootstrap the peak rate on a window width of a binned light curve.
 
     The peak rate is the largest rolling sum of net counts over
@@ -617,6 +720,9 @@ def simulate_peak_rate(dt, edges, counts, bkg_counts=None, counts_err=None):
         bkg_counts: Background counts per bin (Poisson resampling).
         counts_err: 1-sigma errors of the net counts per bin (Gaussian
             resampling).
+        intervals: Optional ``(t_start, t_stop)`` pair or sequence of pairs
+            restricting candidate windows (both observed and resampled) so the
+            entire ``dt`` window lies inside at least one interval.
 
     Returns:
         A tuple ``(peak_rate, bias, spread)``: the peak net rate of the
@@ -628,8 +734,9 @@ def simulate_peak_rate(dt, edges, counts, bkg_counts=None, counts_err=None):
     Raises:
         ValueError: If not exactly one of ``bkg_counts`` and ``counts_err``
             is given, the ``edges``/``counts`` lengths are inconsistent, the
-            edges are not equal width, or the window is shorter than one bin
-            or longer than the light curve.
+            edges are not equal width, the window is shorter than one bin
+            or longer than the light curve, or ``intervals`` is invalid or
+            contains no candidate window.
     """
 
     if (bkg_counts is None) == (counts_err is None):
@@ -654,6 +761,17 @@ def simulate_peak_rate(dt, edges, counts, bkg_counts=None, counts_err=None):
             f'a window of {bins_per_window} bins does not fit {bin_counts.size} bins of {bin_width}s'
         )
 
+    valid_mask = (
+        get_valid_window_mask(
+            bin_edges[:-bins_per_window],
+            bin_edges[bins_per_window:],
+            intervals,
+            tol=1e-6 * bin_width,
+        )
+        if intervals is not None
+        else None
+    )
+
     # data gaps carry neither source nor background counts
     gap = ~np.isfinite(bin_counts)
     bin_counts[gap] = 0.0
@@ -675,6 +793,8 @@ def simulate_peak_rate(dt, edges, counts, bkg_counts=None, counts_err=None):
         counts_in_window = (
             cumulative_net[..., bins_per_window:] - cumulative_net[..., :-bins_per_window]
         )
+        if valid_mask is not None:
+            counts_in_window = counts_in_window[..., valid_mask]
 
         return counts_in_window.max(axis=-1) / dt
 
