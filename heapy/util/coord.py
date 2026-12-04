@@ -6,13 +6,59 @@ orbit, estimate the McIlwain L-shell, and transform directions between the
 spacecraft body frame and the GCRS sky frame using quaternion attitude data.
 """
 
+import contextlib
 import os
+import warnings
 
 from astropy import units as u
 from astropy.coordinates import GCRS, ITRS, CartesianRepresentation, EarthLocation, SkyCoord
 from astropy.time import Time
+from astropy.utils import iers
 import numpy as np
 from scipy.spatial.transform import Rotation
+
+
+def transform_earth_frame(coords, target_frame):
+    """Transform between celestial and terrestrial frames with offline IERS fallback.
+
+    Attempts ``coords.transform_to(target_frame)`` under Astropy's active IERS
+    configuration so online sessions refresh Earth orientation data normally.
+    If ``IERS_Auto`` raises a stale-prediction ``ValueError`` (for example,
+    when offline or when IERS servers are unreachable), retries temporarily
+    with ``auto_max_age=None`` using the already-loaded local IERS table so
+    global Astropy state is left unchanged.
+
+    Args:
+        coords: Astropy coordinate frame instance (such as ``GCRS`` or
+            ``ITRS``) to transform.
+        target_frame: Destination Astropy coordinate frame instance (such as
+            ``ITRS(obstime=t)`` or ``GCRS(obstime=t)``).
+
+    Returns:
+        Transformed Astropy coordinate frame instance in ``target_frame``.
+    """
+
+    try:
+        return coords.transform_to(target_frame)
+    except ValueError as exc:
+        if 'interpolating from IERS_Auto' not in str(exc):
+            raise
+
+    warnings.warn(
+        'IERS-A predictive table is stale and could not be refreshed; '
+        'falling back to local IERS data with auto_max_age=None.',
+        UserWarning,
+        stacklevel=2,
+    )
+
+    # Reuse the table already loaded during the failed attempt (cached IERS-A
+    # when available, else bundled IERS-A) so the retry makes no extra download
+    # attempts and never replaces cached data with bundled data.
+    with contextlib.ExitStack() as stack:
+        if iers.earth_orientation_table._value is None and iers.IERS_Auto.iers_table is not None:
+            stack.enter_context(iers.earth_orientation_table.set(iers.IERS_Auto.iers_table))
+        stack.enter_context(iers.conf.set_temp('auto_max_age', None))
+        return coords.transform_to(target_frame)
 
 
 def gcrs_to_itrs(scpos, utc, utc_format='isot'):
@@ -68,7 +114,7 @@ def gcrs_to_itrs(scpos, utc, utc_format='isot'):
     )
 
     coords_gcrs = GCRS(cart_gcrs, obstime=t)
-    coords_itrs = coords_gcrs.transform_to(ITRS(obstime=t))
+    coords_itrs = transform_earth_frame(coords_gcrs, ITRS(obstime=t))
 
     location = coords_itrs.earth_location
 
@@ -131,7 +177,7 @@ def itrs_to_gcrs(lla, utc, utc_format='isot'):
     )
 
     itrs_coords = loc.get_itrs(obstime=t)
-    gcrs_coords = itrs_coords.transform_to(GCRS(obstime=t))
+    gcrs_coords = transform_earth_frame(itrs_coords, GCRS(obstime=t))
 
     xyz = np.column_stack(
         (
