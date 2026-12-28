@@ -10,27 +10,50 @@ from astropy.io import fits
 from astropy.time import Time, TimeDelta
 import numpy as np
 
+# SI units: m^3 kg^-1 s^-2
+_GRAVITATIONAL_CONST = 6.67428e-11
+_EARTH_MASS_KG = 5.9722e24
+_MISSION_UTC_EPOCHS = {
+    'hxmt': '2012-01-01T00:00:00.000',
+    'fermi': '2001-01-01T00:00:00.00',
+    'gecam': '2019-01-01T00:00:00.000',
+    'ep': '2020-01-01T00:00:00.000',
+    'leia': '2021-01-01T00:00:00.000',
+}
+
+
+def _met_to_utc(met, mission):
+    """Convert mission elapsed seconds to an ISO UTC string using a UTC reference epoch."""
+
+    ref_utc = Time(_MISSION_UTC_EPOCHS[mission], format='isot', scale='utc')
+
+    return (ref_utc + TimeDelta(met, format='sec')).value
+
+
+def _utc_to_met(utc, mission, utc_format='isot'):
+    """Convert a UTC timestamp to mission elapsed seconds relative to a UTC reference epoch."""
+
+    ref_utc = Time(_MISSION_UTC_EPOCHS[mission], format='isot', scale='utc')
+    now_utc = Time(utc, format=utc_format, scale='utc')
+
+    return (now_utc - ref_utc).sec
+
 
 def hxmt_met_to_utc(met):
     """Convert HXMT Mission Elapsed Time (MET) to UTC.
 
-    The HXMT MET is defined relative to 1998-01-01T00:00:00 TT, with an
-    offset of 441763197.0 seconds applied before the conversion.  The
+    The HXMT MET epoch is 2012-01-01T00:00:00 UTC.  The
     ``hxmt_met_to_utc`` / ``hxmt_utc_to_met`` pair handles all HXMT
-    time-system bookkeeping.
+    time-system bookkeeping including leap seconds via Astropy UTC scale.
 
     Args:
-        met: float, MET in seconds since the HXMT reference epoch.
+        met: float, MET in seconds since 2012-01-01T00:00:00 UTC.
 
     Returns:
         UTC time string in ISO format (YYYY-MM-DDTHH:MM:SS).
     """
 
-    dt = TimeDelta(met + 441763197.0, format='sec')
-    ref_tt = Time('1998-01-01T00:00:00', format='isot', scale='tt')
-    now_utc = (ref_tt + dt).value
-
-    return now_utc
+    return _met_to_utc(met, 'hxmt')
 
 
 def hxmt_utc_to_met(utc, format='isot'):
@@ -41,13 +64,10 @@ def hxmt_utc_to_met(utc, format='isot'):
         format: str, ``astropy.time`` format of ``utc``. Default is ``'isot'``.
 
     Returns:
-        HXMT MET in seconds since the reference epoch.
+        HXMT MET in seconds since 2012-01-01T00:00:00 UTC.
     """
 
-    now_tt = Time(utc, scale='tt', format=format)
-    met = now_tt.cxcsec - 441763197.0
-
-    return met
+    return _utc_to_met(utc, 'hxmt', utc_format=format)
 
 
 def fermi_met_to_utc(met):
@@ -64,11 +84,7 @@ def fermi_met_to_utc(met):
         UTC time string in ISO format (YYYY-MM-DDTHH:MM:SS).
     """
 
-    dt = TimeDelta(met, format='sec')
-    ref_utc = Time('2001-01-01T00:00:00.00', scale='utc', format='isot')
-    now_utc = (ref_utc + dt).value
-
-    return now_utc
+    return _met_to_utc(met, 'fermi')
 
 
 def fermi_utc_to_met(utc, format='isot'):
@@ -82,11 +98,7 @@ def fermi_utc_to_met(utc, format='isot'):
         Fermi MET in seconds since 2001-01-01T00:00:00 UTC.
     """
 
-    ref_utc = Time('2001-01-01T00:00:00.00', scale='utc', format='isot')
-    now_utc = Time(utc, scale='utc', format=format)
-    met = (now_utc - ref_utc).sec
-
-    return met
+    return _utc_to_met(utc, 'fermi', utc_format=format)
 
 
 def fermi_utc_goback(utc, poshist_file):
@@ -107,25 +119,21 @@ def fermi_utc_goback(utc, poshist_file):
         orbital periods before ``utc``.
     """
 
-    poshist = fits.open(poshist_file)[1].data
-    nt = np.size(poshist)
+    with fits.open(poshist_file) as hdul:
+        poshist = hdul[1].data
+        n_samples = np.size(poshist)
 
-    pos = np.zeros((nt, 3), float)
-    pos[:, 0] = poshist['POS_X']
-    pos[:, 1] = poshist['POS_Y']
-    pos[:, 2] = poshist['POS_Z']
+        pos = np.zeros((n_samples, 3), float)
+        pos[:, 0] = poshist['POS_X']
+        pos[:, 1] = poshist['POS_Y']
+        pos[:, 2] = poshist['POS_Z']
 
-    G = 6.67428e-11
-    M = 5.9722e24
-    r = (np.sum(pos**2.0, 1)) ** (1 / 2.0)
-    r_avg = np.average(r)
-    r_cubed = (r_avg) ** 3.0
-    factor = r_cubed / (G * M)
-    period = 2.0 * np.pi * np.sqrt(factor)
+    orbit_radius = np.sqrt(np.sum(pos**2.0, axis=1))
+    mean_radius = np.average(orbit_radius)
+    period = 2.0 * np.pi * np.sqrt(mean_radius**3.0 / (_GRAVITATIONAL_CONST * _EARTH_MASS_KG))
 
-    utc = Time(utc, scale='utc', format='isot')
-    dt = TimeDelta(period * 30, format='sec')
-    goback_utc = (utc - dt).value
+    ref_time = Time(utc, scale='utc', format='isot')
+    goback_utc = (ref_time - TimeDelta(period * 30, format='sec')).value
 
     return goback_utc
 
@@ -133,22 +141,18 @@ def fermi_utc_goback(utc, poshist_file):
 def gecam_met_to_utc(met):
     """Convert GECAM Mission Elapsed Time (MET) to UTC.
 
-    The GECAM MET epoch is 2019-01-01T00:00:00 TT.  The
+    The GECAM MET epoch is 2019-01-01T00:00:00 UTC.  The
     ``gecam_met_to_utc`` / ``gecam_utc_to_met`` pair handles all GECAM
-    time-system bookkeeping.
+    time-system bookkeeping including leap seconds via Astropy UTC scale.
 
     Args:
-        met: float, GECAM MET in seconds since 2019-01-01T00:00:00 TT.
+        met: float, GECAM MET in seconds since 2019-01-01T00:00:00 UTC.
 
     Returns:
         UTC time string in ISO format (YYYY-MM-DDTHH:MM:SS).
     """
 
-    dt = TimeDelta(met, format='sec')
-    ref_utc = Time('2019-01-01T00:00:00.00', format='isot', scale='tt')
-    now_utc = (ref_utc + dt).value
-
-    return now_utc
+    return _met_to_utc(met, 'gecam')
 
 
 def gecam_utc_to_met(utc, format='isot'):
@@ -159,14 +163,10 @@ def gecam_utc_to_met(utc, format='isot'):
         format: str, ``astropy.time`` format of ``utc``. Default is ``'isot'``.
 
     Returns:
-        GECAM MET in seconds since 2019-01-01T00:00:00 TT.
+        GECAM MET in seconds since 2019-01-01T00:00:00 UTC.
     """
 
-    now_utc = Time(utc, scale='tt', format=format)
-    ref_utc = Time('2019-01-01T00:00:00.00', format='isot', scale='tt')
-    met = (now_utc - ref_utc).sec
-
-    return met
+    return _utc_to_met(utc, 'gecam', utc_format=format)
 
 
 def grid_met_to_utc(met):
@@ -183,34 +183,42 @@ def grid_met_to_utc(met):
         UTC time string in ISO format (YYYY-MM-DDTHH:MM:SS).
     """
 
-    now_utc = Time(met, scale='utc', format='unix').to_value('isot')
-
-    return now_utc
+    return Time(met, scale='utc', format='unix').to_value('isot')
 
 
-def grid_utc_to_met(isot, format='isot'):
+def grid_utc_to_met(utc, format='isot'):
     """Convert UTC time to GRID Mission Elapsed Time (MET).
 
     Args:
-        isot: str, UTC time string (YYYY-MM-DDTHH:MM:SS).
-        format: str, ``astropy.time`` format of ``isot``. Default is ``'isot'``.
+        utc: str, UTC time string (YYYY-MM-DDTHH:MM:SS).
+        format: str, ``astropy.time`` format of ``utc``. Default is ``'isot'``.
 
     Returns:
         GRID MET as a Unix timestamp in seconds.
     """
 
-    now_utc = Time(isot, scale='utc', format=format)
-    met = now_utc.to_value('unix')
+    return Time(utc, scale='utc', format=format).to_value('unix')
 
-    return met
+
+def ep_met_to_utc(met):
+    """Convert EP Mission Elapsed Time (MET) to UTC.
+
+    The EP MET epoch is 2020-01-01T00:00:00 UTC.  The
+    ``ep_met_to_utc`` / ``ep_utc_to_met`` pair handles all EP
+    time-system bookkeeping.
+
+    Args:
+        met: float, EP MET in seconds since 2020-01-01T00:00:00 UTC.
+
+    Returns:
+        UTC time string in ISO format (YYYY-MM-DDTHH:MM:SS).
+    """
+
+    return _met_to_utc(met, 'ep')
 
 
 def ep_utc_to_met(utc, format='isot'):
     """Convert UTC time to EP Mission Elapsed Time (MET).
-
-    The EP MET epoch is 2020-01-01T00:00:00 UTC.  The
-    ``ep_utc_to_met`` / ``ep_met_to_utc`` pair handles all EP
-    time-system bookkeeping.
 
     Args:
         utc: str, UTC time string (YYYY-MM-DDTHH:MM:SS).
@@ -220,36 +228,28 @@ def ep_utc_to_met(utc, format='isot'):
         EP MET in seconds since 2020-01-01T00:00:00 UTC.
     """
 
-    ref_utc = Time('2020-01-01T00:00:00.000', format='isot', scale='utc')
-    now_utc = Time(utc, format=format, scale='utc')
-    met = (now_utc - ref_utc).sec
-
-    return met
+    return _utc_to_met(utc, 'ep', utc_format=format)
 
 
-def ep_met_to_utc(met):
-    """Convert EP Mission Elapsed Time (MET) to UTC.
+def leia_met_to_utc(met):
+    """Convert LEIA Mission Elapsed Time (MET) to UTC.
+
+    The LEIA MET epoch is 2021-01-01T00:00:00 UTC.  The
+    ``leia_met_to_utc`` / ``leia_utc_to_met`` pair handles all LEIA
+    time-system bookkeeping.
 
     Args:
-        met: float, EP MET in seconds since 2020-01-01T00:00:00 UTC.
+        met: float, LEIA MET in seconds since 2021-01-01T00:00:00 UTC.
 
     Returns:
         UTC time string in ISO format (YYYY-MM-DDTHH:MM:SS).
     """
 
-    ref_utc = Time('2020-01-01T00:00:00.000', format='isot', scale='utc')
-    dt = TimeDelta(met, format='sec')
-    now_utc = (ref_utc + dt).value
-
-    return now_utc
+    return _met_to_utc(met, 'leia')
 
 
 def leia_utc_to_met(utc, format='isot'):
     """Convert UTC time to LEIA Mission Elapsed Time (MET).
-
-    The LEIA MET epoch is 2021-01-01T00:00:00 UTC.  The
-    ``leia_utc_to_met`` / ``leia_met_to_utc`` pair handles all LEIA
-    time-system bookkeeping.
 
     Args:
         utc: str, UTC time string (YYYY-MM-DDTHH:MM:SS).
@@ -259,40 +259,19 @@ def leia_utc_to_met(utc, format='isot'):
         LEIA MET in seconds since 2021-01-01T00:00:00 UTC.
     """
 
-    ref_utc = Time('2021-01-01T00:00:00.000', format='isot', scale='utc')
-    now_utc = Time(utc, format=format, scale='utc')
-    met = (now_utc - ref_utc).sec
-
-    return met
-
-
-def leia_met_to_utc(met):
-    """Convert LEIA Mission Elapsed Time (MET) to UTC.
-
-    Args:
-        met: float, LEIA MET in seconds since 2021-01-01T00:00:00 UTC.
-
-    Returns:
-        UTC time string in ISO format (YYYY-MM-DDTHH:MM:SS).
-    """
-
-    ref_utc = Time('2021-01-01T00:00:00.000', format='isot', scale='utc')
-    dt = TimeDelta(met, format='sec')
-    now_utc = (ref_utc + dt).value
-
-    return now_utc
+    return _utc_to_met(utc, 'leia', utc_format=format)
 
 
 def swift_met_to_utc(met, utcf):
     """Convert Swift Mission Elapsed Time (MET) to UTC.
 
-    The Swift MET epoch is 2001-01-01T00:00:00 TT.  A UTC correction factor
-    ``utcf`` (provided in the event FITS header) is added to ``met`` before
-    conversion.  The ``swift_met_to_utc`` / ``swift_utc_to_met`` pair handles
-    all Swift time-system bookkeeping.
+    Uses uniform 86400-second calendar arithmetic from 2001-01-01T00:00:00
+    (via Astropy ``scale='tt'`` without extra leap-second insertion) because
+    Swift's ``utcf`` (``UTCFINIT``) already incorporates the leap-second and
+    clock-drift offset between Swift MET and UTC.
 
     Args:
-        met: float, Swift MET in seconds since 2001-01-01T00:00:00 TT.
+        met: float, Swift MET in seconds.
         utcf: float, UTC correction factor in seconds (from the FITS header
             keyword ``UTCFINIT`` or equivalent).
 

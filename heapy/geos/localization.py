@@ -12,9 +12,10 @@ Example:
     prob = hpx.get_probability(ra, dec)
 """
 
-import contextlib
+from copy import deepcopy
 import os
 import re
+import tempfile
 
 from astropy import units as u
 from astropy.coordinates import angular_separation
@@ -23,7 +24,8 @@ import healpy as hp
 from matplotlib.figure import Figure
 import numpy as np
 
-from .skymap import gbmSkyMap
+from ..util.tools import validate_scalar
+from .detector import gbmDetector
 
 
 class HealPix:
@@ -36,8 +38,8 @@ class HealPix:
 
     Attributes:
         prob: Differential probability per pixel (normalized to sum 1).
-        sig: Cumulative credible-level array (0 = most probable pixel,
-            1 = least probable).
+        sig: Complementary cumulative credible-level array (``1 - credible_level``;
+            1 = most probable pixel, 0 = least probable).
     """
 
     def __init__(self):
@@ -72,6 +74,26 @@ class HealPix:
         """Return the solid angle of one pixel in square degrees."""
 
         return 4.0 * 180.0**2 / (np.pi * self.npix)
+
+    @staticmethod
+    def _ra_to_phi(ra):
+
+        return np.deg2rad(ra)
+
+    @staticmethod
+    def _phi_to_ra(phi):
+
+        return np.rad2deg(phi)
+
+    @staticmethod
+    def _dec_to_theta(dec):
+
+        return np.deg2rad(90.0 - dec)
+
+    @staticmethod
+    def _theta_to_dec(theta):
+
+        return np.rad2deg(np.pi / 2.0 - theta)
 
     @property
     def centroid(self):
@@ -147,6 +169,17 @@ class HealPix:
 
         return numpix * self.pixel_area
 
+    def _build_mesh_grid(self, num_phi, num_theta):
+
+        theta = np.linspace(np.pi, 0.0, num_theta)
+        phi = np.linspace(0.0, 2 * np.pi, num_phi)
+
+        phi_grid, theta_grid = np.meshgrid(phi, theta)
+
+        grid_pix = hp.ang2pix(self.nside, theta_grid, phi_grid)
+
+        return grid_pix, phi, theta
+
     def get_probability_map(
         self, numpts_ra=360, numpts_dec=180, density=True, use_significance=False
     ):
@@ -168,7 +201,7 @@ class HealPix:
             ``dec_axis`` has length ``numpts_dec`` in degrees.
         """
 
-        grid_pix, phi, theta = self._mesh_grid(numpts_ra, numpts_dec)
+        grid_pix, phi, theta = self._build_mesh_grid(numpts_ra, numpts_dec)
 
         if use_significance:
             prob_grid = self.sig[grid_pix]
@@ -178,6 +211,16 @@ class HealPix:
                 prob_grid /= self.pixel_area
 
         return prob_grid, self._phi_to_ra(phi), self._theta_to_dec(theta)
+
+    @staticmethod
+    def _extract_sig_contours(sig_grid, ra_axis, dec_axis, level):
+        """Extract contour vertex arrays at ``level`` from a precomputed ``1 - sig`` grid."""
+
+        fig = Figure()
+        ax = fig.add_subplot(111)
+        contour_set = ax.contour(ra_axis, dec_axis, sig_grid, levels=[level])
+
+        return [np.asarray(seg, dtype=float) for seg in contour_set.allsegs[0] if len(seg) > 0]
 
     def get_confidence_contours(self, level, numpts_ra=360, numpts_dec=180):
         """Return contour vertex arrays at a given credible level.
@@ -198,21 +241,12 @@ class HealPix:
             segment.  Each row contains ``[ra, dec]`` in degrees.
         """
 
-        grid_pix, phi, theta = self._mesh_grid(numpts_ra, numpts_dec)
-
+        grid_pix, phi, theta = self._build_mesh_grid(numpts_ra, numpts_dec)
         sig_grid = 1.0 - self.sig[grid_pix]
-
         ra_axis = self._phi_to_ra(phi)
         dec_axis = self._theta_to_dec(theta)
 
-        fig = Figure()
-        ax = fig.add_subplot(111)
-        contour_set = ax.contour(ra_axis, dec_axis, sig_grid, levels=[level])
-
-        paths = contour_set.collections[0].get_paths()
-        vertices = [path.vertices for path in paths]
-
-        return vertices
+        return self._extract_sig_contours(sig_grid, ra_axis, dec_axis, level)
 
     def get_association_probability(self, ra, dec, prior=0.5):
         """Return the Bayesian association probability for a sky position.
@@ -234,8 +268,7 @@ class HealPix:
             ValueError: If ``prior`` is outside ``[0, 1]``.
         """
 
-        if not 0.0 <= prior <= 1.0:
-            raise ValueError('Prior probability must be within 0-1, inclusive')
+        prior = validate_scalar('prior', prior, float, ge=0.0, le=1.0)
 
         pixel_solid_angle_sr = hp.nside2resol(self.nside) ** 2
         prob_null_per_pixel = (1.0 / (4.0 * np.pi)) * pixel_solid_angle_sr
@@ -249,6 +282,20 @@ class HealPix:
             return 0.0
 
         return numerator / denominator
+
+    @staticmethod
+    def _normalize_prob(prob):
+
+        prob_arr = np.asarray(prob, dtype=float).copy()
+        if not np.all(np.isfinite(prob_arr)):
+            raise ValueError('probability map contains non-finite values')
+        prob_arr[prob_arr < 0.0] = 0.0
+        total = float(prob_arr.sum())
+        if total <= 0.0:
+            raise ValueError('probability map must have a strictly positive sum')
+        prob_arr /= total
+
+        return prob_arr
 
     def get_overlap_association_probability(self, other_healpix, prior=0.5):
         """Return the overlap-based Bayesian association probability.
@@ -271,8 +318,7 @@ class HealPix:
             ValueError: If ``prior`` is outside ``[0, 1]``.
         """
 
-        if not 0.0 <= prior <= 1.0:
-            raise ValueError('Prior probability must be within 0-1, inclusive')
+        prior = validate_scalar('prior', prior, float, ge=0.0, le=1.0)
 
         prob1 = self.prob
         prob2 = other_healpix.prob
@@ -280,16 +326,13 @@ class HealPix:
         target_nside = max(self.nside, other_healpix.nside)
 
         if self.nside < target_nside:
-            prob1 = hp.ud_grade(prob1, nside_out=target_nside)
-            prob1 = self._assert_prob(prob1)
+            prob1 = self._normalize_prob(hp.ud_grade(prob1, nside_out=target_nside))
         if other_healpix.nside < target_nside:
-            prob2 = hp.ud_grade(prob2, nside_out=target_nside)
-            prob2 = self._assert_prob(prob2)
+            prob2 = self._normalize_prob(hp.ud_grade(prob2, nside_out=target_nside))
 
         pixel_solid_angle_sr = hp.nside2resol(target_nside) ** 2
         prob_uniform = (1.0 / (4.0 * np.pi)) * pixel_solid_angle_sr
         null_hyp = np.sum(prob1 * prob_uniform)
-
         alt_hyp = np.sum(prob1 * prob2)
 
         numerator = alt_hyp * prior
@@ -301,63 +344,26 @@ class HealPix:
         return numerator / denominator
 
     @staticmethod
-    def _ra_to_phi(ra):
-
-        return np.deg2rad(ra)
-
-    @staticmethod
-    def _phi_to_ra(phi):
-
-        return np.rad2deg(phi)
-
-    @staticmethod
-    def _dec_to_theta(dec):
-
-        return np.deg2rad(90.0 - dec)
-
-    @staticmethod
-    def _theta_to_dec(theta):
-
-        return np.rad2deg(np.pi / 2.0 - theta)
-
-    @staticmethod
     def _get_credible_levels(prob):
 
-        p = np.asarray(prob)
-        p_flat = p.ravel()
+        prob_arr = np.asarray(prob)
+        prob_flat = prob_arr.ravel()
 
-        sort_idx = np.argsort(p_flat)[::-1]
-        credible_values = np.cumsum(p_flat[sort_idx])
+        sort_idx = np.argsort(prob_flat)[::-1]
+        credible_values = np.cumsum(prob_flat[sort_idx])
 
-        cls_flat = np.empty_like(p_flat)
+        cls_flat = np.empty_like(prob_flat)
         cls_flat[sort_idx] = credible_values
 
-        return np.clip(cls_flat.reshape(p.shape), 0.0, 1.0)
+        return np.clip(cls_flat.reshape(prob_arr.shape), 0.0, 1.0)
 
-    def _assert_prob(self, prob):
-
-        prob[prob < 0.0] = 0.0
-        prob /= prob.sum()
-
-        return prob
-
-    def _assert_sig(self, sig):
+    @staticmethod
+    def _clip_sig(sig):
 
         if sig is not None:
             sig = np.clip(sig, 0.0, 1.0)
 
         return sig
-
-    def _mesh_grid(self, num_phi, num_theta):
-
-        theta = np.linspace(np.pi, 0.0, num_theta)
-        phi = np.linspace(0.0, 2 * np.pi, num_phi)
-
-        phi_grid, theta_grid = np.meshgrid(phi, theta)
-
-        grid_pix = hp.ang2pix(self.nside, theta_grid, phi_grid)
-
-        return grid_pix, phi, theta
 
 
 class gbmHealPix(HealPix):
@@ -373,6 +379,35 @@ class gbmHealPix(HealPix):
         headers: Dictionary of FITS headers keyed by HDU name.
     """
 
+    _DET_RA_RE = re.compile(r'^(?:N[0-9AB]|B[01])_RA$')
+    _ALL_DETS = gbmDetector.get_all_names()
+    _FITS_SKIP_KEYS = frozenset(
+        {
+            'XTENSION',
+            'BITPIX',
+            'NAXIS',
+            'NAXIS1',
+            'NAXIS2',
+            'PCOUNT',
+            'GCOUNT',
+            'TFIELDS',
+            'TTYPE1',
+            'TTYPE2',
+            'TFORM1',
+            'TFORM2',
+            'PIXTYPE',
+            'ORDERING',
+            'NSIDE',
+            'FIRSTPIX',
+            'LASTPIX',
+            'INDXSCHM',
+            'COORDSYS',
+            'EXTNAME',
+            'CHECKSUM',
+            'DATASUM',
+        }
+    )
+
     def __init__(self, file):
         """Initialize by reading probability and significance maps from a FITS file.
 
@@ -383,20 +418,47 @@ class gbmHealPix(HealPix):
         super().__init__()
 
         self._file = file
+        self._occulted_map = None
 
         self._read()
 
-    def _read(self):
+    def _set_det_pointing(self):
 
-        with fits.open(self._file, memmap=False) as hdulist:
-            self._headers = {hdu.name: hdu.header for hdu in hdulist}
+        hdr = self.headers.get('HEALPIX')
+        if hdr is None:
+            return
 
-            prob, sig = hp.read_map(self._file, field=(0, 1), memmap=False)
-            self._prob = self._assert_prob(prob)
-            self._sig = self._assert_sig(sig)
+        for key in hdr:
+            if not self._DET_RA_RE.match(key):
+                continue
+            det = key.split('_')[0]
+            dec_key = f'{det}_DEC'
+            if dec_key in hdr:
+                setattr(self, f'{det.lower()}_pointing', (hdr[key], hdr[dec_key]))
 
-        with contextlib.suppress(KeyError):
-            self._set_det_pointing()
+    def _read(self, file_arg=None):
+        """Load HEALPix FITS map and headers before mutating live instance state."""
+
+        target = self._file if file_arg is None else file_arg
+        with fits.open(target, memmap=False) as hdulist:
+            headers = {hdu.name: hdu.header.copy() for hdu in hdulist}
+
+        prob_raw, sig_raw = hp.read_map(target, field=(0, 1), memmap=False)
+        prob = self._normalize_prob(prob_raw)
+        sig = self._clip_sig(sig_raw)
+
+        # commit validated state atomically only after read and validation succeed
+        self._file = target
+        self._headers = headers
+        self._prob = prob
+        self._sig = sig
+        self._occulted_map = None
+        for det in self._ALL_DETS:
+            attr = f'{det}_pointing'
+            if attr in self.__dict__:
+                del self.__dict__[attr]
+
+        self._set_det_pointing()
 
     @property
     def file(self):
@@ -406,9 +468,7 @@ class gbmHealPix(HealPix):
     @file.setter
     def file(self, new_file):
 
-        self._file = new_file
-
-        self._read()
+        self._read(new_file)
 
     @property
     def headers(self):
@@ -467,6 +527,24 @@ class gbmHealPix(HealPix):
         except KeyError:
             return 67.5
 
+    def _calc_earth_mask(self):
+        """Return active positive-probability pixel indices and their Earth-occultation mask."""
+
+        active_idx = np.flatnonzero(self.prob > 0.0)
+        if active_idx.size == 0:
+            return active_idx, np.zeros(0, dtype=bool)
+
+        theta, phi = hp.pix2ang(self.nside, active_idx)
+        ra_mask = self._phi_to_ra(phi)
+        dec_mask = self._theta_to_dec(theta)
+
+        geo_ra, geo_dec = self.geo_location
+        angle = angular_separation(
+            geo_ra * u.deg, geo_dec * u.deg, ra_mask * u.deg, dec_mask * u.deg
+        ).to_value(u.deg)
+
+        return active_idx, angle <= self.geo_radius
+
     @property
     def earth_occulted_probability(self):
         """Return the total probability occulted by the Earth.
@@ -477,9 +555,9 @@ class gbmHealPix(HealPix):
         if self.geo_location is None:
             return None
 
-        mask, geo_mask = self._earth_mask()
+        active_idx, geo_mask = self._calc_earth_mask()
 
-        return np.sum(self.prob[mask][geo_mask])
+        return np.sum(self.prob[active_idx][geo_mask])
 
     def to_fits(self, filename):
         """Write the probability map to a FITS file.
@@ -497,22 +575,34 @@ class gbmHealPix(HealPix):
         sig_arr = hp.reorder(self.sig, r2n=True)
         column_names = ['PROBABILITY', 'SIGNIFICANCE']
 
-        hp.write_map(
-            filename,
-            (prob_arr, sig_arr),
-            nest=True,
-            coord='C',
-            overwrite=True,
-            column_names=column_names,
-            extra_header=self.headers['HEALPIX'].cards,
+        healpix_hdr = self.headers.get('HEALPIX')
+        extra_cards = (
+            [card for card in healpix_hdr.cards if card.keyword not in self._FITS_SKIP_KEYS]
+            if healpix_hdr is not None
+            else None
         )
 
-        with fits.open(filename, mode='update') as hdulist:
-            hdulist[0].header.extend(self.headers['PRIMARY'])
-            hdulist[1].name = 'HEALPIX'
-            hdulist[1].header['TTYPE1'] = ('PROBABILITY', 'Differential probability per pixel')
-            hdulist[1].header['TTYPE2'] = ('SIGNIFICANCE', 'Integrated probability')
-            hdulist.writeto(filename, overwrite=True, checksum=True)
+        with tempfile.TemporaryDirectory(prefix='heapy_hpx_') as tmpdir:
+            tmp_path = os.path.join(tmpdir, 'map.fits')
+            hp.write_map(
+                tmp_path,
+                (prob_arr, sig_arr),
+                nest=True,
+                coord='C',
+                overwrite=True,
+                column_names=column_names,
+                extra_header=extra_cards,
+            )
+
+            with fits.open(tmp_path, memmap=False) as hdulist:
+                if 'PRIMARY' in self.headers:
+                    hdulist[0].header.extend(
+                        self.headers['PRIMARY'], strip=True, update=True, unique=True
+                    )
+                hdulist[1].name = 'HEALPIX'
+                hdulist[1].header['TTYPE1'] = ('PROBABILITY', 'Differential probability per pixel')
+                hdulist[1].header['TTYPE2'] = ('SIGNIFICANCE', 'Integrated probability')
+                hdulist.writeto(filename, overwrite=True, checksum=True)
 
     def apply_earth_occultation(self):
         """Return a copy of this map with Earth-occulted pixels zeroed.
@@ -533,31 +623,45 @@ class gbmHealPix(HealPix):
         if self.geo_location is None:
             raise ValueError('Location of geocenter is not known. Check headers.')
 
-        mask, geo_mask = self._earth_mask()
+        active_idx, geo_mask = self._calc_earth_mask()
 
         new_prob = np.copy(self.prob)
-        temp_prob = new_prob[mask]
-        temp_prob[geo_mask] = 0.0
-        new_prob[mask] = temp_prob
+        new_prob[active_idx[geo_mask]] = 0.0
 
-        new_prob = self._assert_prob(new_prob)
-        new_sig = self._assert_sig(1.0 - self._get_credible_levels(new_prob))
+        new_prob = self._normalize_prob(new_prob)
+        new_sig = self._clip_sig(1.0 - self._get_credible_levels(new_prob))
 
-        from copy import deepcopy
-
-        new_obj = deepcopy(self)
+        cached = self._occulted_map
+        self._occulted_map = None
+        try:
+            new_obj = deepcopy(self)
+        finally:
+            self._occulted_map = cached
 
         new_obj._prob = new_prob
         new_obj._sig = new_sig
+        new_obj._occulted_map = None
 
         return new_obj
+
+    def _get_visible_map(self):
+
+        if self.geo_location is None:
+            return self
+
+        if self._occulted_map is None:
+            self._occulted_map = self.apply_earth_occultation()
+
+        return self._occulted_map
 
     def get_association_probability(self, ra, dec, prior=0.5):
         """Return the Bayesian association probability, accounting for Earth occultation.
 
         Positions within ``geo_radius`` degrees of the geocenter return
-        ``0.0`` immediately.  For all other positions, the earth-occulted
-        map is used as the signal hypothesis.
+        ``0.0`` immediately when geocenter metadata are present.  For all
+        other positions, the cached earth-occulted map (or the unocculted
+        map when ``geo_location`` is unavailable) is compared against the
+        all-sky ``1 / (4 * pi)`` uniform null hypothesis.
 
         Args:
             ra: Right ascension of the candidate source in degrees.
@@ -572,8 +676,7 @@ class gbmHealPix(HealPix):
             ValueError: If ``prior`` is outside ``[0, 1]``.
         """
 
-        if not 0.0 <= prior <= 1.0:
-            raise ValueError('Prior probability must be within 0-1, inclusive')
+        prior = validate_scalar('prior', prior, float, ge=0.0, le=1.0)
 
         if self.geo_location is not None:
             geo_ra, geo_dec = self.geo_location
@@ -584,26 +687,15 @@ class gbmHealPix(HealPix):
             if angle < self.geo_radius:
                 return 0.0
 
-        pixel_solid_angle_sr = hp.nside2resol(self.nside) ** 2
-        prob_null_per_pixel = (1.0 / (4.0 * np.pi)) * pixel_solid_angle_sr
-
-        visible_map = self.apply_earth_occultation()
-        prob_signal_per_pixel = visible_map.get_probability(ra, dec, density=False)
-
-        numerator = prob_signal_per_pixel * prior
-        denominator = numerator + (prob_null_per_pixel * (1.0 - prior))
-
-        if denominator == 0:
-            return 0.0
-
-        return numerator / denominator
+        return HealPix.get_association_probability(self._get_visible_map(), ra, dec, prior=prior)
 
     def get_overlap_association_probability(self, other_healpix, prior=0.5):
         """Return the overlap-based association probability with Earth occultation applied.
 
         Identical to ``HealPix.get_overlap_association_probability`` but
-        uses the earth-occulted version of this map as the signal
-        hypothesis.
+        uses the cached earth-occulted version of this map when geocenter
+        metadata are available, falling back to the unocculted map when
+        ``geo_location`` is ``None``.
 
         Args:
             other_healpix: Another ``HealPix`` instance to compare
@@ -618,35 +710,9 @@ class gbmHealPix(HealPix):
             ValueError: If ``prior`` is outside ``[0, 1]``.
         """
 
-        if not 0.0 <= prior <= 1.0:
-            raise ValueError('Prior probability must be within 0-1, inclusive')
-
-        visible_map = self.apply_earth_occultation()
-        prob1 = visible_map.prob
-        prob2 = other_healpix.prob
-
-        target_nside = max(self.nside, other_healpix.nside)
-
-        if self.nside < target_nside:
-            prob1 = hp.ud_grade(prob1, nside_out=target_nside)
-            prob1 = self._assert_prob(prob1)
-        if other_healpix.nside < target_nside:
-            prob2 = hp.ud_grade(prob2, nside_out=target_nside)
-            prob2 = self._assert_prob(prob2)
-
-        pixel_solid_angle_sr = hp.nside2resol(target_nside) ** 2
-        prob_uniform = (1.0 / (4.0 * np.pi)) * pixel_solid_angle_sr
-        null_hyp = np.sum(prob1 * prob_uniform)
-
-        alt_hyp = np.sum(prob1 * prob2)
-
-        numerator = alt_hyp * prior
-        denominator = numerator + (null_hyp * (1.0 - prior))
-
-        if denominator == 0:
-            return 0.0
-
-        return numerator / denominator
+        return HealPix.get_overlap_association_probability(
+            self._get_visible_map(), other_healpix, prior=prior
+        )
 
     def get_observable_fraction(self, other_healpix):
         """Return the fraction of ``other_healpix`` probability visible to GBM.
@@ -673,12 +739,12 @@ class gbmHealPix(HealPix):
             raise ValueError('Location of geocenter is not known. Check headers.')
 
         prob_arr = other_healpix.prob
-        active_mask = np.where(prob_arr > 0.0)[0]
+        active_idx = np.where(prob_arr > 0.0)[0]
 
-        if active_mask.size == 0:
+        if active_idx.size == 0:
             return 0.0
 
-        theta, phi = hp.pix2ang(other_healpix.nside, active_mask)
+        theta, phi = hp.pix2ang(other_healpix.nside, active_idx)
         ra = self._phi_to_ra(phi)
         dec = self._theta_to_dec(theta)
 
@@ -688,13 +754,15 @@ class gbmHealPix(HealPix):
         ).to_value(u.deg)
 
         visible_mask = angle > self.geo_radius
-
-        visible_prob = np.sum(prob_arr[active_mask][visible_mask])
+        visible_prob = np.sum(prob_arr[active_idx][visible_mask])
         total_prob = np.sum(prob_arr)
 
         return visible_prob / total_prob
 
     def extract_skymap(self, savepath='./geometry'):
+        """Render the localization map onto a sky map and save it as a PDF."""
+
+        from .skymap import gbmSkyMap
 
         if not os.path.exists(savepath):
             os.makedirs(savepath)
@@ -704,33 +772,3 @@ class gbmHealPix(HealPix):
         skymap.add_healpix(self)
 
         skymap.save(savepath + '/sky_map_healpix.pdf')
-
-    def _set_det_pointing(self):
-
-        keys = list(self.headers['HEALPIX'].keys())
-        regex = re.compile('N._RA|B._RA')
-        dets = [key.split('_')[0] for key in keys if re.match(regex, key)]
-
-        for det in dets:
-            setattr(
-                self,
-                det.lower() + '_pointing',
-                (self.headers['HEALPIX'][det + '_RA'], self.headers['HEALPIX'][det + '_DEC']),
-            )
-
-    def _earth_mask(self):
-
-        mask = self.prob > 0.0
-        theta, phi = hp.pix2ang(self.nside, np.arange(self.npix))
-        ra_mask = self._phi_to_ra(phi)[mask]
-        dec_mask = self._theta_to_dec(theta)[mask]
-
-        geo_ra, geo_dec = self.geo_location
-
-        angle = angular_separation(
-            geo_ra * u.deg, geo_dec * u.deg, ra_mask * u.deg, dec_mask * u.deg
-        ).to_value(u.deg)
-
-        geo_mask = angle <= self.geo_radius
-
-        return mask, geo_mask

@@ -1,12 +1,17 @@
-"""Shared helpers and plotter for the temporal analysis pipeline classes.
+"""Shared helpers and diagnostic plotters for temporal analysis.
 
 Bundles shared utilities consumed by :mod:`heapy.temp.txx`,
-:mod:`heapy.temp.lag`, and :mod:`heapy.temp.mvt`:
+:mod:`heapy.temp.lag`, :mod:`heapy.temp.mvt`, and :mod:`heapy.temp.cwt`:
 
-- Cumulative-count-fraction math (:func:`calculate_txx`, :func:`find_txx`)
-  that derives Txx start/stop times from a pulse's cumulative net
-  count curve. Both functions are stateless and reusable outside the
-  Txx classes.
+- Shared input validation, Monte Carlo sampling, background-fit dispatch,
+  and uniform time-grid / analysis-window resolution
+  (:func:`validate_input`, :func:`generate_mc_sample`,
+  :func:`ensure_pg_background`, :func:`resolve_time_grid`,
+  :func:`resolve_analysis_window`).
+- Cumulative-count-fraction math (:func:`find_txx`, :func:`calculate_txx`,
+  :func:`get_mc_errors`) for Txx duration estimation.
+- Batched box smoothing and FFT cross-correlation helpers
+  (:func:`box_smooth_batch`, :func:`calculate_ccf_batch`) for lag analysis.
 - The Haar minimum-variability-timescale core (:func:`haar_denoise`,
   :func:`calculate_haar_power_spectrum`, :func:`calculate_haar_mvt`),
   consumed by :mod:`heapy.temp.mvt`. This is a faithful Python-3 port of
@@ -14,30 +19,32 @@ Bundles shared utilities consumed by :mod:`heapy.temp.txx`,
   Butler for reproducing Golkhou & Butler (2014) and Golkhou, Butler &
   Littlejohns (2015); do not edit these three functions' numerics
   without re-diffing against the upstream source.
-- The continuous-wavelet spectrum core (:func:`calculate_cwt_spectrum`,
-  :func:`estimate_cwt_tmv`), consumed by :mod:`heapy.temp.cwt`.
-- :func:`resolve_time_grid`, a bin-edge/time-grid validation helper shared
-  by the temporal analysis classes.
-- Monte Carlo sampling, box smoothing, and CCF batch calculation helpers
-  shared by the temporal analysis classes.
-- :class:`TxxPlotter`, a composable two-panel diagnostic figure that
-  every ``save()`` method in :mod:`heapy.temp.txx` shares (mirrors the
-  :class:`~heapy.auto.signal_utils.SignalPlotter` design).
+- The continuous-wavelet spectrum core (:class:`DogWavelet`,
+  :class:`MorletWavelet`, :class:`PaulWavelet`, :func:`build_cwt_mother`,
+  :func:`calculate_lag1_autocorr`, :func:`prepare_cwt_grid`,
+  :func:`calculate_observed_cwt_spectrum`, :func:`calculate_cwt_spectrum`,
+  :func:`calculate_cwt_spectrum_batch`, :func:`estimate_cwt_tmv`),
+  consumed by :mod:`heapy.temp.cwt`.
+- Diagnostic plotting helpers and composable two-panel plotters
+  (:func:`set_diagnostic_axis`,
+  :func:`plot_haar_scaleogram`, :class:`BaseTempPlotter`,
+  :class:`TxxPlotter`, :class:`LagPlotter`, :class:`MvtPlotter`,
+  :class:`CwtPlotter`).
 """
 
-import operator
+import math
 
 from astropy.stats import mad_std, sigma_clip
 from matplotlib.lines import Line2D
 import matplotlib.pyplot as plt
 import numpy as np
-import pycwt
-from scipy.fft import irfft, next_fast_len, rfft
+from scipy.fft import fft, fftfreq, ifft, irfft, next_fast_len, rfft
 from scipy.interpolate import interp1d
 from scipy.optimize import minimize_scalar
+from scipy.special import gamma as gamma_fn
 
-from ..auto.signal_utils import indices_in_intervals
-from ..util.data import generate_asymmetric_gaussian
+from ..util.data import generate_asymmetric_gaussian, indices_in_intervals
+from ..util.tools import validate_scalar
 
 
 def validate_input(dtype, cts, cts_err, bcts, bcts_err, label=''):
@@ -82,9 +89,9 @@ def validate_input(dtype, cts, cts_err, bcts, bcts_err, label=''):
         raise ValueError(f'unknown {label}type')
 
     return (
-        np.asarray(cts_err, dtype=float),
-        np.asarray(bcts, dtype=float),
-        np.asarray(bcts_err, dtype=float),
+        np.array(cts_err, dtype=float, copy=True),
+        np.array(bcts, dtype=float, copy=True),
+        np.array(bcts_err, dtype=float, copy=True),
     )
 
 
@@ -118,21 +125,128 @@ def generate_mc_sample(dtype, cts, cts_err, bcts, bcts_err, nmc, rng, backscale=
     size = (int(nmc), cts.size)
 
     if dtype == 'pg':
-        src = rng.poisson(lam=np.nan_to_num(cts, nan=0.0), size=size)
-        bkg = rng.normal(loc=bcts, scale=bcts_err, size=size)
+        src = rng.poisson(lam=np.clip(np.nan_to_num(cts, nan=0.0), 0.0, None), size=size)
+        bkg = rng.normal(
+            loc=np.nan_to_num(bcts, nan=0.0),
+            scale=np.clip(np.nan_to_num(bcts_err, nan=0.0), 0.0, None),
+            size=size,
+        )
 
     elif dtype == 'pp':
-        src = rng.poisson(lam=np.nan_to_num(cts, nan=0.0), size=size)
-        bkg = rng.poisson(lam=np.nan_to_num(bcts, nan=0.0), size=size)
+        src = rng.poisson(lam=np.clip(np.nan_to_num(cts, nan=0.0), 0.0, None), size=size)
+        bkg = rng.poisson(lam=np.clip(np.nan_to_num(bcts, nan=0.0), 0.0, None), size=size)
 
     elif dtype == 'gg':
-        src = rng.normal(loc=cts, scale=cts_err, size=size)
-        bkg = rng.normal(loc=bcts, scale=bcts_err, size=size)
+        src = rng.normal(
+            loc=np.nan_to_num(cts, nan=0.0),
+            scale=np.clip(np.nan_to_num(cts_err, nan=0.0), 0.0, None),
+            size=size,
+        )
+        bkg = rng.normal(
+            loc=np.nan_to_num(bcts, nan=0.0),
+            scale=np.clip(np.nan_to_num(bcts_err, nan=0.0), 0.0, None),
+            size=size,
+        )
 
     else:
         raise ValueError(f'unknown dtype {dtype!r}, expected pg, pp, or gg')
 
     return src - bkg * backscale
+
+
+def ensure_pg_background(sig, cached_params, p0=0.05, sigma=3, deg=None):
+    """Run ``pgSignal.loop`` when background fit is missing or parameters changed.
+
+    Args:
+        sig: Wrapped :class:`~heapy.auto.signal.pgSignal` instance.
+        cached_params: Previously fitted ``(p0, sigma, deg)`` tuple, or ``None``.
+        p0: Bayesian-blocks prior probability for a new change point.
+        sigma: Minimum SNR threshold for pulse classification.
+        deg: Polynomial degree for the background fit, or ``None`` for automatic.
+
+    Returns:
+        Updated ``(p0, sigma, deg)`` parameter tuple to cache on the caller.
+    """
+
+    params = (p0, sigma, deg)
+    bkg_fixed = getattr(sig, 'bkg_fixed', False)
+
+    if sig.poly_res is None or (not bkg_fixed and params != cached_params):
+        if not bkg_fixed:
+            sig.poly_res = None
+            sig.sort_res = None
+        sig.loop(p0=p0, sigma=sigma, deg=deg)
+
+        return params
+
+    return cached_params
+
+
+def find_txx(time, ccts, csf1, csf2):
+    """Locate the start and stop times corresponding to CSF thresholds.
+
+    Linearly interpolates the cumulative count curve onto a 1000-point grid
+    (or uses ``time`` directly when already at least 1000 points), finds the
+    first crossing above ``csf2`` and the last upward crossing of ``csf1``
+    preceding it, and returns ``(txx2 - txx1, txx1, txx2)``. Handles single-step
+    jumps across both thresholds via sub-step linear interpolation and anchors
+    ``txx1`` at ``time[0]`` when the curve starts already at or above ``csf1``.
+
+    Args:
+        time: 1-D time array for the pulse interval.
+        ccts: Cumulative net count array aligned with ``time``.
+        csf1: Lower cumulative-count-fraction level (start threshold).
+        csf2: Upper cumulative-count-fraction level (stop threshold).
+
+    Returns:
+        A tuple ``(txx, txx1, txx2)`` where ``txx`` is the duration and
+        ``txx1``, ``txx2`` are the start and stop times, respectively.
+        All three values are ``0.0`` if no valid crossing is found.
+    """
+
+    time = np.asarray(time, dtype=float)
+    ccts = np.asarray(ccts, dtype=float)
+    if time.size < 2 or not (np.isfinite(csf1) and np.isfinite(csf2)) or csf2 < csf1:
+        return 0.0, 0.0, 0.0
+
+    if time.size < 1000:
+        interp_time = np.linspace(time[0], time[-1], 1000)
+        interp_ccts = np.interp(interp_time, time, ccts)
+    else:
+        interp_time = time
+        interp_ccts = ccts
+
+    above_csf2 = np.flatnonzero(interp_ccts > csf2)
+    if above_csf2.size == 0:
+        above_csf2 = np.flatnonzero(interp_ccts >= csf2)
+
+        if above_csf2.size == 0:
+            return 0.0, 0.0, 0.0
+
+    i2 = int(above_csf2[0])
+    if i2 == 0:
+        t0 = float(interp_time[0])
+
+        return 0.0, t0, t0
+
+    # linearly interpolate the csf2 crossing on [i2 - 1, i2]
+    y2_lo, y2_hi = interp_ccts[i2 - 1], interp_ccts[i2]
+    t2_lo, t2_hi = interp_time[i2 - 1], interp_time[i2]
+    dy2 = y2_hi - y2_lo
+    txx2 = float(t2_lo + ((csf2 - y2_lo) / dy2) * (t2_hi - t2_lo)) if dy2 > 0 else float(t2_lo)
+
+    # linearly interpolate the last upward csf1 crossing preceding i2
+    below_csf1 = np.flatnonzero(interp_ccts[:i2] < csf1)
+    if below_csf1.size == 0:
+        txx1 = float(interp_time[0])
+    else:
+        k1 = int(below_csf1[-1])
+        y1_lo, y1_hi = interp_ccts[k1], interp_ccts[k1 + 1]
+        t1_lo, t1_hi = interp_time[k1], interp_time[k1 + 1]
+        dy1 = y1_hi - y1_lo
+        txx1 = float(t1_lo + ((csf1 - y1_lo) / dy1) * (t1_hi - t1_lo)) if dy1 > 0 else float(t1_hi)
+
+    return txx2 - txx1, txx1, txx2
 
 
 def calculate_txx(time, ccts, pstart, pstop, xx, simple_err=False, random_seed=450001):
@@ -168,19 +282,53 @@ def calculate_txx(time, ccts, pstart, pstop, xx, simple_err=False, random_seed=4
 
     rng = np.random.default_rng(random_seed)
 
-    idx = np.argsort(pstop - pstart)[0]
-    if len(np.where((time >= pstart[idx]) & (time <= pstop[idx]))[0]) < 1000:
-        interp_dt = (pstop[idx] - pstart[idx]) / 1000
-        interp_time = np.arange(time[0], time[-1] - 1e-5, interp_dt)
-        # Quadratic splines need >= 3 nodes; coarse light curves (e.g. the
-        # ~3 s Konus-Wind binning) can leave only 2 samples in the analysis
-        # window, so fall back to linear interpolation there.
-        interp_kind = 'quadratic' if len(time) >= 3 else 'linear'
-        interp = interp1d(time, ccts, kind=interp_kind)
-        interp_ccts = interp(interp_time)
-    else:
-        interp_time = time
-        interp_ccts = ccts
+    time = np.asarray(time, dtype=float)
+    ccts = np.asarray(ccts, dtype=float)
+    pstart = np.asarray(pstart, dtype=float)
+    pstop = np.asarray(pstop, dtype=float)
+
+    t_lo = float(time[0])
+    t_hi = float(time[-1])
+    # quadratic splines need >= 3 nodes; fall back to linear on 2-bin windows
+    interp_kind = 'quadratic' if len(time) >= 3 else 'linear'
+    interp = interp1d(
+        time, ccts, kind=interp_kind, bounds_error=False, fill_value=(ccts[0], ccts[-1])
+    )
+
+    def sample_segment(seg_lo, seg_hi, n_min=1000, focus=None):
+
+        lo = max(float(seg_lo), t_lo)
+        hi = min(float(seg_hi), t_hi)
+        if hi <= lo:
+            seg_time = np.array([np.clip(lo, t_lo, t_hi)], dtype=float)
+
+            return seg_time, np.asarray(interp(seg_time), dtype=float)
+
+        native_idx = np.where((time >= lo) & (time <= hi))[0]
+        if focus is None:
+            if native_idx.size >= n_min:
+                return time[native_idx], ccts[native_idx]
+
+            seg_time = np.linspace(lo, hi, n_min)
+
+            return seg_time, np.asarray(interp(seg_time), dtype=float)
+
+        # keep >= n_min points inside the pulse [focus_lo, focus_hi] while retaining
+        # all native samples in [lo, hi] so memory stays O(len(time) + n_min)
+        focus_lo = np.clip(float(focus[0]), lo, hi)
+        focus_hi = np.clip(float(focus[1]), focus_lo, hi)
+        pulse_native = np.count_nonzero((time >= focus_lo) & (time <= focus_hi))
+        if pulse_native >= n_min:
+            return time[native_idx], ccts[native_idx]
+
+        parts = [np.array([lo, hi], dtype=float)]
+        if native_idx.size > 0:
+            parts.append(time[native_idx])
+        if focus_hi > focus_lo:
+            parts.append(np.linspace(focus_lo, focus_hi, n_min))
+        seg_time = np.unique(np.concatenate(parts))
+
+        return seg_time, np.asarray(interp(seg_time), dtype=float)
 
     csf, csf1, csf2 = [], [], []
     txx, txx1, txx2 = [], [], []
@@ -189,56 +337,62 @@ def calculate_txx(time, ccts, pstart, pstop, xx, simple_err=False, random_seed=4
         csf_err, csf1_err, csf2_err = [], [], []
         txx_err, txx1_err, txx2_err = [], [], []
 
-    for left, right in zip(np.append(time[0], pstop), np.append(pstart, time[-1]), strict=False):
-        idx = np.where((interp_time >= left) & (interp_time <= right))[0]
-        if len(idx) >= 1:
-            csf_i = np.mean(interp_ccts[idx])
-        else:
-            csf_i = interp_ccts[np.argmin(np.abs(interp_time - left))]
-        csf.append(csf_i)
+    for left, right in zip(np.append(t_lo, pstop), np.append(pstart, t_hi), strict=False):
+        _, seg_ccts = sample_segment(left, right)
+        csf.append(float(np.mean(seg_ccts)))
 
         if simple_err:
-            csf_err_i = np.std(interp_ccts[idx]) if len(idx) >= 1 else 0.0
-            csf_err.append(csf_err_i)
+            csf_err.append(float(np.std(seg_ccts)) if seg_ccts.size >= 1 else 0.0)
 
     dcsf = np.array(csf[1:]) - np.array(csf[:-1])
 
     for pi, (left, right) in enumerate(
-        zip(np.append(time[0], pstop[:-1]), np.append(pstart[1:], time[-1]), strict=False)
+        zip(np.append(t_lo, pstop[:-1]), np.append(pstart[1:], t_hi), strict=False)
     ):
-        nn = (1 - xx) / 2
-        dd = dcsf[pi] * nn
+        tail_frac = (1 - xx) / 2
+        csf_offset = dcsf[pi] * tail_frac
 
-        csf1_i = csf[pi] + dd
-        csf2_i = csf[pi + 1] - dd
+        csf1_i = csf[pi] + csf_offset
+        csf2_i = csf[pi + 1] - csf_offset
 
         csf1.append(csf1_i)
         csf2.append(csf2_i)
 
         if simple_err:
-            csf1_err_i = np.sqrt((1 - nn) ** 2 * csf_err[pi] ** 2 + nn**2 * csf_err[pi + 1] ** 2)
-            csf2_err_i = np.sqrt(nn**2 * csf_err[pi] ** 2 + (1 - nn) ** 2 * csf_err[pi + 1] ** 2)
+            csf1_err_i = np.sqrt(
+                (1 - tail_frac) ** 2 * csf_err[pi] ** 2 + tail_frac**2 * csf_err[pi + 1] ** 2
+            )
+            csf2_err_i = np.sqrt(
+                tail_frac**2 * csf_err[pi] ** 2 + (1 - tail_frac) ** 2 * csf_err[pi + 1] ** 2
+            )
 
             csf1_err.append(csf1_err_i)
             csf2_err.append(csf2_err_i)
 
-        pt = interp_time[np.where((interp_time >= left) & (interp_time <= right))]
-        pcts = interp_ccts[np.where((interp_time >= left) & (interp_time <= right))]
+        seg_time, seg_ccts = sample_segment(left, right, focus=(pstart[pi], pstop[pi]))
 
-        txx_i, txx1_i, txx2_i = find_txx(pt, pcts, csf1_i, csf2_i)
+        txx_i, txx1_i, txx2_i = find_txx(seg_time, seg_ccts, csf1_i, csf2_i)
 
         txx.append(txx_i)
         txx1.append(txx1_i)
         txx2.append(txx2_i)
 
         if simple_err:
-            _, txx1_lo_i, txx2_lo_i = find_txx(pt, pcts, csf1_i - csf1_err_i, csf2_i - csf2_err_i)
-            _, txx1_hi_i, txx2_hi_i = find_txx(pt, pcts, csf1_i + csf1_err_i, csf2_i + csf2_err_i)
+            _, txx1_lo_i, txx2_lo_i = find_txx(
+                seg_time, seg_ccts, csf1_i - csf1_err_i, csf2_i - csf2_err_i
+            )
+            _, txx1_hi_i, txx2_hi_i = find_txx(
+                seg_time, seg_ccts, csf1_i + csf1_err_i, csf2_i + csf2_err_i
+            )
             txx1_le_i, txx1_he_i = txx1_i - txx1_lo_i, txx1_hi_i - txx1_i
             txx2_le_i, txx2_he_i = txx2_i - txx2_lo_i, txx2_hi_i - txx2_i
 
-            txx1_i_sam = generate_asymmetric_gaussian(txx1_i, txx1_le_i, txx1_he_i, 1000, rng=rng)
-            txx2_i_sam = generate_asymmetric_gaussian(txx2_i, txx2_le_i, txx2_he_i, 1000, rng=rng)
+            txx1_i_sam = generate_asymmetric_gaussian(
+                txx1_i, max(txx1_le_i, 0.0), max(txx1_he_i, 0.0), 1000, rng=rng
+            )
+            txx2_i_sam = generate_asymmetric_gaussian(
+                txx2_i, max(txx2_le_i, 0.0), max(txx2_he_i, 0.0), 1000, rng=rng
+            )
             txx_lo_i, txx_hi_i = np.percentile(txx2_i_sam - txx1_i_sam, [16, 84])
             txx_le_i, txx_he_i = txx_i - txx_lo_i, txx_hi_i - txx_i
 
@@ -265,85 +419,38 @@ def calculate_txx(time, ccts, pstart, pstop, xx, simple_err=False, random_seed=4
         return txx, txx1, txx2, csf, csf1, csf2
 
 
-def find_txx(time, ccts, csf1, csf2):
-    """Locate the start and stop times corresponding to CSF thresholds.
-
-    Linearly interpolates the cumulative count curve onto a 1000-point grid,
-    then scans forward to find the time ``txx1`` at which the curve crosses
-    ``csf1`` from below, and ``txx2`` at which it crosses ``csf2`` from
-    below.  The duration ``txx = txx2 - txx1`` is also returned.
-
-    Args:
-        time: 1-D time array for the pulse interval.
-        ccts: Cumulative net count array aligned with ``time``.
-        csf1: Lower cumulative-count-fraction level (start threshold).
-        csf2: Upper cumulative-count-fraction level (stop threshold).
-
-    Returns:
-        A tuple ``(txx, txx1, txx2)`` where ``txx`` is the duration and
-        ``txx1``, ``txx2`` are the start and stop times, respectively.
-        All three values are ``0`` if no valid crossing is found.
-    """
-
-    interp_time = np.linspace(time[0], time[-1], 1000)
-    interp = interp1d(time, ccts, kind='linear')
-    interp_ccts = interp(interp_time)
-
-    txx1, txx2 = 0, 0
-    for i in range(1, len(interp_time)):
-        if interp_ccts[i] < csf1:
-            continue
-        elif (interp_ccts[i - 1] < csf1) and (interp_ccts[i] >= csf1):
-            txx1 = interp_time[i]
-            continue
-        elif (csf1 <= interp_ccts[i - 1] < csf2) and (csf1 < interp_ccts[i] <= csf2):
-            continue
-        elif (csf1 < interp_ccts[i - 1] <= csf2) and (interp_ccts[i] > csf2):
-            txx2 = interp_time[i - 1]
-            break
-        else:
-            continue
-
-    txx = txx2 - txx1
-    return txx, txx1, txx2
-
-
 def get_mc_errors(mc_values):
     """Get per-pulse 1-sigma error bars from Monte Carlo realisations.
 
     Args:
-        mc_values: Monte Carlo realisations.
+        mc_values: Monte Carlo realisations with observed values in row 0.
     Returns:
         List of [lower error, upper error] for each pulse.
     """
 
     errors = []
     for pi in range(mc_values.shape[1]):
-        mask = sigma_clip(mc_values[1:, pi], sigma=5, maxiters=5, stdfunc=mad_std).mask
-        not_mask = list(map(operator.not_, mask))
-        filtered = mc_values[1:, pi][not_mask]
+        samples = np.asarray(mc_values[1:, pi], dtype=float)
+        samples = samples[np.isfinite(samples)]
+        if samples.size == 0:
+            errors.append([0.0, 0.0])
+            continue
+
+        # only sigma-clip when mad_std > 0; on coarse discrete grids where >50% of
+        # draws share the median, mad_std == 0 would mask every distinct draw
+        if float(mad_std(samples)) > 0.0:
+            mask = np.asarray(sigma_clip(samples, sigma=5, maxiters=5, stdfunc=mad_std).mask)
+            filtered = samples[~mask]
+            if filtered.size == 0:
+                filtered = samples
+        else:
+            filtered = samples
 
         lo, hi = np.percentile(filtered, [16, 84])
         err = np.diff([lo, mc_values[0, pi], hi])
-        errors.append([err[0], err[1]])
+        errors.append([float(err[0]), float(err[1])])
 
     return errors
-
-
-def box_smooth(arr, M):
-    """Box-smooth an array.
-
-    Args:
-        arr: Array to smooth.
-        M: Box width.
-    Returns:
-        Smoothed array.
-    """
-
-    if M == 1:
-        return np.asarray(arr, dtype=float).copy()
-
-    return np.convolve(arr, np.ones(M), mode='valid')
 
 
 def box_smooth_batch(arr2d, M):
@@ -378,12 +485,12 @@ def calculate_ccf_batch(mc_xncts, mc_yncts):
         Cross-correlation function for the batch.
     """
 
-    n = mc_xncts.shape[1]
-    nfft = next_fast_len(2 * n - 1)
+    nbin = mc_xncts.shape[1]
+    nfft = next_fast_len(2 * nbin - 1)
 
     X_rev = rfft(mc_xncts[:, ::-1].copy(), n=nfft, axis=1)
     Y = rfft(mc_yncts, n=nfft, axis=1)
-    all_ccfs = irfft(Y * X_rev, n=nfft, axis=1)[:, : 2 * n - 1]
+    all_ccfs = irfft(Y * X_rev, n=nfft, axis=1)[:, : 2 * nbin - 1]
 
     norms = np.sqrt(np.sum(mc_xncts**2, axis=1) * np.sum(mc_yncts**2, axis=1))
     zero_mask = norms == 0
@@ -399,10 +506,41 @@ def is_uniform_spacing(widths, dt):
 
     dt = float(dt)
     atol = max(1e-12, abs(dt) * 1e-2)
+
     return np.allclose(np.asarray(widths, dtype=float), dt, rtol=1e-4, atol=atol)
 
 
-def uniform_dt_from_bins(bins):
+def is_same_dt(dt_a, dt_b, time_scale=1.0):
+    """Return whether two bin widths agree within floating-point epoch quantization."""
+
+    dt_a = float(dt_a)
+    dt_b = float(dt_b)
+    ref_dt = max(abs(dt_a), abs(dt_b))
+    scale = max(float(time_scale), 1.0)
+    # np.diff on high-MET edges introduces +/- 1 ULP quantization per bin edge
+    atol = min(max(1e-4 * ref_dt, 4.0 * float(np.spacing(scale))), 0.01 * ref_dt)
+
+    return bool(np.isclose(dt_a, dt_b, rtol=0.0, atol=atol))
+
+
+def is_same_time_grid(time_a, time_b, dt):
+    """Return whether two time-center grids align within bin-scale floating-point precision."""
+
+    arr_a = np.asarray(time_a, dtype=float)
+    arr_b = np.asarray(time_b, dtype=float)
+    if arr_a.shape != arr_b.shape:
+        return False
+    if arr_a.size == 0:
+        return True
+
+    # scale tolerance by ULP at the MET epoch and cap below a fraction of one bin
+    scale = max(float(np.max(np.abs(arr_a))), float(np.max(np.abs(arr_b))), 1.0)
+    tol = min(max(1e-6 * float(dt), 16.0 * float(np.spacing(scale))), 0.1 * float(dt))
+
+    return bool(np.allclose(arr_a, arr_b, rtol=0.0, atol=tol))
+
+
+def derive_uniform_dt(bins):
     """Derive a scalar bin width from bin edges, requiring uniform spacing.
 
     Args:
@@ -423,6 +561,8 @@ def uniform_dt_from_bins(bins):
 
     widths = np.diff(bins)
     dt = float(np.median(widths))
+    if not np.isfinite(dt) or dt <= 0 or not np.all(widths > 0):
+        raise ValueError('bins must be finite and strictly increasing')
     if not is_uniform_spacing(widths, dt):
         raise ValueError('temporal analysis requires uniform bins')
 
@@ -446,36 +586,36 @@ def resolve_time_grid(ngrid, bins=None, dt=None, time=None):
         ValueError: If inputs are missing, inconsistent, or non-uniform.
     """
 
-    ngrid = int(ngrid)
-    if ngrid < 1:
-        raise ValueError('ngrid must be positive')
+    ngrid = validate_scalar('ngrid', ngrid, int, ge=1)
 
     if bins is not None and np.ndim(bins) == 0:
         if dt is not None:
             raise ValueError('provide either scalar bins legacy dt or dt, not both')
-        dt = float(bins)
+        dt = validate_scalar('dt', bins, float, gt=0.0)
         bins = None
 
     if bins is not None:
-        bins = np.asarray(bins, dtype=float)
+        bins = np.array(bins, dtype=float, copy=True)
         if bins.ndim != 1 or bins.size != ngrid + 1:
             raise ValueError('expected size(bins) = ngrid + 1')
         if not np.isfinite(bins).all():
             raise ValueError('bins must be finite')
-        grid_dt = uniform_dt_from_bins(bins)
+        grid_dt = derive_uniform_dt(bins)
         grid_time = (bins[:-1] + bins[1:]) / 2
-        if dt is not None and not np.isclose(float(dt), grid_dt):
+        grid_scale = max(float(np.max(np.abs(bins))), 1.0)
+        if dt is not None and not is_same_dt(dt, grid_dt, time_scale=grid_scale):
             raise ValueError('dt is inconsistent with bins')
         if time is not None:
-            time = np.asarray(time, dtype=float)
+            time = np.array(time, dtype=float, copy=True)
             if time.ndim != 1 or time.size != ngrid:
                 raise ValueError('expected size(time) = ngrid')
-            if not np.allclose(time, grid_time):
+            if not is_same_time_grid(time, grid_time, grid_dt):
                 raise ValueError('time is inconsistent with bins')
+
         return grid_dt, grid_time, bins
 
     if time is not None:
-        time = np.asarray(time, dtype=float)
+        time = np.array(time, dtype=float, copy=True)
         if time.ndim != 1 or time.size != ngrid:
             raise ValueError('expected size(time) = ngrid')
         if not np.isfinite(time).all():
@@ -483,21 +623,18 @@ def resolve_time_grid(ngrid, bins=None, dt=None, time=None):
         if dt is None:
             if ngrid < 2:
                 raise ValueError('dt is required when deriving a one-bin time grid')
-            grid_dt = float(np.median(np.diff(time)))
+            grid_dt = validate_scalar('dt', np.median(np.diff(time)), float, gt=0.0)
         else:
-            grid_dt = float(dt)
-        if not np.isfinite(grid_dt) or grid_dt <= 0:
-            raise ValueError('dt must be a positive finite scalar')
+            grid_dt = validate_scalar('dt', dt, float, gt=0.0)
         if ngrid > 1 and not is_uniform_spacing(np.diff(time), grid_dt):
             raise ValueError('time grid must be uniform')
         bins = np.concatenate([[time[0] - grid_dt / 2], time + grid_dt / 2])
+
         return grid_dt, time, bins
 
     if dt is None:
         raise ValueError('one of bins, dt, or time must be provided')
-    grid_dt = float(dt)
-    if not np.isfinite(grid_dt) or grid_dt <= 0:
-        raise ValueError('dt must be a positive finite scalar')
+    grid_dt = validate_scalar('dt', dt, float, gt=0.0)
     bins = np.arange(ngrid + 1, dtype=float) * grid_dt
     time = grid_dt * (np.arange(ngrid, dtype=float) + 0.5)
 
@@ -535,7 +672,7 @@ def resolve_analysis_window(time, twin=None):
     else:
         if len(twin) != 2:
             raise ValueError('twin must be a [t1, t2] pair')
-        t1, t2 = [float(t) for t in twin]
+        t1, t2 = [float(bound) for bound in twin]
         if not np.isfinite(t1) or not np.isfinite(t2):
             raise ValueError('twin bounds must be finite')
         if t1 >= t2:
@@ -552,6 +689,7 @@ def resolve_analysis_window(time, twin=None):
         't2': float(time[index[-1]]),
         'nbin': int(index.size),
     }
+
     return index, window
 
 
@@ -1091,184 +1229,297 @@ def calculate_haar_mvt(
     return float(tmin), float(dtmin), float(dtmin), (otype == 'limit'), diag
 
 
-def set_diagnostic_axis(ax):
-    """Apply the shared tick/spine styling used by the temp-module plotter classes.
+class DogWavelet:
+    """Derivative-of-Gaussian mother wavelet (Torrence & Compo 1998)."""
 
-    Args:
-        ax: Matplotlib Axes to style in place.
-    """
+    def __init__(self, m=2):
+        """Initialize the DOG mother wavelet with derivative order ``m``."""
 
-    ax.minorticks_on()
-    ax.xaxis.set_ticks_position('both')
-    ax.yaxis.set_ticks_position('both')
-    ax.tick_params(axis='x', which='both', direction='in', labelcolor='k', colors='k')
-    ax.tick_params(axis='y', which='both', direction='in', labelcolor='k', colors='k')
-    ax.tick_params(which='major', width=1.0, length=5)
-    ax.tick_params(which='minor', width=1.0, length=3)
+        m_int = int(m)
+        if m_int < 1 or m_int != m:
+            raise ValueError('DOG wavelet order m must be a positive integer')
+        self.m = m_int
+        self.name = 'DOG'
 
+    def psi_ft(self, omega):
+        """Evaluate the Fourier-domain mother wavelet at angular frequencies ``omega``."""
 
-def plot_haar_scaleogram(ax, dt, mvt_res, max_dt=100.0):
-    """Reproduce ``nrbutler/mvt``'s ``haar_power_mod`` scaleogram plot on ``ax``.
-
-    Ports the ``doplot`` block of the upstream ``haar_power_mod`` function
-    (see the reference ``test_haar_mod.png``) onto a caller-supplied Axes:
-    the sqrt-transformed flux-variation points with error bars, the fitted
-    noise-floor branch (flat) and signal branch (broken power law), the
-    break-point marker, a family of dotted power-law guide lines through
-    the peak point, and the below-threshold points drawn as their
-    ``snr``-sigma upper limits. Operates on copies of the diagnostic
-    arrays, so ``mvt_res`` is left untouched (safe to call more than
-    once, e.g. before JSON serialisation).
-
-    Args:
-        ax: Matplotlib Axes to draw on.
-        dt: Bin width in seconds (upstream's ``min_dt``).
-        mvt_res: A result dict as returned by
-            :meth:`~heapy.temp.mvt.MVT.calculate`.
-        max_dt: Optional scaleogram plotting limit. The default
-            ``100.0`` matches upstream's demonstration extent.
-    """
-
-    diag = mvt_res['diag']
-    is_upper_limit = mvt_res['is_upper_limit']
-    mvt_val = mvt_res['mvt']
-    dtmin_val = mvt_res['mvt_err_lo']
-
-    tau = np.asarray(diag['tau'], dtype=float)
-    dta = np.asarray(diag['dta'], dtype=float)
-    dta1 = np.asarray(diag['dta1'], dtype=float)
-    pspec = np.asarray(diag['pspec'], dtype=float).copy()
-    pspec0 = np.asarray(diag['pspec0'], dtype=float).copy()
-    dpspec = np.asarray(diag['dpspec'], dtype=float).copy()
-    g = np.asarray(diag['noise_mask'], dtype=bool)
-    g2 = np.asarray(diag['signal_mask'], dtype=bool)
-    snr = diag['snr']
-
-    ax.set_xlabel(r'$\Delta t$ (s)')
-    ax.set_ylabel(r'Flux Variation $\sigma_{X,\Delta t}$')
-
-    min_dt = dt
-    max_dt = float(max_dt)
-
-    in_window = tau <= max_dt
-    g_plot = g & in_window
-    g2_plot = g2 & in_window
-
-    if 'ib1' in diag and g2_plot.sum() >= 2:
-        mu0 = diag['mu0']
-        slope = diag['slope']
-        tmin_fit = diag['tmin_fit']
-
-        pspec[g2_plot] = np.sqrt(np.clip(pspec[g2_plot], 0, None))
-        dpspec[g2_plot] /= 2.0 * np.where(pspec[g2_plot] > 0, pspec[g2_plot], np.nan)
-        pspec0 = np.sqrt(np.clip(pspec0, 0, None))
-
-        xx1 = np.array([min_dt / 2, tmin_fit])
-        xx2 = np.array([tmin_fit, max_dt * 2])
-        ax.plot(xx1, xx1 * np.exp(mu0 / 2.0), 'r-', alpha=0.5, lw=1.0)
-        ax.plot(
-            xx2,
-            np.exp(0.5 * mu0 - (slope - 1) * np.log(tmin_fit) + slope * np.log(xx2)),
-            'r-',
-            alpha=0.5,
-            lw=1.0,
+        return (
+            -(1j**self.m)
+            / np.sqrt(gamma_fn(self.m + 0.5))
+            * (omega**self.m)
+            * np.exp(-0.5 * (omega**2))
         )
-        ax.errorbar(
-            tau[g2_plot],
-            pspec[g2_plot],
-            yerr=dpspec[g2_plot],
-            xerr=0.5 * (dta1 - dta)[g2_plot],
-            fmt='bo',
-            capsize=0,
-            linestyle='None',
-            markersize=2.0,
-            elinewidth=1.0,
-        )
-        if not is_upper_limit and tmin_fit <= max_dt:
-            ax.plot(
-                tmin_fit,
-                tmin_fit * np.exp(mu0 / 2.0),
-                marker='o',
-                ms=5,
-                mfc='none',
-                mec='m',
-                mew=2.0,
-                linestyle='None',
-            )
 
-        pspec_g2 = pspec[g2_plot]
-        finite_g2 = np.isfinite(pspec_g2) & (pspec_g2 > 0)
-        if finite_g2.any():
-            i0 = np.flatnonzero(finite_g2)[np.argmax(pspec_g2[finite_g2])]
-            x1, y1 = tau[g2_plot][i0], pspec_g2[i0]
-            xx = np.array([min_dt / 2, max_dt * 2])
-            for i in range(-10, 11):
-                ax.plot(xx, y1 * xx / x1 * 2.0**i, 'k--', alpha=0.4, lw=0.8)
+    @property
+    def flambda(self):
+        """Fourier-equivalent wavelength conversion factor ``period / scale``."""
 
-            ax.set_xlim(tau[g2_plot][finite_g2].min() / 4.0, tau[g2_plot][finite_g2].max() * 1.5)
-            ax.set_ylim(pspec_g2[finite_g2].min() / 2.0, pspec_g2[finite_g2].max() * 1.5)
+        return 2.0 * np.pi / np.sqrt(self.m + 0.5)
 
-        if g_plot.sum() > 0:
-            ax.plot(
-                tau[g_plot],
-                np.sqrt(np.clip(pspec[g_plot], 0, None) + snr * dpspec[g_plot]),
-                'bv',
-                markersize=4.0,
-            )
-    else:
-        ok = (pspec > 0) & in_window
-        if ok.any():
-            ax.errorbar(
-                tau[ok],
-                np.sqrt(pspec[ok]),
-                yerr=0.5 * dpspec[ok] / np.sqrt(pspec[ok]),
-                fmt='bo',
-                capsize=0,
-                linestyle='None',
-                markersize=3,
-            )
+    @property
+    def coi(self):
+        """Cone-of-influence e-folding factor."""
 
-    ax.set_xscale('log')
-    ax.set_yscale('log')
-    legend_label = (
-        r'$\Delta t_{\rm min}<$' + rf'{mvt_val:.4f} s'
-        if is_upper_limit
-        else r'$\Delta t_{\rm min}=$' + rf'{mvt_val:.4f} $\pm$ {dtmin_val:.4f} s'
-    )
-    ax.legend(
-        [Line2D([], [], linestyle='None')],
-        [legend_label],
-        loc='upper left',
-        frameon=True,
-        handlelength=0,
-        handletextpad=0,
-    )
+        return 1.0 / np.sqrt(2.0)
 
 
-def build_cwt_mother(mother, param):
-    """Build a pycwt mother wavelet from a compact user-facing name.
+class MorletWavelet:
+    """Morlet mother wavelet (Torrence & Compo 1998)."""
+
+    def __init__(self, f0=6.0):
+        """Initialize the Morlet mother wavelet with central frequency ``f0``."""
+
+        f0_float = float(f0)
+        if not np.isfinite(f0_float) or f0_float <= 0:
+            raise ValueError('Morlet central frequency f0 must be positive')
+        self.f0 = f0_float
+        self.name = 'Morlet'
+
+    def psi_ft(self, omega):
+        """Evaluate the Fourier-domain mother wavelet at angular frequencies ``omega``."""
+
+        return (np.pi**-0.25) * np.exp(-0.5 * ((omega - self.f0) ** 2))
+
+    @property
+    def flambda(self):
+        """Fourier-equivalent wavelength conversion factor ``period / scale``."""
+
+        return (4.0 * np.pi) / (self.f0 + np.sqrt(2.0 + self.f0**2))
+
+    @property
+    def coi(self):
+        """Cone-of-influence e-folding factor."""
+
+        return 1.0 / np.sqrt(2.0)
+
+
+class PaulWavelet:
+    """Paul mother wavelet (Torrence & Compo 1998)."""
+
+    def __init__(self, m=4):
+        """Initialize the Paul mother wavelet with order ``m``."""
+
+        m_int = int(m)
+        if m_int < 1 or m_int != m:
+            raise ValueError('Paul wavelet order m must be a positive integer')
+        self.m = m_int
+        self.name = 'Paul'
+
+    def psi_ft(self, omega):
+        """Evaluate the Fourier-domain mother wavelet at angular frequencies ``omega``."""
+
+        result = np.zeros_like(omega, dtype=float)
+        pos_mask = omega > 0.0
+        if np.any(pos_mask):
+            norm = (2.0**self.m) / np.sqrt(self.m * float(math.factorial(2 * self.m - 1)))
+            pos_omega = omega[pos_mask]
+            result[pos_mask] = norm * (pos_omega**self.m) * np.exp(-pos_omega)
+
+        return result
+
+    @property
+    def flambda(self):
+        """Fourier-equivalent wavelength conversion factor ``period / scale``."""
+
+        return 4.0 * np.pi / (2 * self.m + 1)
+
+    @property
+    def coi(self):
+        """Cone-of-influence e-folding factor."""
+
+        return np.sqrt(2.0)
+
+
+def build_cwt_mother(mother, param=None):
+    """Build a Torrence & Compo (1998) mother wavelet from a compact name.
 
     Args:
         mother: Mother wavelet name. Supported values are
             ``'mexican_hat'``, ``'dog'``, ``'morlet'``, and ``'paul'``.
-        param: pycwt mother-wavelet parameter for ``dog``, ``morlet``,
-            or ``paul``. Ignored for ``'mexican_hat'``.
+        param: Optional mother-wavelet parameter for ``dog`` (default ``2``),
+            ``morlet`` (default ``6.0``), or ``paul`` (default ``4``).
+            Ignored for ``'mexican_hat'`` (fixed to ``DOG(2)``).
 
     Returns:
         Tuple ``(mother_name, mother_object)``.
     """
 
     mother_key = mother.lower().replace('-', '_').replace(' ', '_')
+
     if mother_key in ('mexican_hat', 'mexicanhat', 'ricker'):
-        return 'mexican_hat', pycwt.DOG(2)
+        return 'mexican_hat', DogWavelet(2)
     if mother_key == 'dog':
-        return 'dog', pycwt.DOG(param)
+        return 'dog', DogWavelet(2 if param is None else param)
     if mother_key == 'morlet':
-        return 'morlet', pycwt.Morlet(param)
+        return 'morlet', MorletWavelet(6.0 if param is None else param)
     if mother_key == 'paul':
-        return 'paul', pycwt.Paul(param)
+        return 'paul', PaulWavelet(4 if param is None else param)
 
     raise ValueError('unknown mother wavelet; expected mexican_hat, dog, morlet, or paul')
+
+
+def calculate_lag1_autocorr(series):
+    """Compute lag-1 Pearson autocorrelation, returning ``0.0`` if degenerate.
+
+    Args:
+        series: 1D float array (length >= 2).
+
+    Returns:
+        Finite lag-1 autocorrelation coefficient, or ``0.0`` when either
+        shifted slice has zero variance (e.g. a single-bin spike).
+    """
+
+    x0 = series[:-1]
+    x1 = series[1:]
+    if np.ptp(x0) == 0.0 or np.ptp(x1) == 0.0:
+        return 0.0
+    corr = float(np.corrcoef(x0, x1)[0, 1])
+
+    return corr if np.isfinite(corr) else 0.0
+
+
+def prepare_cwt_grid(
+    n0,
+    dt,
+    *,
+    mother='mexican_hat',
+    param=None,
+    s0=None,
+    dj=0.25,
+    max_time_scale=None,
+    require_power_of_two=True,
+):
+    """Validate CWT grid parameters and precompute the Fourier wavelet kernel.
+
+    Args:
+        n0: Number of time bins in the input light curve.
+        dt: Uniform bin width in seconds.
+        mother: Mother wavelet name.
+        param: Optional mother-wavelet parameter (dispatched per mother when ``None``).
+        s0: Smallest wavelet scale; defaults to ``2 * dt``.
+        dj: Scale spacing in powers of two.
+        max_time_scale: Optional maximum wavelet scale ``s``.
+        require_power_of_two: Require ``n0`` to be a power of two.
+
+    Returns:
+        Dict with validated grid metadata and precomputed ``psi_ft_bar``.
+    """
+
+    if n0 < 4:
+        raise ValueError('at least four samples are required')
+    if require_power_of_two and (n0 <= 0 or (n0 & (n0 - 1)) != 0):
+        raise ValueError(f'sample size for CWT is {n0}, which is not a power of 2')
+
+    dt = float(dt)
+    if not np.isfinite(dt) or dt <= 0:
+        raise ValueError('dt must be a positive finite scalar')
+
+    dj = float(dj)
+    if not np.isfinite(dj) or dj <= 0:
+        raise ValueError('dj must be a positive finite scalar')
+
+    mother_name, mother_obj = build_cwt_mother(mother, param)
+    resolved_param = mother_obj.f0 if mother_name == 'morlet' else mother_obj.m
+    s0 = 2.0 * dt if s0 is None else float(s0)
+    if not np.isfinite(s0) or s0 <= 0:
+        raise ValueError('s0 must be positive')
+
+    if max_time_scale is None:
+        J = int(np.floor(np.log2(n0 * dt / s0) / dj))
+    else:
+        max_time_scale = float(max_time_scale)
+        if not np.isfinite(max_time_scale) or max_time_scale <= s0:
+            raise ValueError('max_time_scale must be larger than s0')
+        J = int(np.floor(np.log2(max_time_scale / s0) / dj))
+    if J < 0:
+        raise ValueError('CWT scale grid is empty; check s0, dt, and max_time_scale')
+
+    nfft = int(2 ** np.ceil(np.log2(n0)))
+    scales = s0 * (2.0 ** (np.arange(0, J + 1) * dj))
+    ftfreqs = 2.0 * np.pi * fftfreq(nfft, dt)
+    psi_ft_bar = np.sqrt(scales[:, np.newaxis] * ftfreqs[1] * nfft) * np.conjugate(
+        mother_obj.psi_ft(scales[:, np.newaxis] * ftfreqs[np.newaxis, :])
+    )
+    flambda = float(mother_obj.flambda)
+    period = scales * flambda
+    freqs = 1.0 / period
+    coi = (
+        flambda
+        * float(mother_obj.coi)
+        * dt
+        * (n0 / 2.0 - np.abs(np.arange(0, n0) - (n0 - 1) / 2.0))
+    )
+
+    return {
+        'mother_name': mother_name,
+        'param': resolved_param,
+        'dt': dt,
+        's0': s0,
+        'dj': dj,
+        'J': J,
+        'nfft': nfft,
+        'scales': scales,
+        'period': period,
+        'freqs': freqs,
+        'coi': coi,
+        'ftfreqs': ftfreqs,
+        'psi_ft_bar': psi_ft_bar,
+    }
+
+
+def calculate_observed_cwt_spectrum(obs, grid, correct_scale):
+    """Evaluate the full CWT spectrum dictionary for one observed light curve.
+
+    Args:
+        obs: 1-D finite observed light-curve array matching ``grid``.
+        grid: Precomputed CWT grid dict returned by :func:`prepare_cwt_grid`.
+        correct_scale: When ``True``, divide ``global_ws`` by ``scales``.
+
+    Returns:
+        Dict containing the CWT arrays and global spectrum diagnostics.
+
+    Raises:
+        ValueError: If ``obs`` has zero or non-finite variance.
+    """
+
+    variance = float(np.var(obs))
+    if np.ptp(obs) == 0.0 or variance <= 0 or not np.isfinite(variance):
+        raise ValueError('data variance must be positive')
+
+    nfft = grid['nfft']
+    scales = grid['scales']
+
+    obs_norm = (obs - obs.mean()) / np.sqrt(variance)
+    autocorrelation = calculate_lag1_autocorr(obs_norm)
+    sig_ft = fft(obs_norm, n=nfft)
+    wave = ifft(sig_ft[np.newaxis, :] * grid['psi_ft_bar'], n=nfft, axis=1)[:, : obs.size]
+    power = wave.real**2 + wave.imag**2
+
+    global_ws = variance * np.mean(power, axis=1)
+    spectrum_power = global_ws / scales if correct_scale else global_ws
+
+    return {
+        'mode': 'cwt',
+        'mother': grid['mother_name'],
+        'param': grid['param'],
+        'dt': grid['dt'],
+        's0': grid['s0'],
+        'dj': grid['dj'],
+        'J': grid['J'],
+        'correct_scale': bool(correct_scale),
+        'autocorrelation': autocorrelation,
+        'period': grid['period'],
+        'scale': scales,
+        'global_ws': global_ws,
+        'spectrum_power': np.asarray(spectrum_power, dtype=float),
+        'power': power,
+        'wave': wave,
+        'freqs': grid['freqs'],
+        'coi': grid['coi'],
+        'fft': sig_ft[1 : nfft // 2] / np.sqrt(nfft),
+        'fftfreqs': grid['ftfreqs'][1 : nfft // 2] / (2.0 * np.pi),
+    }
 
 
 def calculate_cwt_spectrum(
@@ -1276,7 +1527,7 @@ def calculate_cwt_spectrum(
     dt,
     *,
     mother='mexican_hat',
-    param=2,
+    param=None,
     s0=None,
     dj=0.25,
     max_time_scale=None,
@@ -1285,23 +1536,33 @@ def calculate_cwt_spectrum(
 ):
     """Compute a continuous-wavelet global power spectrum for a light curve.
 
-    This follows the ``giacomov/mvts`` CWT path: standardize the input
-    series, use pycwt's continuous wavelet transform (Mexican Hat/DOG(2)
-    by default), average the wavelet power over time, and optionally use
-    the scale-corrected global spectrum as suggested by Liu et al. (2007).
+    Implements the Torrence & Compo (1998) FFT continuous wavelet transform
+    directly in NumPy/SciPy (Mexican Hat / DOG(2) by default), averages the
+    wavelet power over time, and applies the Liu et al. (2007) scale
+    rectification ``global_ws / scales`` when ``correct_scale=True``.
+
+    Note:
+        ``max_time_scale`` truncates the wavelet ``scale`` grid ``s``
+        (preserving compatibility with ``giacomov/mvts``). The corresponding
+        Fourier-equivalent period is ``period = scale * flambda`` (e.g.
+        ``flambda = 2 * pi / sqrt(2.5) ~ 3.974`` for ``'mexican_hat'``).
 
     Args:
         data: One-dimensional light curve values.
         dt: Uniform bin width in seconds.
-        mother: Mother wavelet name. Defaults to ``'mexican_hat'``.
-        param: pycwt mother-wavelet parameter for ``dog``, ``morlet``, or
-            ``paul``. Ignored for ``'mexican_hat'``, which is ``DOG(2)``.
-        s0: Smallest CWT scale. Defaults to ``2 * dt``.
+        mother: Mother wavelet name (``'mexican_hat'``, ``'dog'``,
+            ``'morlet'``, or ``'paul'``). Defaults to ``'mexican_hat'``.
+        param: Optional mother-wavelet parameter for ``dog`` (default ``2``),
+            ``morlet`` (default ``6.0``), or ``paul`` (default ``4``).
+            Ignored for ``'mexican_hat'``, which is ``DOG(2)``.
+        s0: Smallest CWT wavelet scale. Defaults to ``2 * dt``.
         dj: Scale spacing in powers of two. Defaults to ``0.25``.
-        max_time_scale: Optional maximum timescale used to truncate the
-            CWT scale grid.
+        max_time_scale: Optional maximum wavelet scale ``s`` used to
+            truncate the CWT scale grid (corresponding period is
+            ``scale * flambda``).
         correct_scale: When ``True``, expose ``spectrum_power`` as the
-            scale-corrected global wavelet spectrum.
+            Liu et al. (2007) scale-rectified global spectrum
+            ``global_ws / scales``; otherwise ``global_ws``.
         require_power_of_two: Preserve the upstream ``mvts`` requirement
             that the sample count is a power of two.
 
@@ -1317,65 +1578,109 @@ def calculate_cwt_spectrum(
     data = np.asarray(data, dtype=float)
     if data.ndim != 1:
         raise ValueError('data must be one-dimensional')
-    if data.size < 4:
-        raise ValueError('at least four samples are required')
     if not np.isfinite(data).all():
         raise ValueError('data must be finite')
-    if require_power_of_two and (data.size <= 0 or (data.size & (data.size - 1)) != 0):
-        raise ValueError(f'sample size for CWT is {data.size}, which is not a power of 2')
 
-    dt = float(dt)
-    if not np.isfinite(dt) or dt <= 0:
-        raise ValueError('dt must be a positive finite scalar')
+    grid = prepare_cwt_grid(
+        data.size,
+        dt,
+        mother=mother,
+        param=param,
+        s0=s0,
+        dj=dj,
+        max_time_scale=max_time_scale,
+        require_power_of_two=require_power_of_two,
+    )
 
-    variance = float(np.var(data))
-    if variance <= 0 or not np.isfinite(variance):
-        raise ValueError('data variance must be positive')
+    return calculate_observed_cwt_spectrum(data, grid, correct_scale)
 
-    mother_name, mother_obj = build_cwt_mother(mother, param)
-    s0 = 2.0 * dt if s0 is None else float(s0)
-    if s0 <= 0:
-        raise ValueError('s0 must be positive')
 
-    if max_time_scale is None:
-        J = int(np.floor(np.log2(data.size * dt / s0) / dj))
-    else:
-        max_time_scale = float(max_time_scale)
-        if max_time_scale <= s0:
-            raise ValueError('max_time_scale must be larger than s0')
-        J = int(np.floor(np.log2(max_time_scale / s0) / dj))
+def calculate_cwt_spectrum_batch(
+    data_2d,
+    dt,
+    *,
+    mother='mexican_hat',
+    param=None,
+    s0=None,
+    dj=0.25,
+    max_time_scale=None,
+    correct_scale=True,
+    require_power_of_two=True,
+    chunk_size=64,
+):
+    """Compute observed CWT spectrum (row 0) and batched MC spectra (rows 1:).
 
-    data_norm = (data - data.mean()) / np.sqrt(variance)
-    autocorrelation = float(np.corrcoef(data_norm[:-1], data_norm[1:])[0, 1])
+    Precomputes the Fourier-domain wavelet kernel matrix once and reuses it
+    across all Monte Carlo realisations. Zero-variance MC draws (possible in
+    very low-count null simulations) receive zero spectrum power rather than
+    raising.
 
-    wave, scales, freqs, coi, fft, fftfreqs = pycwt.cwt(data_norm, dt, dj, s0, J, mother_obj)
-    power = np.abs(wave) ** 2
-    period = scales * mother_obj.flambda()
-    global_ws = variance * (np.sum(power.conj().transpose(), axis=0) / data.size)
+    Args:
+        data_2d: 2-D array of shape ``(1 + nmc, nbin)`` with the observed
+            series in row 0 and null realisations in rows ``1:``.
+        dt, mother, param, s0, dj, max_time_scale, correct_scale,
+            require_power_of_two: Same as :func:`calculate_cwt_spectrum`.
+        chunk_size: Number of MC rows transformed per FFT batch to bound peak
+            memory.
 
-    spectrum_power = (global_ws + autocorrelation) / scales if correct_scale else global_ws
+    Returns:
+        Tuple ``(observed_spectrum_dict, null_spectrum_power)`` where
+        ``null_spectrum_power`` has shape ``(nmc, n_scales)``.
+    """
 
-    return {
-        'mode': 'cwt',
-        'mother': mother_name,
-        'param': 2 if mother_name == 'mexican_hat' else param,
-        'dt': dt,
-        's0': s0,
-        'dj': dj,
-        'J': J,
-        'correct_scale': bool(correct_scale),
-        'autocorrelation': autocorrelation,
-        'period': period,
-        'scale': scales,
-        'global_ws': global_ws,
-        'spectrum_power': np.asarray(spectrum_power, dtype=float),
-        'power': power,
-        'wave': wave,
-        'freqs': freqs,
-        'coi': coi,
-        'fft': fft,
-        'fftfreqs': fftfreqs,
-    }
+    series_2d = np.asarray(data_2d, dtype=float)
+    if series_2d.ndim != 2 or series_2d.shape[0] < 1:
+        raise ValueError('data_2d must be a non-empty 2-D array')
+    if not np.isfinite(series_2d).all():
+        raise ValueError('data_2d must be finite')
+
+    n_rows, n0 = series_2d.shape
+    grid = prepare_cwt_grid(
+        n0,
+        dt,
+        mother=mother,
+        param=param,
+        s0=s0,
+        dj=dj,
+        max_time_scale=max_time_scale,
+        require_power_of_two=require_power_of_two,
+    )
+
+    obs_spectrum = calculate_observed_cwt_spectrum(series_2d[0], grid, correct_scale)
+
+    nfft = grid['nfft']
+    scales = grid['scales']
+    psi_ft_bar = grid['psi_ft_bar']
+
+    nmc = n_rows - 1
+    null_power = np.zeros((nmc, scales.size), dtype=float)
+    if nmc == 0:
+        return obs_spectrum, null_power
+
+    mc = series_2d[1:]
+    mc_var = np.var(mc, axis=1)
+    mc_ptp = np.ptp(mc, axis=1)
+    pos_idx = np.flatnonzero((mc_ptp > 0.0) & (mc_var > 0.0))
+    if pos_idx.size == 0:
+        return obs_spectrum, null_power
+
+    mc_pos = mc[pos_idx]
+    var_pos = mc_var[pos_idx]
+    mc_norm = (mc_pos - np.mean(mc_pos, axis=1, keepdims=True)) / np.sqrt(var_pos)[:, np.newaxis]
+
+    step = max(int(chunk_size), 1)
+    for start in range(0, pos_idx.size, step):
+        stop = min(start + step, pos_idx.size)
+        sig_ft = fft(mc_norm[start:stop], n=nfft, axis=1)
+        wave_chunk = ifft(sig_ft[:, np.newaxis, :] * psi_ft_bar[np.newaxis, :, :], n=nfft, axis=2)[
+            :, :, :n0
+        ]
+        gws = var_pos[start:stop, np.newaxis] * np.mean(
+            wave_chunk.real**2 + wave_chunk.imag**2, axis=2
+        )
+        null_power[pos_idx[start:stop]] = gws / scales[np.newaxis, :] if correct_scale else gws
+
+    return obs_spectrum, null_power
 
 
 def estimate_cwt_tmv(period, spectrum_power, bg_hi, *, min_consecutive=2):
@@ -1428,11 +1733,16 @@ def estimate_cwt_tmv(period, spectrum_power, bg_hi, *, min_consecutive=2):
         quality = 'upper_limit'
     else:
         p0, p1 = period[first_idx - 1], period[first_idx]
-        y0 = np.log(spectrum_power[first_idx - 1]) - np.log(bg_hi[first_idx - 1])
-        y1 = np.log(spectrum_power[first_idx]) - np.log(bg_hi[first_idx])
-        if np.isfinite(y0) and np.isfinite(y1) and y1 != y0:
-            frac = np.clip(-y0 / (y1 - y0), 0.0, 1.0)
-            tmv = float(np.exp(np.log(p0) + frac * (np.log(p1) - np.log(p0))))
+        s0, s1 = spectrum_power[first_idx - 1], spectrum_power[first_idx]
+        b0, b1 = bg_hi[first_idx - 1], bg_hi[first_idx]
+        if s0 > 0.0 and s1 > 0.0 and b0 > 0.0 and b1 > 0.0 and p0 > 0.0 and p1 > 0.0:
+            y0 = np.log(s0) - np.log(b0)
+            y1 = np.log(s1) - np.log(b1)
+            if np.isfinite(y0) and np.isfinite(y1) and y1 != y0:
+                frac = np.clip(-y0 / (y1 - y0), 0.0, 1.0)
+                tmv = float(np.exp(np.log(p0) + frac * (np.log(p1) - np.log(p0))))
+            else:
+                tmv = float(p1)
         else:
             tmv = float(p1)
         is_upper_limit = False
@@ -1447,7 +1757,238 @@ def estimate_cwt_tmv(period, spectrum_power, bg_hi, *, min_consecutive=2):
     }
 
 
-class TxxPlotter:
+def set_diagnostic_axis(ax):
+    """Apply the shared tick/spine styling used by the temp-module plotter classes.
+
+    Args:
+        ax: Matplotlib Axes to style in place.
+    """
+
+    ax.minorticks_on()
+    ax.xaxis.set_ticks_position('both')
+    ax.yaxis.set_ticks_position('both')
+    ax.tick_params(axis='x', which='both', direction='in', labelcolor='k', colors='k')
+    ax.tick_params(axis='y', which='both', direction='in', labelcolor='k', colors='k')
+    ax.tick_params(which='major', width=1.0, length=5)
+    ax.tick_params(which='minor', width=1.0, length=3)
+
+
+def plot_haar_scaleogram(ax, dt, mvt_res, max_dt=100.0):
+    """Reproduce ``nrbutler/mvt``'s ``haar_power_mod`` scaleogram plot on ``ax``.
+
+    Ports the ``doplot`` block of the upstream ``haar_power_mod`` function
+    (see the reference ``test_haar_mod.png``) onto a caller-supplied Axes:
+    the sqrt-transformed flux-variation points with error bars, the fitted
+    noise-floor branch (flat) and signal branch (broken power law), the
+    break-point marker, a family of dotted power-law guide lines through
+    the peak point, and the below-threshold points drawn as their
+    ``snr``-sigma upper limits. Operates on copies of the diagnostic
+    arrays, so ``mvt_res`` is left untouched (safe to call more than
+    once, e.g. before JSON serialisation).
+
+    Args:
+        ax: Matplotlib Axes to draw on.
+        dt: Bin width in seconds (upstream's ``min_dt``).
+        mvt_res: A result dict as returned by
+            :meth:`~heapy.temp.mvt.MVT.calculate`.
+        max_dt: Optional scaleogram plotting limit. The default
+            ``100.0`` matches upstream's demonstration extent.
+    """
+
+    diag = mvt_res['diag']
+    is_upper_limit = mvt_res['is_upper_limit']
+    mvt_sec = mvt_res['mvt']
+    mvt_err_sec = mvt_res['mvt_err_lo']
+
+    ax.set_xlabel(r'$\Delta t$ (s)')
+    ax.set_ylabel(r'Flux Variation $\sigma_{X,\Delta t}$')
+
+    legend_label = (
+        r'$\Delta t_{\rm min}<$' + rf'{mvt_sec:.4f} s'
+        if is_upper_limit
+        else r'$\Delta t_{\rm min}=$' + rf'{mvt_sec:.4f} $\pm$ {mvt_err_sec:.4f} s'
+    )
+
+    if 'tau' not in diag or len(diag['tau']) == 0:
+        ax.set_xlim(dt * 0.5, max(float(max_dt), dt * 2.0))
+        ax.set_xscale('log')
+        ax.legend(
+            [Line2D([], [], linestyle='None')],
+            [legend_label],
+            loc='upper left',
+            frameon=True,
+            handlelength=0,
+            handletextpad=0,
+        )
+
+        return
+
+    tau = np.asarray(diag['tau'], dtype=float)
+    dta = np.asarray(diag['dta'], dtype=float)
+    dta1 = np.asarray(diag['dta1'], dtype=float)
+    pspec = np.asarray(diag['pspec'], dtype=float).copy()
+    dpspec = np.asarray(diag['dpspec'], dtype=float).copy()
+    noise_mask = np.asarray(diag['noise_mask'], dtype=bool)
+    signal_mask = np.asarray(diag['signal_mask'], dtype=bool)
+    snr = diag['snr']
+
+    min_dt = dt
+    max_dt = float(max_dt)
+
+    in_window = tau <= max_dt
+    noise_plot = noise_mask & in_window
+    signal_plot = signal_mask & in_window
+
+    has_positive_y = False
+    if 'ib1' in diag and signal_plot.sum() >= 2:
+        mu0 = diag['mu0']
+        slope = diag['slope']
+        tmin_fit = diag['tmin_fit']
+
+        pspec[signal_plot] = np.sqrt(np.clip(pspec[signal_plot], 0, None))
+        dpspec[signal_plot] /= 2.0 * np.where(pspec[signal_plot] > 0, pspec[signal_plot], np.nan)
+
+        noise_grid = np.array([min_dt / 2, tmin_fit])
+        signal_grid = np.array([tmin_fit, max_dt * 2])
+        ax.plot(noise_grid, noise_grid * np.exp(mu0 / 2.0), 'r-', alpha=0.5, lw=1.0)
+        ax.plot(
+            signal_grid,
+            np.exp(0.5 * mu0 - (slope - 1) * np.log(tmin_fit) + slope * np.log(signal_grid)),
+            'r-',
+            alpha=0.5,
+            lw=1.0,
+        )
+        ax.errorbar(
+            tau[signal_plot],
+            pspec[signal_plot],
+            yerr=dpspec[signal_plot],
+            xerr=0.5 * (dta1 - dta)[signal_plot],
+            fmt='bo',
+            capsize=0,
+            linestyle='None',
+            markersize=2.0,
+            elinewidth=1.0,
+        )
+        if not is_upper_limit and tmin_fit <= max_dt:
+            ax.plot(
+                tmin_fit,
+                tmin_fit * np.exp(mu0 / 2.0),
+                marker='o',
+                ms=5,
+                mfc='none',
+                mec='m',
+                mew=2.0,
+                linestyle='None',
+            )
+
+        pspec_sig = pspec[signal_plot]
+        finite_sig = np.isfinite(pspec_sig) & (pspec_sig > 0)
+        if finite_sig.any():
+            has_positive_y = True
+            peak_idx = np.flatnonzero(finite_sig)[np.argmax(pspec_sig[finite_sig])]
+            peak_tau, peak_sigma = tau[signal_plot][peak_idx], pspec_sig[peak_idx]
+            guide_grid = np.array([min_dt / 2, max_dt * 2])
+            for i in range(-10, 11):
+                ax.plot(
+                    guide_grid,
+                    peak_sigma * guide_grid / peak_tau * 2.0**i,
+                    'k--',
+                    alpha=0.4,
+                    lw=0.8,
+                )
+
+            ax.set_xlim(
+                tau[signal_plot][finite_sig].min() / 4.0,
+                tau[signal_plot][finite_sig].max() * 1.5,
+            )
+            ax.set_ylim(pspec_sig[finite_sig].min() / 2.0, pspec_sig[finite_sig].max() * 1.5)
+
+        if noise_plot.sum() > 0:
+            y_ul = np.sqrt(np.clip(pspec[noise_plot], 0, None) + snr * dpspec[noise_plot])
+            if np.any(np.isfinite(y_ul) & (y_ul > 0)):
+                has_positive_y = True
+            ax.plot(tau[noise_plot], y_ul, 'bv', markersize=4.0)
+    else:
+        valid_mask = np.isfinite(pspec) & (pspec > 0) & in_window
+        if valid_mask.any():
+            has_positive_y = True
+            ax.errorbar(
+                tau[valid_mask],
+                np.sqrt(pspec[valid_mask]),
+                yerr=0.5 * dpspec[valid_mask] / np.sqrt(pspec[valid_mask]),
+                fmt='bo',
+                capsize=0,
+                linestyle='None',
+                markersize=3,
+            )
+
+    ax.set_xscale('log')
+    if has_positive_y:
+        ax.set_yscale('log')
+    ax.legend(
+        [Line2D([], [], linestyle='None')],
+        [legend_label],
+        loc='upper left',
+        frameon=True,
+        handlelength=0,
+        handletextpad=0,
+    )
+
+
+class BaseTempPlotter:
+    """Shared base for two-panel temporal diagnostic plotters.
+
+    Provides the common stacked-panel initialization helper, analysis-window
+    shading, interactive display, and PDF saving/cleanup methods.
+
+    Attributes:
+        fig: Underlying matplotlib Figure.
+        ax_top: Top-panel Axes (light curve).
+        ax_bot: Bottom-panel Axes (analysis diagnostic).
+    """
+
+    def _init_stacked_panels(self, figsize):
+        """Initialize the standard 2:3 stacked figure layout."""
+
+        self.fig = plt.figure(figsize=figsize)
+        gs = self.fig.add_gridspec(5, 1, hspace=0.6)
+        self.ax_top = self.fig.add_subplot(gs[0:2, 0])
+        self.ax_bot = self.fig.add_subplot(gs[2:5, 0])
+        set_diagnostic_axis(self.ax_top)
+        set_diagnostic_axis(self.ax_bot)
+
+    def plot_analysis_window(self, analysis_window):
+        """Mark the light-curve interval used for the temporal calculation.
+
+        Args:
+            analysis_window: Window dictionary returned by
+                :func:`~heapy.temp.temp_util.resolve_analysis_window`.
+        """
+
+        if analysis_window['twin'] is not None:
+            self.ax_top.axvspan(
+                analysis_window['t1'], analysis_window['t2'], color='cyan', alpha=0.2, lw=0
+            )
+
+    def show(self):
+        """Display the figure interactively."""
+
+        plt.tight_layout()
+        plt.show()
+
+    def save(self, filename, dpi=300):
+        """Save the figure to ``filename`` and close it.
+
+        Args:
+            filename: Output file path; format inferred from extension.
+            dpi: Resolution in dots per inch.
+        """
+
+        self.fig.savefig(filename, bbox_inches='tight', pad_inches=0.1, dpi=dpi)
+        plt.close(self.fig)
+
+
+class TxxPlotter(BaseTempPlotter):
     """Composable two-panel diagnostic figure for Txx duration analysis.
 
     Top panel (:attr:`ax_top`): primary light-curve trace with optional
@@ -1457,7 +1998,7 @@ class TxxPlotter:
     level lines and the same Txx vertical markers overlaid. Compose by
     calling :meth:`plot_curve`, :meth:`plot_ccts`, and :meth:`plot_txx`
     in any order, then :meth:`save` or :meth:`show`. Mirrors the
-    :class:`~heapy.auto.signal_utils.SignalPlotter` API style.
+    :class:`~heapy.auto.signal_util.SignalPlotter` API style.
 
     Attributes:
         fig: Underlying matplotlib Figure.
@@ -1567,31 +2108,14 @@ class TxxPlotter:
             self.ax_top.axvline(t2, color='g', lw=1.0, ls='--')
             self.ax_bot.axvline(t1, color='g', lw=1.0, ls='--')
             self.ax_bot.axvline(t2, color='g', lw=1.0, ls='--')
-        for c in csf:
-            self.ax_bot.axhline(c, color='orange', lw=1.0)
+        for csf_level in csf:
+            self.ax_bot.axhline(csf_level, color='orange', lw=1.0)
         for c1, c2 in zip(csf1, csf2, strict=False):
             self.ax_bot.axhline(c1, color='orange', lw=1.0, ls='--')
             self.ax_bot.axhline(c2, color='orange', lw=1.0, ls='--')
 
-    def show(self):
-        """Display the figure interactively."""
 
-        plt.tight_layout()
-        plt.show()
-
-    def save(self, filename, dpi=300):
-        """Save the figure to ``filename`` and close it.
-
-        Args:
-            filename: Output file path; format inferred from extension.
-            dpi: Resolution in dots per inch.
-        """
-
-        self.fig.savefig(filename, bbox_inches='tight', pad_inches=0.1, dpi=dpi)
-        plt.close(self.fig)
-
-
-class LagPlotter:
+class LagPlotter(BaseTempPlotter):
     """Composable two-panel diagnostic figure for Lag cross-correlation analysis.
 
     Top panel (:attr:`ax_top`): the ``x`` and ``y`` net-count light
@@ -1615,12 +2139,7 @@ class LagPlotter:
             figsize: Width and height of the figure in inches.
         """
 
-        self.fig = plt.figure(figsize=figsize)
-        gs = self.fig.add_gridspec(5, 1, hspace=0.6)
-        self.ax_top = self.fig.add_subplot(gs[0:2, 0])
-        self.ax_bot = self.fig.add_subplot(gs[2:5, 0])
-        set_diagnostic_axis(self.ax_top)
-        set_diagnostic_axis(self.ax_bot)
+        self._init_stacked_panels(figsize)
         self.ax_top.set_xlabel('Time (s)')
         self.ax_top.set_ylabel('Counts')
         self.ax_bot.set_xlabel('Time delay (s)')
@@ -1674,39 +2193,14 @@ class LagPlotter:
         if itp_taus is not None:
             self.ax_bot.plot(itp_taus, itp_ccfs, c='r', lw=0.5, alpha=1.0)
 
-    def plot_analysis_window(self, analysis_window):
-        """Mark the light-curve interval used for the lag calculation."""
 
-        if analysis_window['twin'] is not None:
-            self.ax_top.axvspan(
-                analysis_window['t1'], analysis_window['t2'], color='cyan', alpha=0.2, lw=0
-            )
-
-    def show(self):
-        """Display the figure interactively."""
-
-        plt.tight_layout()
-        plt.show()
-
-    def save(self, filename, dpi=300):
-        """Save the figure to ``filename`` and close it.
-
-        Args:
-            filename: Output file path; format inferred from extension.
-            dpi: Resolution in dots per inch.
-        """
-
-        self.fig.savefig(filename, bbox_inches='tight', pad_inches=0.1, dpi=dpi)
-        plt.close(self.fig)
-
-
-class MvtPlotter:
+class MvtPlotter(BaseTempPlotter):
     """Composable two-panel diagnostic figure for Haar MVT analysis.
 
     Top panel (:attr:`ax_top`): the light curve with the fitted MVT
     marked. Bottom panel (:attr:`ax_bot`): the Haar scaleogram,
     reproducing ``nrbutler/mvt``'s ``haar_power_mod`` ``doplot`` figure
-    (see :func:`_plot_haar_scaleogram`). Compose by calling
+    (see :func:`plot_haar_scaleogram`). Compose by calling
     :meth:`plot_curve` and :meth:`plot_scaleogram` in any order, then
     :meth:`save` or :meth:`show`. Mirrors the :class:`TxxPlotter` API
     style.
@@ -1724,12 +2218,7 @@ class MvtPlotter:
             figsize: Width and height of the figure in inches.
         """
 
-        self.fig = plt.figure(figsize=figsize)
-        gs = self.fig.add_gridspec(5, 1, hspace=0.6)
-        self.ax_top = self.fig.add_subplot(gs[0:2, 0])
-        self.ax_bot = self.fig.add_subplot(gs[2:5, 0])
-        set_diagnostic_axis(self.ax_top)
-        set_diagnostic_axis(self.ax_bot)
+        self._init_stacked_panels(figsize)
         self.ax_top.set_xlabel('Time (s)')
         self.ax_top.set_ylabel('Rate (cts/s)')
 
@@ -1757,33 +2246,8 @@ class MvtPlotter:
 
         plot_haar_scaleogram(self.ax_bot, dt, mvt_res, max_dt=max_dt)
 
-    def plot_analysis_window(self, analysis_window):
-        """Mark the light-curve interval used for the MVT calculation."""
 
-        if analysis_window['twin'] is not None:
-            self.ax_top.axvspan(
-                analysis_window['t1'], analysis_window['t2'], color='cyan', alpha=0.2, lw=0
-            )
-
-    def show(self):
-        """Display the figure interactively."""
-
-        plt.tight_layout()
-        plt.show()
-
-    def save(self, filename, dpi=300):
-        """Save the figure to ``filename`` and close it.
-
-        Args:
-            filename: Output file path; format inferred from extension.
-            dpi: Resolution in dots per inch.
-        """
-
-        self.fig.savefig(filename, bbox_inches='tight', pad_inches=0.1, dpi=dpi)
-        plt.close(self.fig)
-
-
-class CwtPlotter:
+class CwtPlotter(BaseTempPlotter):
     """Composable two-panel diagnostic figure for CWT spectrum analysis.
 
     Top panel (:attr:`ax_top`): the background-subtracted light curve.
@@ -1799,19 +2263,23 @@ class CwtPlotter:
     """
 
     def __init__(self, figsize=(6, 7)):
-        """Create an empty two-panel CWT diagnostic figure."""
+        """Create an empty two-panel CWT diagnostic figure.
 
-        self.fig = plt.figure(figsize=figsize)
-        gs = self.fig.add_gridspec(5, 1, hspace=0.6)
-        self.ax_top = self.fig.add_subplot(gs[0:2, 0])
-        self.ax_bot = self.fig.add_subplot(gs[2:5, 0])
-        set_diagnostic_axis(self.ax_top)
-        set_diagnostic_axis(self.ax_bot)
+        Args:
+            figsize: Width and height of the figure in inches.
+        """
+
+        self._init_stacked_panels(figsize)
         self.ax_top.set_xlabel('Time (s)')
         self.ax_top.set_ylabel('Net counts')
 
     def plot_curve(self, time, ncts):
-        """Draw the background-subtracted count light curve."""
+        """Draw the background-subtracted count light curve.
+
+        Args:
+            time: Per-bin time grid.
+            ncts: Background-subtracted net counts aligned with ``time``.
+        """
 
         self.ax_top.plot(time, ncts, color='k', lw=1.0)
         self.ax_top.set_xlim([time[0], time[-1]])
@@ -1857,23 +2325,3 @@ class CwtPlotter:
         self.ax_bot.set_ylabel('Power')
         self.ax_bot.set_xscale('log')
         self.ax_bot.set_yscale('log')
-
-    def plot_analysis_window(self, analysis_window):
-        """Mark the light-curve interval used for the CWT calculation."""
-
-        if analysis_window['twin'] is not None:
-            self.ax_top.axvspan(
-                analysis_window['t1'], analysis_window['t2'], color='cyan', alpha=0.2, lw=0
-            )
-
-    def show(self):
-        """Display the figure interactively."""
-
-        plt.tight_layout()
-        plt.show()
-
-    def save(self, filename, dpi=300):
-        """Save the figure to ``filename`` and close it."""
-
-        self.fig.savefig(filename, bbox_inches='tight', pad_inches=0.1, dpi=dpi)
-        plt.close(self.fig)

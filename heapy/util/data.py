@@ -1,7 +1,8 @@
 """General-purpose data manipulation utilities for heapy.
 
 Provides helpers for 2D matrix operations (transpose, pad, pop),
-interval arithmetic (intersection, union), histogram rebinning with
+interval and bin-grid operations (intersection, union,
+``indices_in_intervals``, ``parse_bin_grid``), histogram rebinning with
 statistical significance criteria (gstat / cstat / pgstat), array
 utilities (scale, asymmetric Gaussian sampling), and LaTeX formatting
 helpers.
@@ -13,6 +14,9 @@ import warnings
 import numpy as np
 
 from .significance import pgsig, ppsig
+from .tools import validate_scalar
+
+_ALLOWED_REBIN_STATS = ('gstat', 'cstat', 'pgstat', None)
 
 
 def transpose_2d_matrix(data):
@@ -49,14 +53,17 @@ def pad_2d_matrix(data, fillvalue='-'):
     if not data or not isinstance(data[0], (list, np.ndarray, tuple)):
         msg = 'Input "data" must be a 2-D list or array.'
         warnings.warn(msg, UserWarning, stacklevel=2)
+
         return False
 
     try:
         transposed = zip_longest(*data, fillvalue=fillvalue)
         padded_data = list(map(list, zip(*transposed, strict=False)))
+
         return padded_data
     except Exception as e:
         warnings.warn(f'Padding failed: {e}', UserWarning, stacklevel=2)
+
         return False
 
 
@@ -75,56 +82,15 @@ def pop_2d_matrix(data, popvalue='-'):
     if not data or not isinstance(data[0], (list, np.ndarray, tuple)):
         msg = 'Input "data" must be a 2-D list or array-like structure.'
         warnings.warn(msg, UserWarning, stacklevel=2)
+
         return False
 
     try:
         return [[item for item in row if item != popvalue] for row in data]
     except Exception as e:
         warnings.warn(f'Popping failed: {e}', UserWarning, stacklevel=2)
+
         return False
-
-
-def intersection(A, B):
-    """Compute the intersection of two lists of intervals.
-
-    Args:
-        A: List of intervals in the form
-            ``[[a1_start, a1_end], [a2_start, a2_end], ...]``.
-        B: List of intervals in the form
-            ``[[b1_start, b1_end], [b2_start, b2_end], ...]``.
-
-    Returns:
-        A list of intervals representing the intersection of ``A`` and
-        ``B``.  Returns an empty list if either input is empty.
-    """
-
-    if not A or not B:
-        return []
-
-    arr_a = np.array(A)
-    arr_b = np.array(B)
-
-    arr_a = arr_a[np.argsort(arr_a[:, -1])]
-    arr_b = arr_b[np.argsort(arr_b[:, -1])]
-
-    i, j = 0, 0
-    res = []
-    while i < len(arr_a) and j < len(arr_b):
-        a_start, a_end = arr_a[i, 0], arr_a[i, 1]
-        b_start, b_end = arr_b[j, 0], arr_b[j, 1]
-
-        low = max(a_start, b_start)
-        high = min(a_end, b_end)
-
-        if low < high:
-            res.append([low, high])
-
-        if a_end < b_end:
-            i += 1
-        else:
-            j += 1
-
-    return res
 
 
 def union(bins):
@@ -147,14 +113,202 @@ def union(bins):
 
     sorted_bins = sorted(bins, key=lambda x: x[0])
 
-    res = []
+    merged = []
     for current in sorted_bins:
-        if not res or current[0] > res[-1][1]:
-            res.append(list(current[:2]))
+        if not merged or current[0] > merged[-1][1]:
+            merged.append(list(current[:2]))
         else:
-            res[-1][1] = max(res[-1][1], current[1])
+            merged[-1][1] = max(merged[-1][1], current[1])
 
-    return res
+    return merged
+
+
+def intersection(A, B):
+    """Compute the intersection of two lists of intervals.
+
+    Args:
+        A: List of intervals in the form
+            ``[[a1_start, a1_end], [a2_start, a2_end], ...]``.
+        B: List of intervals in the form
+            ``[[b1_start, b1_end], [b2_start, b2_end], ...]``.
+
+    Returns:
+        A list of intervals representing the intersection of ``A`` and
+        ``B``.  Returns an empty list if either input is empty.
+    """
+
+    if A is None or B is None or len(A) == 0 or len(B) == 0:
+        return []
+
+    merged_a = union(A)
+    merged_b = union(B)
+
+    i, j = 0, 0
+    overlaps = []
+    while i < len(merged_a) and j < len(merged_b):
+        a_start, a_end = merged_a[i][0], merged_a[i][1]
+        b_start, b_end = merged_b[j][0], merged_b[j][1]
+
+        low = max(a_start, b_start)
+        high = min(a_end, b_end)
+
+        if low < high:
+            overlaps.append([low, high])
+
+        if a_end < b_end:
+            i += 1
+        else:
+            j += 1
+
+    return overlaps
+
+
+def indices_in_intervals(lbins, rbins, intervals):
+    """Return sorted unique bin indices that overlap any given interval.
+
+    A bin ``[lbins[i], rbins[i])`` overlaps interval ``[low, upp)`` when
+    neither ``rbins[i] <= low`` nor ``lbins[i] >= upp`` holds.
+
+    Args:
+        lbins: Left edges of each bin.
+        rbins: Right edges of each bin (same length as ``lbins``).
+        intervals: Iterable of ``(low, upp)`` pairs.
+
+    Returns:
+        Sorted unique integer indices; empty result is
+        ``np.array([], dtype=int)`` with shape ``(0,)``.
+    """
+
+    lbins_arr = np.asarray(lbins, dtype=float)
+    rbins_arr = np.asarray(rbins, dtype=float)
+    if lbins_arr.size == 0 or intervals is None or len(intervals) == 0:
+        return np.array([], dtype=int)
+
+    interval_arr = np.atleast_2d(np.asarray(intervals, dtype=float))
+    if interval_arr.size == 0:
+        return np.array([], dtype=int)
+
+    if lbins_arr.size * interval_arr.shape[0] <= 1_000_000:
+        mask = np.any(
+            (rbins_arr[:, np.newaxis] > interval_arr[:, 0])
+            & (lbins_arr[:, np.newaxis] < interval_arr[:, 1]),
+            axis=1,
+        )
+    else:
+        mask = np.zeros(lbins_arr.shape[0], dtype=bool)
+        for low, upp in interval_arr:
+            mask |= (rbins_arr > low) & (lbins_arr < upp)
+
+    return np.flatnonzero(mask)
+
+
+def parse_bin_grid(bins, exp=None, n_counts=None):
+    """Parse and validate 1D strictly increasing bin edges and exposures.
+
+    Args:
+        bins: 1D array-like of bin edges (length ``N + 1``).
+        exp: Optional 1D array-like of per-bin exposures (length ``N``);
+            defaults to bin widths.
+        n_counts: Optional expected bin count ``N``; when provided,
+            verifies ``len(bins) == n_counts + 1``.
+
+    Returns:
+        Tuple ``(bins, lbins, rbins, binsize, exp)`` of float64 arrays.
+
+    Raises:
+        TypeError: If ``bins`` has wrong dimensionality/length, ``exp``
+            has mismatched size, or any exposure exceeds its bin width.
+        ValueError: If ``bins`` is not finite/strictly increasing or any
+            exposure is non-finite or ``<= 0``.
+    """
+
+    bins = np.array(bins, dtype=float, copy=True)
+    if n_counts is not None:
+        if bins.ndim != 1 or bins.size != (n_counts + 1):
+            raise TypeError(f'expected size(bins) = {n_counts} + 1')
+    elif bins.ndim != 1 or bins.size < 2:
+        raise TypeError('expected bins to be one-dimensional bin edges')
+
+    lbins = bins[:-1]
+    rbins = bins[1:]
+    binsize = rbins - lbins
+    if not (np.all(np.isfinite(bins)) and np.all(binsize > 0)):
+        raise ValueError('expected bins to be finite and strictly increasing')
+
+    exp_arr = binsize.copy() if exp is None else np.array(exp, dtype=float, copy=True)
+    if exp_arr.ndim != 1 or (exp_arr.size + 1) != bins.size:
+        raise TypeError('expected size(exp) + 1 = size(bins)')
+    if not (np.all(np.isfinite(exp_arr)) and np.all(exp_arr > 0)):
+        raise ValueError('expected finite exp > 0')
+    # allow floating-point edge-difference roundoff (e.g. np.diff(np.arange(6) * 0.1))
+    # while still rejecting genuinely over-exposed bins, then clamp to binsize
+    edge_scale = np.maximum(np.abs(lbins), np.abs(rbins))
+    exp_tol = np.minimum(np.maximum(1e-12 * binsize, 8.0 * np.spacing(edge_scale)), 1e-2 * binsize)
+    if not np.all(exp_arr <= binsize + exp_tol):
+        raise TypeError('expected exp <= binsize')
+    exp_arr = np.minimum(exp_arr, binsize)
+
+    return bins, lbins, rbins, binsize, exp_arr
+
+
+def _normalize_rebin_inputs(
+    stat,
+    cts,
+    cts_err,
+    bcts,
+    bcts_err,
+    min_sigma,
+    min_evt,
+    backscale,
+    is_multi=False,
+):
+    """Validate and fill default arrays/thresholds for one rebinning dataset."""
+
+    if stat not in _ALLOWED_REBIN_STATS:
+        raise ValueError(f'unsupported stat: {stat}')
+
+    if stat == 'gstat' and cts_err is None:
+        raise ValueError(
+            "stat='gstat' requires cts_err_list entry"
+            if is_multi
+            else "stat='gstat' requires cts_err"
+        )
+    if stat == 'cstat' and bcts is None:
+        raise ValueError(
+            "stat='cstat' requires bcts_list entry" if is_multi else "stat='cstat' requires bcts"
+        )
+    if stat == 'pgstat' and (bcts is None or bcts_err is None):
+        raise ValueError(
+            "stat='pgstat' requires bcts_list and bcts_err_list entries"
+            if is_multi
+            else "stat='pgstat' requires bcts and bcts_err"
+        )
+
+    cts_err = np.zeros_like(cts, dtype=float) if cts_err is None else cts_err
+    bcts = np.zeros_like(cts, dtype=float) if bcts is None else bcts
+    bcts_err = np.zeros_like(cts, dtype=float) if bcts_err is None else bcts_err
+    min_sigma = -np.inf if min_sigma is None else min_sigma
+    min_evt = 0 if min_evt is None else min_evt
+    backscale = 1.0 if backscale is None else validate_scalar('backscale', backscale, float, gt=0.0)
+
+    return cts_err, bcts, bcts_err, min_sigma, min_evt, backscale
+
+
+def _calc_rebin_sigma(stat, sum_cts, sum_bcts, sum_cts_err, sum_bcts_err, backscale):
+    """Compute significance for accumulated counts under ``stat``."""
+
+    if stat == 'gstat':
+        return sum_cts / sum_cts_err if sum_cts_err > 0 else -np.inf
+    if stat == 'pgstat':
+        return (
+            pgsig(sum_cts, sum_bcts * backscale, sum_bcts_err * backscale)
+            if sum_bcts_err > 0
+            else -np.inf
+        )
+    if stat == 'cstat':
+        return ppsig(sum_cts, sum_bcts, backscale)
+
+    return 0.0
 
 
 def rebin(
@@ -203,103 +357,55 @@ def rebin(
         count errors for each merged bin.
     """
 
-    _allowed_stat = ['gstat', 'cstat', 'pgstat', None]
-
-    assert stat in _allowed_stat, f'unsupported stat: {stat}'
-
-    if stat == 'gstat':
-        assert cts_err is not None
-
-    if stat == 'cstat':
-        assert bcts is not None
-
-    if stat == 'pgstat':
-        assert bcts is not None
-        assert bcts_err is not None
-
-    if cts_err is None:
-        cts_err = np.zeros_like(cts, dtype=float)
-
-    if bcts is None:
-        bcts = np.zeros_like(cts, dtype=float)
-
-    if bcts_err is None:
-        bcts_err = np.zeros_like(cts, dtype=float)
-
-    if min_sigma is None:
-        min_sigma = -np.inf
-
-    if min_evt is None:
-        min_evt = 0
-
+    cts_err, bcts, bcts_err, min_sigma, min_evt, backscale = _normalize_rebin_inputs(
+        stat, cts, cts_err, bcts, bcts_err, min_sigma, min_evt, backscale, is_multi=False
+    )
     if max_bin is None:
         max_bin = np.inf
 
-    if backscale is None:
-        backscale = 1
-
     new_bins, new_cts, new_cts_err, new_bcts, new_bcts_err = [], [], [], [], []
-    cc, cb, cc_err, cb_err, j, k = 0, 0, 0, 0, 0, 0
+    sum_cts, sum_bcts, sum_cts_err, sum_bcts_err = 0.0, 0.0, 0.0, 0.0
+    start_idx = 0
 
     for i in range(len(bins)):
-        ci = cts[i]
-        bi = bcts[i]
-        ci_err = cts_err[i]
-        bi_err = bcts_err[i]
+        sum_cts += cts[i]
+        sum_bcts += bcts[i]
+        sum_cts_err = np.sqrt(sum_cts_err**2 + cts_err[i] ** 2)
+        sum_bcts_err = np.sqrt(sum_bcts_err**2 + bcts_err[i] ** 2)
 
-        cc += ci
-        cb += bi
-        cc_err = np.sqrt(cc_err**2 + ci_err**2)
-        cb_err = np.sqrt(cb_err**2 + bi_err**2)
+        sigma = _calc_rebin_sigma(stat, sum_cts, sum_bcts, sum_cts_err, sum_bcts_err, backscale)
+        net_cts = sum_cts - sum_bcts * backscale
 
-        if stat == 'gstat':
-            sigma = cc / cc_err
-        elif stat == 'pgstat':
-            sigma = pgsig(cc, cb * backscale, cb_err * backscale)
-        elif stat == 'cstat':
-            sigma = ppsig(cc, cb * backscale, 1)
-        elif stat is None:
-            sigma = 0
+        if ((sigma >= min_sigma) and (net_cts >= min_evt)) or ((i - start_idx + 1) == max_bin):
+            new_bins.append([bins[start_idx][0], bins[i][1]])
+            new_cts.append(sum_cts)
+            new_bcts.append(sum_bcts)
+            new_cts_err.append(sum_cts_err)
+            new_bcts_err.append(sum_bcts_err)
+            sum_cts, sum_bcts, sum_cts_err, sum_bcts_err = 0.0, 0.0, 0.0, 0.0
+            start_idx = i + 1
+
+    if start_idx < len(bins):
+        if new_bins:
+            new_bins[-1][1] = bins[-1][1]
+            new_cts[-1] += sum_cts
+            new_bcts[-1] += sum_bcts
+            new_cts_err[-1] = np.sqrt(new_cts_err[-1] ** 2 + sum_cts_err**2)
+            new_bcts_err[-1] = np.sqrt(new_bcts_err[-1] ** 2 + sum_bcts_err**2)
         else:
-            raise AttributeError(f'unsupported stat: {stat}')
+            new_bins.append([bins[start_idx][0], bins[-1][1]])
+            new_cts.append(sum_cts)
+            new_bcts.append(sum_bcts)
+            new_cts_err.append(sum_cts_err)
+            new_bcts_err.append(sum_bcts_err)
 
-        evt = cc - cb * backscale
-
-        if ((sigma >= min_sigma) and (evt >= min_evt)) or ((i - j + 1) == max_bin):
-            new_bins.append([bins[j][0], bins[i][1]])
-            new_cts.append(cc)
-            new_bcts.append(cb)
-            new_cts_err.append(cc_err)
-            new_bcts_err.append(cb_err)
-            cc, cb, cc_err, cb_err = 0, 0, 0, 0
-            j = i + 1
-            k += 1
-
-        if (
-            (i == len(bins) - 1)
-            and ((sigma < min_sigma) or (evt < min_evt))
-            and (i - j + 1) < max_bin
-        ):
-            if k >= 1:
-                new_bins[k - 1][1] = bins[i][1]
-                new_cts[k - 1] = new_cts[k - 1] + cc
-                new_bcts[k - 1] = new_bcts[k - 1] + cb
-                new_cts_err[k - 1] = np.sqrt(new_cts_err[k - 1] ** 2 + cc_err**2)
-                new_bcts_err[k - 1] = np.sqrt(new_bcts_err[k - 1] ** 2 + cb_err**2)
-            else:
-                new_bins.append([bins[j][0], bins[i][1]])
-                new_cts.append(cc)
-                new_bcts.append(cb)
-                new_cts_err.append(cc_err)
-                new_bcts_err.append(cb_err)
-
-    new_bins = np.array(new_bins)
-    new_cts = np.array(new_cts)
-    new_cts_err = np.array(new_cts_err)
-    new_bcts = np.array(new_bcts)
-    new_bcts_err = np.array(new_bcts_err)
-
-    return new_bins, new_cts, new_cts_err, new_bcts, new_bcts_err
+    return (
+        np.array(new_bins),
+        np.array(new_cts),
+        np.array(new_cts_err),
+        np.array(new_bcts),
+        np.array(new_bcts_err),
+    )
 
 
 def multi_rebin(
@@ -351,149 +457,115 @@ def multi_rebin(
         counts, and background count errors for every dataset.
     """
 
-    _allowed_stat = ['gstat', 'cstat', 'pgstat', None]
+    n_datasets = len(cts_list)
+    if n_datasets == 0:
+        raise ValueError('cts_list cannot be empty')
 
-    multi = len(cts_list)
+    stats = [None] * n_datasets if stat_list is None else list(stat_list)
+    cts_errs = [None] * n_datasets if cts_err_list is None else list(cts_err_list)
+    bcts_arrays = [None] * n_datasets if bcts_list is None else list(bcts_list)
+    bcts_errs = [None] * n_datasets if bcts_err_list is None else list(bcts_err_list)
+    min_sigmas = [None] * n_datasets if min_sigma_list is None else list(min_sigma_list)
+    min_evts = [None] * n_datasets if min_evt_list is None else list(min_evt_list)
+    backscales = [None] * n_datasets if backscale_list is None else list(backscale_list)
 
-    if stat_list is None:
-        stat_list = [None] * multi
+    for ds_idx in range(n_datasets):
+        (
+            cts_errs[ds_idx],
+            bcts_arrays[ds_idx],
+            bcts_errs[ds_idx],
+            min_sigmas[ds_idx],
+            min_evts[ds_idx],
+            backscales[ds_idx],
+        ) = _normalize_rebin_inputs(
+            stats[ds_idx],
+            cts_list[ds_idx],
+            cts_errs[ds_idx],
+            bcts_arrays[ds_idx],
+            bcts_errs[ds_idx],
+            min_sigmas[ds_idx],
+            min_evts[ds_idx],
+            backscales[ds_idx],
+            is_multi=True,
+        )
 
-    if cts_err_list is None:
-        cts_err_list = [None] * multi
+    new_bins = []
+    new_cts_list = [[] for _ in range(n_datasets)]
+    new_cts_err_list = [[] for _ in range(n_datasets)]
+    new_bcts_list = [[] for _ in range(n_datasets)]
+    new_bcts_err_list = [[] for _ in range(n_datasets)]
 
-    if bcts_list is None:
-        bcts_list = [None] * multi
-
-    if bcts_err_list is None:
-        bcts_err_list = [None] * multi
-
-    if min_sigma_list is None:
-        min_sigma_list = [None] * multi
-
-    if min_evt_list is None:
-        min_evt_list = [None] * multi
-
-    if backscale_list is None:
-        backscale_list = [None] * multi
-
-    for n in range(multi):
-        assert stat_list[n] in _allowed_stat, f'unsupported stat: {stat_list[n]}'
-
-        if stat_list[n] == 'gstat':
-            assert cts_err_list[n] is not None
-
-        if stat_list[n] == 'cstat':
-            assert bcts_list[n] is not None
-
-        if stat_list[n] == 'pgstat':
-            assert bcts_list[n] is not None
-            assert bcts_err_list[n] is not None
-
-        if cts_err_list[n] is None:
-            cts_err_list[n] = np.zeros_like(cts_list[n], dtype=float)
-
-        if bcts_list[n] is None:
-            bcts_list[n] = np.zeros_like(cts_list[n], dtype=float)
-
-        if bcts_err_list[n] is None:
-            bcts_err_list[n] = np.zeros_like(cts_list[n], dtype=float)
-
-        if min_sigma_list[n] is None:
-            min_sigma_list[n] = -np.inf
-
-        if min_evt_list[n] is None:
-            min_evt_list[n] = 0
-
-        if backscale_list[n] is None:
-            backscale_list[n] = 1
-
-    new_bins, new_cts_list, new_cts_err_list = (
-        [],
-        [[] for _ in range(multi)],
-        [[] for _ in range(multi)],
-    )
-    new_bcts_list, new_bcts_err_list = [[] for _ in range(multi)], [[] for _ in range(multi)]
-
-    j, k = 0, 0
-    cc_list, cb_list = [0] * multi, [0] * multi
-    cc_err_list, cb_err_list = [0] * multi, [0] * multi
-    rebin_flag = [False] * multi
-    last_flag = [False] * multi
+    start_idx = 0
+    sum_cts_list = [0.0] * n_datasets
+    sum_bcts_list = [0.0] * n_datasets
+    sum_cts_err_list = [0.0] * n_datasets
+    sum_bcts_err_list = [0.0] * n_datasets
 
     for i in range(len(bins)):
-        for n in range(multi):
-            ci = cts_list[n][i]
-            bi = bcts_list[n][i]
-            ci_err = cts_err_list[n][i]
-            bi_err = bcts_err_list[n][i]
+        all_pass = True
+        for ds_idx in range(n_datasets):
+            sum_cts_list[ds_idx] += cts_list[ds_idx][i]
+            sum_bcts_list[ds_idx] += bcts_arrays[ds_idx][i]
+            sum_cts_err_list[ds_idx] = np.sqrt(
+                sum_cts_err_list[ds_idx] ** 2 + cts_errs[ds_idx][i] ** 2
+            )
+            sum_bcts_err_list[ds_idx] = np.sqrt(
+                sum_bcts_err_list[ds_idx] ** 2 + bcts_errs[ds_idx][i] ** 2
+            )
 
-            cc_list[n] = cc_list[n] + ci
-            cb_list[n] = cb_list[n] + bi
-            cc_err_list[n] = np.sqrt(cc_err_list[n] ** 2 + ci_err**2)
-            cb_err_list[n] = np.sqrt(cb_err_list[n] ** 2 + bi_err**2)
+            sigma = _calc_rebin_sigma(
+                stats[ds_idx],
+                sum_cts_list[ds_idx],
+                sum_bcts_list[ds_idx],
+                sum_cts_err_list[ds_idx],
+                sum_bcts_err_list[ds_idx],
+                backscales[ds_idx],
+            )
+            net_cts = sum_cts_list[ds_idx] - sum_bcts_list[ds_idx] * backscales[ds_idx]
+            if not ((sigma >= min_sigmas[ds_idx]) and (net_cts >= min_evts[ds_idx])):
+                all_pass = False
 
-            if stat_list[n] == 'gstat':
-                sigma = cc_list[n] / cc_err_list[n]
-            elif stat_list[n] == 'pgstat':
-                sigma = pgsig(
-                    cc_list[n], cb_list[n] * backscale_list[n], cb_err_list[n] * backscale_list[n]
+        if all_pass:
+            new_bins.append([bins[start_idx][0], bins[i][1]])
+            for ds_idx in range(n_datasets):
+                new_cts_list[ds_idx].append(sum_cts_list[ds_idx])
+                new_bcts_list[ds_idx].append(sum_bcts_list[ds_idx])
+                new_cts_err_list[ds_idx].append(sum_cts_err_list[ds_idx])
+                new_bcts_err_list[ds_idx].append(sum_bcts_err_list[ds_idx])
+
+            sum_cts_list = [0.0] * n_datasets
+            sum_bcts_list = [0.0] * n_datasets
+            sum_cts_err_list = [0.0] * n_datasets
+            sum_bcts_err_list = [0.0] * n_datasets
+            start_idx = i + 1
+
+    if start_idx < len(bins):
+        if new_bins:
+            new_bins[-1][1] = bins[-1][1]
+            for ds_idx in range(n_datasets):
+                new_cts_list[ds_idx][-1] += sum_cts_list[ds_idx]
+                new_bcts_list[ds_idx][-1] += sum_bcts_list[ds_idx]
+                new_cts_err_list[ds_idx][-1] = np.sqrt(
+                    new_cts_err_list[ds_idx][-1] ** 2 + sum_cts_err_list[ds_idx] ** 2
                 )
-            elif stat_list[n] == 'cstat':
-                sigma = ppsig(cc_list[n], cb_list[n] * backscale_list[n], 1)
-            elif stat_list[n] is None:
-                sigma = 0
-            else:
-                raise AttributeError(f'unsupported stat: {stat_list[n]}')
+                new_bcts_err_list[ds_idx][-1] = np.sqrt(
+                    new_bcts_err_list[ds_idx][-1] ** 2 + sum_bcts_err_list[ds_idx] ** 2
+                )
+        else:
+            new_bins.append([bins[start_idx][0], bins[-1][1]])
+            for ds_idx in range(n_datasets):
+                new_cts_list[ds_idx].append(sum_cts_list[ds_idx])
+                new_bcts_list[ds_idx].append(sum_bcts_list[ds_idx])
+                new_cts_err_list[ds_idx].append(sum_cts_err_list[ds_idx])
+                new_bcts_err_list[ds_idx].append(sum_bcts_err_list[ds_idx])
 
-            evt = cc_list[n] - cb_list[n] * backscale_list[n]
-
-            if (sigma >= min_sigma_list[n]) and (evt >= min_evt_list[n]):
-                rebin_flag[n] = True
-
-            if (i == len(bins) - 1) and ((sigma < min_sigma_list[n]) or (evt < min_evt_list[n])):
-                last_flag[n] = True
-
-        if False not in rebin_flag:
-            new_bins.append([bins[j][0], bins[i][1]])
-            for n in range(multi):
-                new_cts_list[n].append(cc_list[n])
-                new_bcts_list[n].append(cb_list[n])
-                new_cts_err_list[n].append(cc_err_list[n])
-                new_bcts_err_list[n].append(cb_err_list[n])
-
-            rebin_flag = [False] * multi
-            cc_list, cb_list = [0] * multi, [0] * multi
-            cc_err_list, cb_err_list = [0] * multi, [0] * multi
-            j = i + 1
-            k += 1
-
-        if True in last_flag:
-            if k >= 1:
-                for n in range(multi):
-                    new_bins[k - 1][1] = bins[i][1]
-                    new_cts_list[n][k - 1] = new_cts_list[n][k - 1] + cc_list[n]
-                    new_bcts_list[n][k - 1] = new_bcts_list[n][k - 1] + cb_list[n]
-                    new_cts_err_list[n][k - 1] = np.sqrt(
-                        new_cts_err_list[n][k - 1] ** 2 + cc_err_list[n] ** 2
-                    )
-                    new_bcts_err_list[n][k - 1] = np.sqrt(
-                        new_bcts_err_list[n][k - 1] ** 2 + cb_err_list[n] ** 2
-                    )
-            else:
-                new_bins.append([bins[j][0], bins[i][1]])
-                for n in range(multi):
-                    new_cts_list[n].append(cc_list[n])
-                    new_bcts_list[n].append(cb_list[n])
-                    new_cts_err_list[n].append(cc_err_list[n])
-                    new_bcts_err_list[n].append(cb_err_list[n])
-
-    new_bins = np.array(new_bins)
-    new_cts_list = [np.array(cts) for cts in new_cts_list]
-    new_cts_err_list = [np.array(cts_err) for cts_err in new_cts_err_list]
-    new_bcts_list = [np.array(bcts) for bcts in new_bcts_list]
-    new_bcts_err_list = [np.array(bcts_err) for bcts_err in new_bcts_err_list]
-
-    return new_bins, new_cts_list, new_cts_err_list, new_bcts_list, new_bcts_err_list
+    return (
+        np.array(new_bins),
+        [np.array(cts) for cts in new_cts_list],
+        [np.array(cts_err) for cts_err in new_cts_err_list],
+        [np.array(bcts) for bcts in new_bcts_list],
+        [np.array(bcts_err) for bcts_err in new_bcts_err_list],
+    )
 
 
 def normalize_time_intervals(intervals):
@@ -511,13 +583,13 @@ def normalize_time_intervals(intervals):
             contains non-finite or non-increasing bounds.
     """
 
-    arr = np.asarray(intervals, dtype=float)
-    if arr.ndim == 1:
-        if arr.size != 2:
-            raise ValueError(f'expected a (t_start, t_stop) pair, got length {arr.size}')
-        pairs = [(float(arr[0]), float(arr[1]))]
-    elif arr.ndim == 2 and arr.shape[1] == 2 and arr.shape[0] >= 1:
-        pairs = [(float(row[0]), float(row[1])) for row in arr]
+    interval_arr = np.asarray(intervals, dtype=float)
+    if interval_arr.ndim == 1:
+        if interval_arr.size != 2:
+            raise ValueError(f'expected a (t_start, t_stop) pair, got length {interval_arr.size}')
+        pairs = [(float(interval_arr[0]), float(interval_arr[1]))]
+    elif interval_arr.ndim == 2 and interval_arr.shape[1] == 2 and interval_arr.shape[0] >= 1:
+        pairs = [(float(row[0]), float(row[1])) for row in interval_arr]
     else:
         raise ValueError(
             'intervals must be a (t_start, t_stop) pair or a non-empty sequence of pairs'
@@ -560,6 +632,45 @@ def get_valid_window_mask(window_starts, window_stops, intervals, tol=0.0):
         raise ValueError(f'no candidate window fits within intervals {pairs}')
 
     return valid
+
+
+def _validate_binned_peak_window(dt, edges, counts, float_counts=False):
+    """Validate uniform binned light-curve inputs and compute ``bins_per_window``."""
+
+    bin_edges = np.asarray(edges, dtype=float)
+    bin_counts = np.array(counts, dtype=float) if float_counts else np.asarray(counts)
+    if bin_counts.size == 0:
+        raise ValueError('counts is empty')
+    if bin_edges.size != bin_counts.size + 1:
+        raise ValueError(
+            f'edges (length {bin_edges.size}) must have one more element than '
+            f'counts (length {bin_counts.size})'
+        )
+
+    bin_widths = np.diff(bin_edges)
+    bin_width = float(bin_widths[0])
+    if not np.isfinite(bin_width) or bin_width <= 0:
+        raise ValueError('edges must be strictly increasing finite values')
+    if not np.allclose(bin_widths, bin_width):
+        raise ValueError('binned mode requires equal-width edges')
+
+    bins_per_window = round(dt / bin_width)
+    if bins_per_window < 1:
+        raise ValueError(f'dt={dt}s is smaller than one bin ({bin_width}s)')
+    if bins_per_window > bin_counts.size:
+        raise ValueError(
+            f'window of {bins_per_window} bins exceeds the {bin_counts.size} available bins'
+        )
+    if not np.isclose(bins_per_window * bin_width, dt):
+        warnings.warn(
+            f'dt={dt}s is not an integer multiple of bin width {bin_width}s; '
+            f'using nearest {bins_per_window} bins '
+            f'(actual window={bins_per_window * bin_width}s)',
+            UserWarning,
+            stacklevel=3,
+        )
+
+    return bin_edges, bin_counts, bin_width, bins_per_window
 
 
 def find_peak(dt, mode='unbinned', ts=None, edges=None, counts=None, intervals=None):
@@ -605,19 +716,24 @@ def find_peak(dt, mode='unbinned', ts=None, edges=None, counts=None, intervals=N
             or contains no candidate window.
     """
 
+    dt = validate_scalar('dt', dt, float, gt=0.0)
+
     if mode == 'unbinned':
         if ts is None:
             raise ValueError("mode='unbinned' requires ts")
-        photon_times = np.sort(np.asarray(ts, dtype=float))
+        photon_times = np.asarray(ts, dtype=float)
         if photon_times.size == 0:
             raise ValueError('ts is empty')
+        if not np.all(np.isfinite(photon_times)):
+            raise ValueError('ts must contain only finite values')
+        photon_times = np.sort(photon_times)
 
         if intervals is not None:
             pairs = normalize_time_intervals(intervals)
             tol = 1e-9 * max(1.0, abs(float(dt)))
-            # An optimal [a, b] inside [t1, t2] can always be shifted left until either b hits
-            # a photon in [t1 + dt, t2] or a hits t1 (giving [t1, min(t1 + dt, t2)]). Store
-            # explicit (start, stop) pairs so float rounding on (t1 + dt) - dt never drops t1.
+            # an optimal [a, b] inside [t1, t2] can always be shifted left until either b hits
+            # a photon in [t1 + dt, t2] or a hits t1 (giving [t1, min(t1 + dt, t2)]); store
+            # explicit (start, stop) pairs so float rounding on (t1 + dt) - dt never drops t1
             start_groups = []
             stop_groups = []
             for t1, t2 in pairs:
@@ -654,39 +770,23 @@ def find_peak(dt, mode='unbinned', ts=None, edges=None, counts=None, intervals=N
     if mode == 'binned':
         if edges is None or counts is None:
             raise ValueError("mode='binned' requires edges and counts")
-        bin_edges = np.asarray(edges, dtype=float)
-        bin_counts = np.asarray(counts)
-        if bin_edges.size != bin_counts.size + 1:
-            raise ValueError(
-                f'edges (length {bin_edges.size}) must have one more element than '
-                f'counts (length {bin_counts.size})'
-            )
+        bin_edges, bin_counts, bin_width, bins_per_window = _validate_binned_peak_window(
+            dt, edges, counts, float_counts=False
+        )
 
-        bin_widths = np.diff(bin_edges)
-        bin_width = float(bin_widths[0])
-        if not np.allclose(bin_widths, bin_width):
-            raise ValueError('binned mode requires equal-width edges')
+        finite_mask = np.isfinite(bin_counts)
+        if not np.any(finite_mask):
+            raise ValueError('counts contains no finite values')
+        clean_counts = (
+            np.where(finite_mask, bin_counts, 0.0) if not np.all(finite_mask) else bin_counts
+        )
 
-        bins_per_window = round(dt / bin_width)
-        if bins_per_window < 1:
-            raise ValueError(f'dt={dt}s is smaller than one bin ({bin_width}s)')
-        if not np.isclose(bins_per_window * bin_width, dt):
-            warnings.warn(
-                f'dt={dt}s is not an integer multiple of bin width {bin_width}s; '
-                f'using nearest {bins_per_window} bins '
-                f'(actual window={bins_per_window * bin_width}s)',
-                UserWarning,
-                stacklevel=2,
-            )
-        if bins_per_window > bin_counts.size:
-            raise ValueError(
-                f'window of {bins_per_window} bins exceeds the {bin_counts.size} available bins'
-            )
-
-        cumulative_counts = np.concatenate(([0], np.cumsum(bin_counts)))
+        cumulative_counts = np.concatenate(([0], np.cumsum(clean_counts)))
         counts_in_window = (
             cumulative_counts[bins_per_window:] - cumulative_counts[:-bins_per_window]
         )
+        cum_finite = np.concatenate(([0], np.cumsum(finite_mask.astype(int))))
+        non_empty = (cum_finite[bins_per_window:] - cum_finite[:-bins_per_window]) > 0
         if intervals is not None:
             valid = get_valid_window_mask(
                 bin_edges[:-bins_per_window],
@@ -694,10 +794,16 @@ def find_peak(dt, mode='unbinned', ts=None, edges=None, counts=None, intervals=N
                 intervals,
                 tol=1e-6 * bin_width,
             )
+            valid = valid & non_empty
             valid_indices = np.flatnonzero(valid)
+            if valid_indices.size == 0:
+                raise ValueError('no candidate window with finite counts fits within intervals')
             peak_index = int(valid_indices[np.argmax(counts_in_window[valid_indices])])
         else:
-            peak_index = int(np.argmax(counts_in_window))
+            valid_indices = np.flatnonzero(non_empty)
+            if valid_indices.size == 0:
+                raise ValueError('no candidate window contains finite counts')
+            peak_index = int(valid_indices[np.argmax(counts_in_window[valid_indices])])
         peak_counts = counts_in_window[peak_index].item()
         window_start = float(bin_edges[peak_index])
         window_stop = float(bin_edges[peak_index + bins_per_window])
@@ -747,27 +853,14 @@ def simulate_peak_rate(dt, edges, counts, bkg_counts=None, counts_err=None, inte
             contains no candidate window.
     """
 
+    dt = validate_scalar('dt', dt, float, gt=0.0)
+
     if (bkg_counts is None) == (counts_err is None):
         raise ValueError('expected exactly one of bkg_counts and counts_err')
 
-    bin_edges = np.asarray(edges, dtype=float)
-    bin_counts = np.array(counts, dtype=float)
-    if bin_edges.size != bin_counts.size + 1:
-        raise ValueError(
-            f'edges (length {bin_edges.size}) must have one more element than '
-            f'counts (length {bin_counts.size})'
-        )
-
-    bin_widths = np.diff(bin_edges)
-    bin_width = float(bin_widths[0])
-    if not np.allclose(bin_widths, bin_width):
-        raise ValueError('expected equal-width edges')
-
-    bins_per_window = round(dt / bin_width)
-    if bins_per_window < 1 or bins_per_window > bin_counts.size:
-        raise ValueError(
-            f'a window of {bins_per_window} bins does not fit {bin_counts.size} bins of {bin_width}s'
-        )
+    bin_edges, bin_counts, bin_width, bins_per_window = _validate_binned_peak_window(
+        dt, edges, counts, float_counts=True
+    )
 
     valid_mask = (
         get_valid_window_mask(
@@ -781,15 +874,41 @@ def simulate_peak_rate(dt, edges, counts, bkg_counts=None, counts_err=None, inte
     )
 
     # data gaps carry neither source nor background counts
-    gap = ~np.isfinite(bin_counts)
-    bin_counts[gap] = 0.0
     if bkg_counts is not None:
         bin_bkg = np.array(bkg_counts, dtype=float)
+        if bin_bkg.shape != bin_counts.shape:
+            raise ValueError('bkg_counts must have the same shape as counts')
+        gap = ~np.isfinite(bin_counts) | ~np.isfinite(bin_bkg)
+        if np.all(gap):
+            raise ValueError('counts contains no finite values')
+        bin_counts[gap] = 0.0
         bin_bkg[gap] = 0.0
+        if np.any(bin_counts < 0):
+            raise ValueError('counts must be non-negative for Poisson resampling')
+        if np.any(bin_bkg < 0):
+            raise ValueError('bkg_counts must be non-negative')
         net_counts = bin_counts - bin_bkg
     else:
-        bin_err = np.nan_to_num(np.asarray(counts_err, dtype=float))
+        bin_err = np.array(counts_err, dtype=float)
+        if bin_err.shape != bin_counts.shape:
+            raise ValueError('counts_err must have the same shape as counts')
+        gap = ~np.isfinite(bin_counts) | ~np.isfinite(bin_err)
+        if np.all(gap):
+            raise ValueError('counts contains no finite values')
+        bin_counts[gap] = 0.0
+        bin_err[gap] = 0.0
+        if np.any(bin_err < 0):
+            raise ValueError('counts_err must be non-negative')
         net_counts = bin_counts
+
+    cum_valid = np.concatenate(([0], np.cumsum((~gap).astype(int))))
+    non_empty = (cum_valid[bins_per_window:] - cum_valid[:-bins_per_window]) > 0
+    if valid_mask is not None:
+        valid_mask = valid_mask & non_empty
+    elif not np.all(non_empty):
+        valid_mask = non_empty
+    if valid_mask is not None and not np.any(valid_mask):
+        raise ValueError('no candidate window with finite counts fits within intervals')
 
     def calculate_peak_rate(net):
         """Peak net rate of each row of net counts per bin."""
@@ -817,11 +936,33 @@ def simulate_peak_rate(dt, edges, counts, bkg_counts=None, counts_err=None, inte
             sample = rng.poisson(lam=bin_counts, size=size) - bin_bkg
         else:
             sample = rng.normal(loc=bin_counts, scale=bin_err, size=size)
-        log_rates.append(np.log10(calculate_peak_rate(sample)))
+        sampled_rates = calculate_peak_rate(sample)
+        # map non-positive resampled peaks to -inf so order-statistic quantiles
+        # stay exact whenever < 16% of draws dip below zero without NaN poisoning
+        chunk_log = np.full(sampled_rates.shape, -np.inf, dtype=float)
+        pos = sampled_rates > 0
+        chunk_log[pos] = np.log10(sampled_rates[pos])
+        log_rates.append(chunk_log)
 
-    log_rates = np.concatenate(log_rates)
-    bias = float(np.median(log_rates) - np.log10(peak_rate))
-    spread = float(0.5 * np.diff(np.percentile(log_rates, [16, 84]))[0])
+    sorted_log = np.sort(np.concatenate(log_rates))
+    n_draws = sorted_log.size
+
+    def calc_safe_quantile(pct):
+
+        pos_q = (pct / 100.0) * (n_draws - 1)
+        lo_idx = int(np.floor(pos_q))
+        hi_idx = int(np.ceil(pos_q))
+        q_lo, q_hi = sorted_log[lo_idx], sorted_log[hi_idx]
+
+        if q_lo == q_hi:
+            return float(q_lo)
+        return float(q_lo + (pos_q - lo_idx) * (q_hi - q_lo))
+
+    q16, q50, q84 = calc_safe_quantile(16.0), calc_safe_quantile(50.0), calc_safe_quantile(84.0)
+    bias = (
+        float(q50 - np.log10(peak_rate)) if (peak_rate > 0 and np.isfinite(q50)) else float('nan')
+    )
+    spread = float(0.5 * (q84 - q16)) if (np.isfinite(q16) and np.isfinite(q84)) else float('nan')
 
     return peak_rate, bias, spread
 
@@ -841,6 +982,11 @@ def split_bool_mask(mask, times, selection_value=False):
         Returns an empty list when no such elements exist or when ``mask``
         is empty.
     """
+
+    mask = np.asarray(mask, dtype=bool)
+    times = np.asarray(times)
+    if mask.ndim != 1 or times.ndim != 1 or mask.size != times.size:
+        raise ValueError('mask and times must be 1-D arrays of equal length')
 
     if len(mask) == 0:
         return []
@@ -885,15 +1031,28 @@ def scale_of_one(*seqs, seq_min=0):
         effective range is zero.
     """
 
-    arrays = [np.asanyarray(seq) for seq in seqs]
-    s_max = max(np.nanmax(a) for a in arrays)
-    s_min = min(np.nanmin(a) for a in arrays) if seq_min is None else seq_min
-    s_range = s_max - s_min
+    arrays = [np.asanyarray(seq, dtype=float) for seq in seqs]
+    finite_max = [np.nanmax(seq_arr) for seq_arr in arrays if not np.all(np.isnan(seq_arr))]
+    if not finite_max:
+        scaled = [np.full_like(seq_arr, np.nan, dtype=float) for seq_arr in arrays]
 
-    if s_range == 0:
-        scaled = [np.zeros_like(a, dtype=float) for a in arrays]
+        return scaled[0] if len(scaled) == 1 else scaled
+
+    global_max = float(np.max(finite_max))
+    if seq_min is None:
+        finite_min = [np.nanmin(seq_arr) for seq_arr in arrays if not np.all(np.isnan(seq_arr))]
+        global_min = float(np.min(finite_min))
     else:
-        scaled = [(a - s_min) / s_range for a in arrays]
+        global_min = float(seq_min)
+    value_range = global_max - global_min
+
+    if value_range < 0:
+        raise ValueError(f'seq_min ({global_min}) exceeds maximum finite value ({global_max})')
+
+    if value_range == 0:
+        scaled = [np.zeros_like(seq_arr, dtype=float) for seq_arr in arrays]
+    else:
+        scaled = [(seq_arr - global_min) / value_range for seq_arr in arrays]
 
     return scaled[0] if len(scaled) == 1 else scaled
 
@@ -913,23 +1072,31 @@ def format_err_latex(value, low, upp, precision=2):
             Default is ``2``.
 
     Returns:
-        A LaTeX string of the form
-        ``$v_s^{+u_s}_{-l_s}\times 10^{n}$`` suitable for use in
-        matplotlib labels or LaTeX documents.
+        A LaTeX math string representing :math:`v_s^{+u_s}_{-l_s} \times 10^{n}`,
+        suitable for use in matplotlib labels or LaTeX documents.
     """
 
-    va, lo, up = map(np.longdouble, [value, low, upp])
+    val_ld, low_ld, upp_ld = map(np.longdouble, [value, low, upp])
+    if not (np.isfinite(val_ld) and np.isfinite(low_ld) and np.isfinite(upp_ld)):
+        raise ValueError('value, low, and upp must be finite numbers')
 
-    if va == 0:
-        return f'${0:.{precision}f}_{{-{lo:.{precision}f}}}^{{+{up:.{precision}f}}}$'
+    if val_ld == 0:
+        return f'${0:.{precision}f}_{{-{low_ld:.{precision}f}}}^{{+{upp_ld:.{precision}f}}}$'
 
-    exponent = int(np.floor(np.log10(np.abs(va))))
-    factor = 10.0**exponent
+    exponent = int(np.floor(np.log10(np.abs(val_ld))))
+    # split power-of-ten scaling in two halves so subnormal inputs (~5e-324)
+    # never underflow 10**exponent to 0 on platforms where longdouble is float64
+    half = exponent // 2
+    scale_a = np.longdouble(10.0) ** half
+    scale_b = np.longdouble(10.0) ** (exponent - half)
 
-    v_s, l_s, u_s = va / factor, lo / factor, up / factor
+    scaled_val = (val_ld / scale_a) / scale_b
+    scaled_low = (low_ld / scale_a) / scale_b
+    scaled_upp = (upp_ld / scale_a) / scale_b
 
     fmt = f'.{precision}f'
-    return f'${v_s:{fmt}}_{{-{l_s:{fmt}}}}^{{+{u_s:{fmt}}}}\\times 10^{{{exponent}}}$'
+
+    return f'${scaled_val:{fmt}}_{{-{scaled_low:{fmt}}}}^{{+{scaled_upp:{fmt}}}}\\times 10^{{{exponent}}}$'
 
 
 def escape_latex_chars(text):
@@ -968,8 +1135,7 @@ def get_items_by_idx(data, indices):
     Raises:
         TypeError: If ``data`` or ``indices`` is not a list, tuple, or
             ``np.ndarray``.
-        IndexError: If any index in ``indices`` is out of range and the
-            NumPy fancy-indexing path fails.
+        IndexError: If any index in ``indices`` is out of range.
     """
 
     if not isinstance(data, (list, tuple, np.ndarray)):
@@ -977,10 +1143,7 @@ def get_items_by_idx(data, indices):
     if not isinstance(indices, (list, tuple, np.ndarray)):
         raise TypeError(f'Expected indices to be a sequence, got {type(indices)}')
 
-    try:
-        return np.asanyarray(data)[np.asanyarray(indices)].tolist()
-    except IndexError as exc:
-        raise IndexError([data[i] for i in indices]) from exc
+    return [data[i] for i in indices]
 
 
 def generate_asymmetric_gaussian(mean, std_left, std_right, size, random_seed=450001, rng=None):
@@ -1007,6 +1170,9 @@ def generate_asymmetric_gaussian(mean, std_left, std_right, size, random_seed=45
         A ``np.ndarray`` of length ``size`` drawn from the asymmetric
         Gaussian distribution.
     """
+
+    if std_left < 0 or std_right < 0:
+        raise ValueError('std_left and std_right must be non-negative')
 
     if rng is None:
         rng = np.random.default_rng(random_seed)

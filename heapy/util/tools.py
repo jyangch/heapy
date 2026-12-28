@@ -1,22 +1,30 @@
 """Small utilities shared across the package.
 
-Hosts the numpy-aware JSON encoder, the index-plus-key dictionary, and
-the dependency-aware memoization decorators (``memoized``,
-``cached_property``) with content-hashed numpy fingerprinting.
+Hosts scalar parameter validation (``validate_scalar``), the numpy-aware
+JSON encoder, the index-plus-key dictionary, and the dependency-aware
+memoization decorators (``memoized``, ``memoized_property``) with
+content-hashed numpy fingerprinting.
 """
 
-import collections
 from collections import OrderedDict
 from datetime import date, datetime
 import functools
 import hashlib
+import inspect
 from io import BytesIO
 from itertools import islice
 import json
-from pathlib import Path
+import operator
+import os
 
 import matplotlib.pyplot as plt
 import numpy as np
+
+_MEMOIZED_PREFIX = '_memoized_'
+_MEMOIZED_CACHE_SIZE = 10
+_MEMOIZED_PROPERTY_PREFIX = '_cached_'
+_MISSING = object()
+_PLAIN_SCALAR_TYPES = frozenset({int, float, str, np.int64, np.float64})
 
 
 def plt_rc_context():
@@ -88,6 +96,90 @@ def format_message(msg, min_width=30):
     return formatted_msg
 
 
+def _is_real_scalar(value):
+    """Return ``True`` for finite real numeric scalars (excluding booleans)."""
+
+    return (
+        isinstance(value, (int, float, np.integer, np.floating))
+        and not isinstance(value, (bool, np.bool_))
+        and bool(np.isfinite(value))
+    )
+
+
+def validate_scalar(
+    name,
+    value,
+    dtype=float,
+    *,
+    allow_none=False,
+    gt=None,
+    ge=None,
+    lt=None,
+    le=None,
+):
+    """Validate a scalar parameter or config value against type and bounds.
+
+    Args:
+        name: Parameter or config key name used in error messages.
+        value: Candidate value to validate.
+        dtype: Expected scalar type (``bool``, ``int``, or ``float``).
+        allow_none: Whether ``None`` is accepted and returned as-is.
+        gt: Optional strict lower bound (``value > gt``).
+        ge: Optional inclusive lower bound (``value >= ge``).
+        lt: Optional strict upper bound (``value < lt``).
+        le: Optional inclusive upper bound (``value <= le``).
+
+    Returns:
+        Normalized Python ``bool``, ``int``, ``float``, or ``None``.
+
+    Raises:
+        ValueError: If ``dtype`` or a bound is invalid, or ``value`` fails
+            type, finiteness, or bound checks.
+    """
+
+    if dtype not in (bool, int, float):
+        raise ValueError(f'unsupported scalar dtype {dtype!r}; expected bool, int, or float')
+    if not isinstance(allow_none, (bool, np.bool_)):
+        raise ValueError(f"flag 'allow_none' must be bool, got {allow_none!r}")
+
+    bounds = (
+        ('gt', gt, operator.gt, '>'),
+        ('ge', ge, operator.ge, '>='),
+        ('lt', lt, operator.lt, '<'),
+        ('le', le, operator.le, '<='),
+    )
+    if dtype is bool and any(bound is not None for _, bound, _, _ in bounds):
+        raise ValueError('numeric bounds are not supported when dtype is bool')
+
+    if allow_none and value is None:
+        return None
+
+    if dtype is bool:
+        if not isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"'{name}' must be bool, got {value!r}")
+
+        return bool(value)
+
+    if dtype is int:
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+            raise ValueError(f"'{name}' must be an integer, got {value!r}")
+        out = int(value)
+    else:
+        if not _is_real_scalar(value):
+            raise ValueError(f"'{name}' must be a finite real number, got {value!r}")
+        out = float(value)
+
+    for bound_name, bound, holds, symbol in bounds:
+        if bound is None:
+            continue
+        if not _is_real_scalar(bound):
+            raise ValueError(f"bound '{bound_name}' must be a finite real number, got {bound!r}")
+        if not holds(out, bound):
+            raise ValueError(f"'{name}' must be {symbol} {bound}, got {value!r}")
+
+    return out
+
+
 class JsonEncoder(json.JSONEncoder):
     """JSON encoder that understands numpy, set, datetime, and ``todict``-ables.
 
@@ -114,7 +206,7 @@ class JsonEncoder(json.JSONEncoder):
             return obj.todict()
 
         if isinstance(obj, BytesIO):
-            return obj.name
+            return getattr(obj, 'name', None)
 
         return super().default(obj)
 
@@ -132,10 +224,11 @@ def json_dump(data, filepath, indent=4, ensure_ascii=False):
         ensure_ascii: When ``True``, escape non-ASCII characters.
     """
 
-    path = Path(filepath)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    dirpath = os.path.dirname(os.fspath(filepath))
+    if dirpath:
+        os.makedirs(dirpath, exist_ok=True)
 
-    with open(path, 'w', encoding='utf-8') as f:
+    with open(filepath, 'w', encoding='utf-8') as f:
         json.dump(data, f, indent=indent, ensure_ascii=ensure_ascii, cls=JsonEncoder)
 
 
@@ -147,14 +240,16 @@ class SuperDict(OrderedDict):
     """
 
     def __getitem__(self, key):
-        """Look up by ordinal position when ``key`` is an ``int``, else by key.
+        """Look up by ordinal position when ``key`` is an integer, else by key.
+
+        Booleans are not positions, so ``True`` is looked up as a key.
 
         Raises:
             IndexError: If an integer ``key`` is outside ``[1, len(self)]``.
         """
 
-        if isinstance(key, int):
-            real_index = key - 1
+        if isinstance(key, (int, np.integer)) and not isinstance(key, (bool, np.bool_)):
+            real_index = int(key) - 1
 
             if real_index < 0 or real_index >= len(self):
                 raise IndexError('index out of range')
@@ -166,27 +261,34 @@ class SuperDict(OrderedDict):
         return super().__getitem__(key)
 
 
-_WITH_MEMOIZATION = True
-_DEFAULT_CACHE_SIZE = 10
-_CACHE_ATTR_PREFIX = '_memoized_'
-
-
 def get_fingerprint(x):
     """Recursively build a hashable fingerprint of ``x``.
 
-    Used as cache-key material for :func:`memoized`. The output is a
-    nested tuple containing only hashable leaves, so it can be used
-    directly as a ``dict`` key.
+    Used as cache-key material for :func:`memoized` and
+    :func:`memoized_property`. The output is a nested tuple containing
+    only hashable leaves, so it can be used directly as a ``dict`` key.
 
     Handling by type:
-        - ``np.ndarray``: ``(tag, shape, dtype, blake2b(content))``.
+        - ``np.ndarray``: ``(tag, shape, dtype, blake2b(content))`` for
+          numeric/fixed-width buffers (zero-copy when C-contiguous), or
+          element-wise recursion when ``dtype.hasobject`` is true.
           Content hashing means identical buffers hit the cache and
           in-place modifications correctly invalidate it.
+        - ``np.void``: recursed field-wise for structured scalars, else
+          tagged raw bytes.
+        - ``bool`` / ``np.bool_``: tagged, so ``True`` and ``1`` (equal
+          and equally hashed) give different fingerprints.
+        - Scalar ``NaN`` (``float`` / ``np.floating``): tagged as
+          ``('float_nan',)`` so identical ``NaN`` keys match.
         - ``list`` / ``tuple``: recursed element-wise; the container
           type is preserved in the tag so a list and a tuple with the
-          same items produce different fingerprints.
-        - ``dict``: recursed value-wise and sorted by key, so key
-          insertion order does not affect the fingerprint.
+          same items produce different fingerprints. A flat sequence of
+          non-``NaN`` plain scalars skips recursion and gives the same
+          result.
+        - ``set`` / ``frozenset``: recursed element-wise into a
+          ``frozenset``, so element order does not matter.
+        - ``dict``: recursed key- and value-wise into a ``frozenset`` of
+          pairs, so insertion order and mixed key types do not matter.
         - Anything else: returned as-is. The caller is responsible for
           ensuring it is hashable; unhashable values will raise when
           the fingerprint is used as a key.
@@ -200,92 +302,104 @@ def get_fingerprint(x):
     """
 
     if isinstance(x, np.ndarray):
+        if x.dtype.hasobject:
+            return (
+                'ndarray_obj',
+                x.shape,
+                x.dtype,
+                tuple(get_fingerprint(elem) for elem in x.flat),
+            )
+
+        buf = x if x.flags.c_contiguous else np.ascontiguousarray(x)
+
         return (
             'ndarray',
             x.shape,
-            x.dtype.str,
-            hashlib.blake2b(x.tobytes(), digest_size=16).digest(),
+            x.dtype,
+            hashlib.blake2b(buf, digest_size=16).digest(),
         )
 
+    if isinstance(x, np.void):
+        if x.dtype.names:
+            return (
+                'np_void',
+                x.dtype,
+                tuple(get_fingerprint(x[name]) for name in x.dtype.names),
+            )
+        return ('np_void', x.dtype, bytes(x))
+
+    if isinstance(x, (bool, np.bool_)):
+        return ('bool', bool(x))
+
+    if isinstance(x, (float, np.floating)) and np.isnan(x):
+        return ('float_nan',)
+
     if isinstance(x, (list, tuple)):
-        return (type(x).__name__, tuple(get_fingerprint(i) for i in x))
+        if all(type(elem) in _PLAIN_SCALAR_TYPES and (elem == elem) for elem in x):
+            return (type(x).__name__, tuple(x))
+        return (type(x).__name__, tuple(get_fingerprint(elem) for elem in x))
+
+    if isinstance(x, (set, frozenset)):
+        return (type(x).__name__, frozenset(get_fingerprint(elem) for elem in x))
 
     if isinstance(x, dict):
         return (
             'dict',
-            tuple(sorted((k, get_fingerprint(v)) for k, v in x.items())),
+            frozenset((get_fingerprint(k), get_fingerprint(v)) for k, v in x.items()),
         )
 
     return x
 
 
-def memoized(dep_getter=None, *, cache_size=None, verbose=False):
-    """Method-memoization decorator keyed on arguments and a dependency value.
+def memoized(func):
+    """Memoize a method per instance, keyed on its call arguments.
 
-    Each decorated method gets a per-instance bounded LRU cache keyed on
-    a fingerprint of ``dep_getter(self)``, the positional arguments, and
-    the keyword arguments. Numpy arrays are fingerprinted by content hash
-    (BLAKE2b) along with shape and dtype, so identical contents hit the
-    cache and in-place modifications correctly invalidate it.
+    Each decorated method gets a per-instance LRU cache of at most
+    ``_MEMOIZED_CACHE_SIZE`` entries, keyed on a fingerprint of the arguments
+    normalized by the method signature. Equivalent positional, keyword, and
+    omitted-default calls therefore share one entry. Numpy arrays are
+    fingerprinted by content hash (BLAKE2b) along with shape and dtype, so
+    identical contents hit the cache and in-place modifications correctly
+    invalidate it. Apply it as ``@memoized``.
 
     Args:
-        dep_getter: Callable mapping ``self`` to the dependency value.
-            When ``None``, dependencies are ignored.
-        cache_size: Max entries per instance. ``None`` uses the global
-            default (``_DEFAULT_CACHE_SIZE``).
-        verbose: When ``True``, print one line on every hit or miss.
+        func: Method to memoize.
 
     Returns:
-        A decorator that wraps a method with memoization.
+        The memoized method.
     """
 
-    if dep_getter is None:
+    cache_attr = f'{_MEMOIZED_PREFIX}{func.__name__}'
+    signature = inspect.signature(func)
 
-        def dep_getter(self):
-            return None
+    @functools.wraps(func)
+    def wrapper(self, *args, **kwargs):
 
-    max_cache_size = cache_size if cache_size is not None else _DEFAULT_CACHE_SIZE
+        bound = signature.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        fingerprint = tuple(
+            (name, get_fingerprint(value)) for name, value in tuple(bound.arguments.items())[1:]
+        )
 
-    def decorator(func):
+        cache = getattr(self, cache_attr, None)
+        if cache is None:
+            cache = OrderedDict()
+            setattr(self, cache_attr, cache)
 
-        cache_attr = f'{_CACHE_ATTR_PREFIX}{func.__name__}'
+        if fingerprint in cache:
+            cache.move_to_end(fingerprint)
 
-        @functools.wraps(func)
-        def wrapper(self, *args, **kwargs):
+            return cache[fingerprint]
 
-            if not _WITH_MEMOIZATION:
-                return func(self, *args, **kwargs)
+        result = func(self, *args, **kwargs)
 
-            fingerprint = (
-                get_fingerprint(dep_getter(self)),
-                tuple(get_fingerprint(a) for a in args),
-                tuple(sorted((k, get_fingerprint(v)) for k, v in kwargs.items())),
-            )
+        cache[fingerprint] = result
+        if len(cache) > _MEMOIZED_CACHE_SIZE:
+            cache.popitem(last=False)
 
-            cache = getattr(self, cache_attr, None)
-            if cache is None:
-                cache = collections.OrderedDict()
-                setattr(self, cache_attr, cache)
+        return result
 
-            if fingerprint in cache:
-                if verbose:
-                    print(f'[{func.__name__}] hit')
-                cache.move_to_end(fingerprint)
-                return cache[fingerprint]
-
-            if verbose:
-                print(f'[{func.__name__}] recompute')
-            result = func(self, *args, **kwargs)
-
-            cache[fingerprint] = result
-            if len(cache) > max_cache_size:
-                cache.popitem(last=False)
-
-            return result
-
-        return wrapper
-
-    return decorator
+    return wrapper
 
 
 def clear_memoized(obj, *names):
@@ -299,17 +413,21 @@ def clear_memoized(obj, *names):
 
     if names:
         for name in names:
-            attr = f'{_CACHE_ATTR_PREFIX}{name}'
+            attr = f'{_MEMOIZED_PREFIX}{name}'
             if hasattr(obj, attr):
                 delattr(obj, attr)
     else:
         for attr in list(vars(obj).keys()):
-            if attr.startswith(_CACHE_ATTR_PREFIX):
+            if attr.startswith(_MEMOIZED_PREFIX):
                 delattr(obj, attr)
 
 
-def cached_property(dep_getter=None, *, verbose=False):
-    """Per-instance cached-property decorator with optional dependency tracking.
+def memoized_property(dep_getter=None):
+    """Per-instance memoized-property decorator with optional dependency tracking.
+
+    The property counterpart of :func:`memoized`. Apply it with parentheses,
+    ``@memoized_property()`` or ``@memoized_property(dep_getter)``, since a
+    ``dep_getter`` is itself a one-argument callable.
 
     On each access, ``dep_getter(self)`` is reduced to a fingerprint via
     :func:`get_fingerprint` (numpy arrays are content-hashed by BLAKE2b
@@ -317,13 +435,14 @@ def cached_property(dep_getter=None, *, verbose=False):
     last observed one, the cache is invalidated and the method is re-run.
 
     Cache state lives on the instance as ``_cached_<name>`` and
-    ``_cached_dep_<name>``; drop it with :func:`clear_cached_property`.
+    ``_cached_dep_<name>``; drop it with :func:`clear_memoized_property`.
+    The ``_cached_`` prefix predates the rename from ``cached_property`` and
+    is kept so that older pickles still restore.
 
     Args:
         dep_getter: Callable mapping ``self`` to the dependency value.
             When ``None``, the property caches forever after the first
             access.
-        verbose: When ``True``, print one line on every hit or miss.
 
     Returns:
         A ``property`` whose getter memoizes the underlying method.
@@ -336,10 +455,8 @@ def cached_property(dep_getter=None, *, verbose=False):
 
     def decorator(func):
 
-        _MISSING = object()
-
-        cache_attr = f'_cached_{func.__name__}'
-        dep_attr = f'_cached_dep_{func.__name__}'
+        cache_attr = f'{_MEMOIZED_PROPERTY_PREFIX}{func.__name__}'
+        dep_attr = f'{_MEMOIZED_PROPERTY_PREFIX}dep_{func.__name__}'
 
         @property
         @functools.wraps(func)
@@ -348,13 +465,9 @@ def cached_property(dep_getter=None, *, verbose=False):
             last_dep = getattr(self, dep_attr, _MISSING)
 
             if last_dep is _MISSING or last_dep != current_dep:
-                if verbose:
-                    print(f'[{func.__name__}] recompute')
                 value = func(self)
                 setattr(self, cache_attr, value)
                 setattr(self, dep_attr, current_dep)
-            elif verbose:
-                print(f'[{func.__name__}] cache hit')
 
             return getattr(self, cache_attr)
 
@@ -363,8 +476,8 @@ def cached_property(dep_getter=None, *, verbose=False):
     return decorator
 
 
-def clear_cached_property(obj, *names):
-    """Drop :func:`cached_property` caches from ``obj``.
+def clear_memoized_property(obj, *names):
+    """Drop :func:`memoized_property` caches from ``obj``.
 
     Args:
         obj: Instance whose caches should be cleared.
@@ -374,10 +487,13 @@ def clear_cached_property(obj, *names):
 
     if names:
         for name in names:
-            for attr in (f'_cached_{name}', f'_cached_dep_{name}'):
+            for attr in (
+                f'{_MEMOIZED_PROPERTY_PREFIX}{name}',
+                f'{_MEMOIZED_PROPERTY_PREFIX}dep_{name}',
+            ):
                 if hasattr(obj, attr):
                     delattr(obj, attr)
     else:
         for attr in list(vars(obj).keys()):
-            if attr.startswith('_cached_'):
+            if attr.startswith(_MEMOIZED_PROPERTY_PREFIX):
                 delattr(obj, attr)

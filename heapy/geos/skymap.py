@@ -22,7 +22,7 @@ import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 import numpy as np
 
-warnings.filterwarnings('ignore', message='Approximating coordinate system')
+from .detector import gbmDetector
 
 
 class gbmSkyMap:
@@ -40,6 +40,13 @@ class gbmSkyMap:
         flipped: Whether the RA axis is displayed increasing right-to-left
             (astronomical convention).
     """
+
+    _EARTH_COLOR = '#90d7ec'
+    _DET_COLOR = '#969696'
+    _HIGHLIGHT_COLOR = '#f26522'
+    _DET_RADIUS_DEG = 10.0
+    _KM_PER_DEG = 111.3195
+    _DEFAULT_CLEVELS = (0.997, 0.955, 0.683)
 
     def __init__(self, figsize=(10, 5), central_longitude=180, flipped=True):
         """Create a new sky-map figure.
@@ -107,13 +114,32 @@ class gbmSkyMap:
                 alpha=0.5,
             )
 
-    def _generate_circle(self, ra, dec, radius, steps=100):
+    def _draw_tissot(self, rad_deg, lon, lat, facecolor, edgecolor, alpha=0.5, zorder=1):
 
-        center = SkyCoord(ra * u.deg, dec * u.deg, frame='gcrs')
-        angles = np.linspace(0, 360, steps) * u.deg
-        circle = center.directional_offset_by(angles, radius * u.deg)
+        self.ax.tissot(
+            rad_km=rad_deg * self._KM_PER_DEG,
+            lons=[lon],
+            lats=[lat],
+            facecolor=facecolor,
+            alpha=alpha,
+            zorder=zorder,
+            edgecolor=edgecolor,
+        )
 
-        return circle.ra.degree, circle.dec.degree
+    def _draw_detector_marker(self, ra, dec, det, color):
+
+        self._draw_tissot(self._DET_RADIUS_DEG, ra, dec, facecolor=color, edgecolor=color, zorder=2)
+        self.ax.text(
+            ra,
+            dec,
+            str(det).lower(),
+            transform=ccrs.Geodetic(),
+            ha='center',
+            va='center',
+            color=color,
+            fontweight='bold',
+            zorder=3,
+        )
 
     def plot_earth(self, geom, met):
         """Draw the Earth occultation disk on the sky map.
@@ -131,17 +157,11 @@ class gbmSkyMap:
         ra, dec = geom.get_geocenter_radec(met)
         radius = geom.get_earth_angular_radius(met)
 
-        self.ax.tissot(
-            rad_km=radius * 111.3195,
-            lons=[ra],
-            lats=[dec],
-            facecolor='#90d7ec',
-            alpha=0.5,
-            zorder=1,
-            edgecolor='#90d7ec',
+        self._draw_tissot(
+            radius, ra, dec, facecolor=self._EARTH_COLOR, edgecolor=self._EARTH_COLOR, zorder=1
         )
 
-    def plot_detector(self, geom, met, det, color='#969696'):
+    def plot_detector(self, geom, met, det, color=_DET_COLOR):
         """Draw a single GBM detector pointing on the sky map.
 
         Renders a filled Tissot circle of fixed 10-degree radius centered
@@ -155,28 +175,7 @@ class gbmSkyMap:
         """
 
         ra, dec = geom.get_detector_pointing(det, met)
-
-        self.ax.tissot(
-            rad_km=10 * 111.3195,
-            lons=[ra],
-            lats=[dec],
-            facecolor=color,
-            alpha=0.5,
-            zorder=2,
-            edgecolor=color,
-        )
-
-        self.ax.text(
-            ra,
-            dec,
-            str(det).lower(),
-            transform=ccrs.Geodetic(),
-            ha='center',
-            va='center',
-            color=color,
-            fontweight='bold',
-            zorder=3,
-        )
+        self._draw_detector_marker(ra, dec, det, color=color)
 
     def plot_all_detectors(self, geom, met, highlight_dets=None):
         """Draw all 14 GBM detectors on the sky map.
@@ -192,11 +191,10 @@ class gbmSkyMap:
                 highlight in orange (e.g., ``['n0', 'n3']``).
         """
 
-        all_dets = [f'n{i}' for i in range(10)] + ['na', 'nb', 'b0', 'b1']
         highlight_dets = highlight_dets or []
 
-        for det in all_dets:
-            color = '#f26522' if det in highlight_dets else '#969696'
+        for det in gbmDetector.get_all_names():
+            color = self._HIGHLIGHT_COLOR if det in highlight_dets else self._DET_COLOR
             self.plot_detector(geom, met, det, color=color)
 
     def plot_sun(self, geom, met):
@@ -280,6 +278,84 @@ class gbmSkyMap:
                 zorder=5,
             )
 
+    def _plot_healpix_gradient(self, hpx, grid_pix, ra_axis, dec_axis):
+        """Render HEALPix probability density as an alpha-faded pcolormesh layer."""
+
+        prob_grid = hpx.prob[grid_pix] / hpx.pixel_area
+
+        base_cmap = plt.colormaps.get_cmap('RdPu')
+        color_array = base_cmap(np.linspace(0, 1, 256))
+        color_array[:, -1] = np.linspace(0.0, 1.0, 256)
+
+        cmap = mcolors.ListedColormap(color_array)
+        cmap.set_bad(alpha=0.0)
+
+        ra_grid, dec_grid = np.meshgrid(ra_axis, dec_axis)
+        vmin = float(np.nanmin(prob_grid))
+        vmax = float(np.nanmax(prob_grid))
+        norm = (
+            mcolors.PowerNorm(gamma=0.3, vmin=vmin, vmax=vmax)
+            if vmax > vmin
+            else mcolors.Normalize(vmin=vmin, vmax=vmin + 1e-12)
+        )
+
+        self.ax.pcolormesh(
+            ra_grid,
+            dec_grid,
+            prob_grid,
+            transform=ccrs.PlateCarree(),
+            cmap=cmap,
+            norm=norm,
+            shading='auto',
+            zorder=2,
+        )
+
+    def _plot_healpix_contours(self, hpx, grid_pix, ra_axis, dec_axis, clevels):
+        """Draw credible-level contours for a HEALPix map."""
+
+        sig_grid = 1.0 - hpx.sig[grid_pix]
+        for level in clevels:
+            vertices_list = hpx._extract_sig_contours(sig_grid, ra_axis, dec_axis, level)
+            for vertices in vertices_list:
+                self.ax.plot(
+                    vertices[:, 0],
+                    vertices[:, 1],
+                    transform=ccrs.Geodetic(),
+                    color='k',
+                    linewidth=2.0,
+                    alpha=0.9,
+                    zorder=4,
+                )
+
+    def _plot_healpix_meta(self, hpx):
+        """Overlay Sun, Earth occultation, and detector pointings stored on ``hpx``."""
+
+        sun_loc = getattr(hpx, 'sun_location', None)
+        if sun_loc:
+            sun_ra, sun_dec = sun_loc
+            self.ax.scatter(
+                sun_ra, sun_dec, transform=ccrs.Geodetic(), s=70, c='gold', marker='o', zorder=4
+            )
+
+        geo_loc = getattr(hpx, 'geo_location', None)
+        if geo_loc:
+            geo_ra, geo_dec = geo_loc
+            geo_rad = getattr(hpx, 'geo_radius', 67.5)
+            self._draw_tissot(
+                geo_rad,
+                geo_ra,
+                geo_dec,
+                facecolor=self._EARTH_COLOR,
+                edgecolor=self._EARTH_COLOR,
+                zorder=1,
+            )
+
+        for det in gbmDetector.get_all_names():
+            pointing_attr = f'{det}_pointing'
+            if hasattr(hpx, pointing_attr):
+                det_ra, det_dec = getattr(hpx, pointing_attr)
+                self._draw_detector_marker(det_ra, det_dec, det, color=self._DET_COLOR)
+
     def add_healpix(self, hpx, gradient=True, clevels=None, plot_meta=True):
         """Overlay a HEALPix probability map with credible-level contours.
 
@@ -294,7 +370,7 @@ class gbmSkyMap:
             gradient: If ``True``, render the probability density as a
                 colour-mapped ``pcolormesh`` image.
             clevels: List of credible levels at which to draw contours.
-                Defaults to ``[0.997, 0.955, 0.687]`` (3-, 2-, 1-sigma
+                Defaults to ``[0.997, 0.955, 0.683]`` (3-, 2-, 1-sigma
                 equivalents for a Gaussian).
             plot_meta: If ``True``, overlay Sun position, Earth
                 occultation disk, and detector pointings from ``hpx``
@@ -302,105 +378,33 @@ class gbmSkyMap:
         """
 
         if clevels is None:
-            clevels = [0.997, 0.955, 0.687]
+            clevels = list(self._DEFAULT_CLEVELS)
 
         approx_res = np.sqrt(hpx.pixel_area)
-        num_ra = int(np.clip(np.floor(360.0 / approx_res * 1.0), 720, 2880))
-        num_dec = int(np.clip(np.floor(180.0 / approx_res * 1.0), 360, 1440))
+        num_ra = int(np.clip(np.floor(360.0 / approx_res), 720, 2880))
+        num_dec = int(np.clip(np.floor(180.0 / approx_res), 360, 1440))
 
-        if gradient:
-            prob_grid, ra_axis, dec_axis = hpx.get_probability_map(
-                numpts_ra=num_ra, numpts_dec=num_dec, density=True
-            )
-
-            base_cmap = plt.colormaps.get_cmap('RdPu')
-            color_array = base_cmap(np.linspace(0, 1, 256))
-            color_array[:, -1] = np.linspace(0.0, 1.0, 256)
-
-            cmap = mcolors.ListedColormap(color_array)
-            cmap.set_bad(alpha=0.0)
-
-            RA, DEC = np.meshgrid(ra_axis, dec_axis)
-
-            norm = mcolors.PowerNorm(
-                gamma=0.3, vmin=np.nanmin(prob_grid), vmax=np.nanmax(prob_grid)
-            )
-
-            self.ax.pcolormesh(
-                RA,
-                DEC,
-                prob_grid,
-                transform=ccrs.PlateCarree(),
-                cmap=cmap,
-                norm=norm,
-                shading='auto',
-                zorder=2,
-            )
-
-        for level in clevels:
-            vertices_list = hpx.get_confidence_contours(level, numpts_ra=num_ra, numpts_dec=num_dec)
-
-            for vertices in vertices_list:
-                self.ax.plot(
-                    vertices[:, 0],
-                    vertices[:, 1],
-                    transform=ccrs.Geodetic(),
-                    color='k',
-                    linewidth=2.0,
-                    alpha=0.9,
-                    zorder=4,
-                )
+        has_clevels = len(clevels) > 0
+        if gradient or has_clevels:
+            grid_pix, phi, theta = hpx._build_mesh_grid(num_ra, num_dec)
+            ra_axis = hpx._phi_to_ra(phi)
+            dec_axis = hpx._theta_to_dec(theta)
+            if gradient:
+                self._plot_healpix_gradient(hpx, grid_pix, ra_axis, dec_axis)
+            if has_clevels:
+                self._plot_healpix_contours(hpx, grid_pix, ra_axis, dec_axis, clevels)
 
         if plot_meta:
-            if hpx.sun_location:
-                sun_ra, sun_dec = hpx.sun_location
-                self.ax.scatter(
-                    sun_ra, sun_dec, transform=ccrs.Geodetic(), s=70, c='gold', marker='o', zorder=4
-                )
-
-            if hpx.geo_location:
-                geo_ra, geo_dec = hpx.geo_location
-                self.ax.tissot(
-                    rad_km=hpx.geo_radius * 111.3195,
-                    lons=[geo_ra],
-                    lats=[geo_dec],
-                    facecolor='#90d7ec',
-                    alpha=0.5,
-                    zorder=1,
-                    edgecolor='#90d7ec',
-                )
-
-            all_dets = [f'n{i}' for i in range(10)] + ['na', 'nb', 'b0', 'b1']
-            for det in all_dets:
-                ptr_name = f'{det}_pointing'
-                if hasattr(hpx, ptr_name):
-                    det_ra, det_dec = getattr(hpx, ptr_name)
-                    self.ax.tissot(
-                        rad_km=10 * 111.3195,
-                        lons=[det_ra],
-                        lats=[det_dec],
-                        facecolor='#969696',
-                        alpha=0.5,
-                        zorder=2,
-                        edgecolor='#969696',
-                    )
-                    self.ax.text(
-                        det_ra,
-                        det_dec,
-                        det.lower(),
-                        transform=ccrs.PlateCarree(),
-                        ha='center',
-                        va='center',
-                        color='#969696',
-                        fontweight='bold',
-                        zorder=3,
-                    )
+            self._plot_healpix_meta(hpx)
 
     def show(self):
         """Display the figure in an interactive window."""
 
-        plt.tight_layout()
-        plt.show()
+        # Cartopy evaluates Tissot circle approximations lazily at draw time
+        with warnings.catch_warnings():
+            warnings.filterwarnings('ignore', message='Approximating coordinate system')
+            self.fig.tight_layout()
+            plt.show()
 
     def save(self, filename, dpi=300):
         """Save the figure to a file.
@@ -411,6 +415,8 @@ class gbmSkyMap:
             dpi: Resolution in dots per inch.
         """
 
-        plt.tight_layout()
-        self.fig.savefig(filename, dpi=dpi)
+        with warnings.catch_warnings():
+            warnings.filterwarnings('ignore', message='Approximating coordinate system')
+            self.fig.tight_layout()
+            self.fig.savefig(filename, dpi=dpi)
         plt.close(self.fig)

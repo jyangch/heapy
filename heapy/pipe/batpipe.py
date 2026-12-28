@@ -13,7 +13,6 @@ Example:
 """
 
 import os
-import subprocess
 
 from astropy.io import fits
 import numpy as np
@@ -24,7 +23,17 @@ from ..data.retrieve import swiftRetrieve
 from ..temp.txx import ggTxx
 from ..util.data import rebin
 from ..util.time import swift_met_to_utc, swift_utc_to_met
-from ..util.tools import cached_property, clear_cached_property
+from ..util.tools import clear_memoized_property, memoized_property, validate_scalar
+from .pipe_util import (
+    calc_met_ulp_tol,
+    finalize_plotly_fig,
+    format_slice_names,
+    normalize_rebin_tranges,
+    parse_range,
+    run_headas_command,
+    validate_required_paths,
+    validate_spec_slices,
+)
 
 
 class batPipe:
@@ -33,7 +42,7 @@ class batPipe:
     Wraps a sequence of HEASOFT tools (``bateconvert``, ``batbinevt``,
     ``bathotpix``, ``batmaskwtevt``, ``batfftimage``, ``batdrmgen``, etc.)
     to produce calibrated light curves, sky images, and spectra from raw
-    unfiltered event files.  General pre-processing (energy conversion, DPI
+    unfiltered event files. General pre-processing (energy conversion, DPI
     creation, hot-pixel masking, and mask weighting) is executed automatically
     on construction and whenever a core file path is changed.
 
@@ -59,7 +68,29 @@ class batPipe:
         >>> pipe.extract_curve(savepath='./lc')
     """
 
-    os.environ['HEADASNOQUERY'] = '1'
+    _LC_ATTRS = (
+        'lcfile',
+        'lc_time',
+        'lc_net_rate',
+        'lc_net_rate_err',
+        'lc_net_cts',
+        'lc_net_cts_err',
+        'lc_net_crate',
+        'lc_bins',
+        'lc_bin_list',
+        'ngoodpix',
+        '_extracted_lc_params',
+        'lc_rebin_list',
+        'lc_net_rects',
+        'lc_net_rects_err',
+        'lc_retime',
+        'lc_rebinsize',
+        'lc_retime_err',
+        'lc_net_rerate',
+        'lc_net_rerate_err',
+        'lc_retime_step',
+        'lc_net_rerate_step',
+    )
 
     def __init__(
         self, ufevtfile=None, caldbfile=None, detmaskfile=None, attfile=None, auxfile=None
@@ -76,7 +107,18 @@ class batPipe:
             attfile: Path to the attitude (star-tracker) file.
             auxfile: Path to the auxiliary data file required by
                 ``batupdatephakw``.
+
+        Raises:
+            ValueError: If any of ``ufevtfile``, ``caldbfile``,
+                ``detmaskfile``, or ``attfile`` is ``None``.
         """
+
+        validate_required_paths(
+            ufevtfile=ufevtfile,
+            caldbfile=caldbfile,
+            detmaskfile=detmaskfile,
+            attfile=attfile,
+        )
 
         self._ufevtfile = ufevtfile
         self._caldbfile = caldbfile
@@ -84,7 +126,131 @@ class batPipe:
         self._attfile = attfile
         self._auxfile = auxfile
 
-        self._general_processing()
+        self._run_general_processing(force=False)
+
+    def _clear_lc_state(self):
+
+        for attr in self._LC_ATTRS:
+            if attr in self.__dict__:
+                del self.__dict__[attr]
+
+    def _run_commands(self, commands):
+
+        return run_headas_command(commands)
+
+    def _run_bateconvert(self, std=False):
+
+        commands = [
+            'bateconvert',
+            f'infile={self.ufevtfile}',
+            f'calfile={self.caldbfile}',
+            'residfile=CALDB',
+            'pulserfile=CALDB',
+            'fltpulserfile=CALDB',
+        ]
+        stdout, stderr = self._run_commands(commands)
+        if std:
+            print(stdout)
+            print(stderr)
+
+    def _run_batbinevt(self, std=False):
+
+        commands = [
+            'batbinevt',
+            'weighted=no',
+            'outunits=counts',
+            f'infile={self.ufevtfile}',
+            f'outfile={self.dpifile}',
+            'outtype=dpi',
+            'timedel=0',
+            'timebinalg=uniform',
+            'energybins=-',
+        ]
+        stdout, stderr = self._run_commands(commands)
+        if std:
+            print(stdout)
+            print(stderr)
+
+    def _run_bathotpix(self, std=False):
+
+        commands = [
+            'bathotpix',
+            f'detmask={self.detmaskfile}',
+            f'infile={self.dpifile}',
+            f'outfile={self.maskfile}',
+        ]
+        stdout, stderr = self._run_commands(commands)
+        if std:
+            print(stdout)
+            print(stderr)
+
+    def _run_batmaskwtevt(self, std=False):
+
+        commands = [
+            'batmaskwtevt',
+            f'detmask={self.maskfile}',
+            f'infile={self.ufevtfile}',
+            f'attitude={self.attfile}',
+            f'ra={self.ra}',
+            f'dec={self.dec}',
+        ]
+        stdout, stderr = self._run_commands(commands)
+        if std:
+            print(stdout)
+            print(stderr)
+
+    def _run_general_processing(self, force=False):
+
+        old_paths = {
+            attr: self.__dict__[attr]
+            for attr in ('general_savepath', 'dpifile', 'maskfile')
+            if attr in self.__dict__
+        }
+        new_savepath = os.path.dirname(os.path.dirname(self.ufevtfile)) + '/batpipe'
+        new_dpifile = new_savepath + '/grb.dpi'
+        new_maskfile = new_savepath + '/grb.mask'
+
+        need_run = force or not (os.path.exists(new_dpifile) and os.path.exists(new_maskfile))
+        backups = {}
+
+        if need_run:
+            os.makedirs(new_savepath, exist_ok=True)
+            for path in (new_dpifile, new_maskfile):
+                if os.path.exists(path):
+                    backup_path = f'{path}.bak.{os.getpid()}'
+                    os.replace(path, backup_path)
+                    backups[path] = backup_path
+
+        self.general_savepath = new_savepath
+        self.dpifile = new_dpifile
+        self.maskfile = new_maskfile
+
+        if need_run:
+            try:
+                self._run_bateconvert()
+                self._run_batbinevt()
+                self._run_bathotpix()
+                self._run_batmaskwtevt()
+            except Exception:
+                # restore prior outputs if any, else drop partial files so retries do not skip
+                for path in (new_dpifile, new_maskfile):
+                    if path in backups and os.path.exists(backups[path]):
+                        os.replace(backups[path], path)
+                    elif os.path.exists(path):
+                        os.remove(path)
+                for attr in ('general_savepath', 'dpifile', 'maskfile'):
+                    if attr in old_paths:
+                        self.__dict__[attr] = old_paths[attr]
+                    elif attr in self.__dict__:
+                        del self.__dict__[attr]
+                raise
+            else:
+                for backup_path in backups.values():
+                    if os.path.exists(backup_path):
+                        os.remove(backup_path)
+
+        clear_memoized_property(self)
+        self._clear_lc_state()
 
     @classmethod
     def from_batobs(cls, obsid, datapath=None):
@@ -113,6 +279,17 @@ class batPipe:
 
         return cls(ufevtfile, caldbfile, detmaskfile, attfile, auxfile)
 
+    def _update_input_file(self, attr_name, key, new_value):
+
+        validate_required_paths(**{key: new_value})
+        old_value = getattr(self, attr_name)
+        setattr(self, attr_name, new_value)
+        try:
+            self._run_general_processing(force=True)
+        except Exception:
+            setattr(self, attr_name, old_value)
+            raise
+
     @property
     def ufevtfile(self):
         """Return the absolute path to the unfiltered event file."""
@@ -122,9 +299,7 @@ class batPipe:
     @ufevtfile.setter
     def ufevtfile(self, new_ufevtfile):
 
-        self._ufevtfile = new_ufevtfile
-
-        self._general_processing()
+        self._update_input_file('_ufevtfile', 'ufevtfile', new_ufevtfile)
 
     @property
     def caldbfile(self):
@@ -135,9 +310,7 @@ class batPipe:
     @caldbfile.setter
     def caldbfile(self, new_caldbfile):
 
-        self._caldbfile = new_caldbfile
-
-        self._general_processing()
+        self._update_input_file('_caldbfile', 'caldbfile', new_caldbfile)
 
     @property
     def detmaskfile(self):
@@ -148,9 +321,7 @@ class batPipe:
     @detmaskfile.setter
     def detmaskfile(self, new_detmaskfile):
 
-        self._detmaskfile = new_detmaskfile
-
-        self._general_processing()
+        self._update_input_file('_detmaskfile', 'detmaskfile', new_detmaskfile)
 
     @property
     def attfile(self):
@@ -161,286 +332,59 @@ class batPipe:
     @attfile.setter
     def attfile(self, new_attfile):
 
-        self._attfile = new_attfile
-
-        self._general_processing()
+        self._update_input_file('_attfile', 'attfile', new_attfile)
 
     @property
     def auxfile(self):
-        """Return the absolute path to the auxiliary data file."""
+        """Return the absolute path to the auxiliary data file, or ``None``."""
 
-        return os.path.abspath(self._auxfile)
+        return None if self._auxfile is None else os.path.abspath(self._auxfile)
 
     @auxfile.setter
     def auxfile(self, new_auxfile):
 
         self._auxfile = new_auxfile
 
+    def _read_event_header_float(self, keyword):
+
+        with fits.open(self.ufevtfile) as hdu:
+            return float(hdu['EVENTS'].header[keyword])
+
     @property
     def ra(self):
-        """Return the target right ascension in degrees from the event header.
+        """Return the target right ascension (``RA_OBJ``) in degrees (J2000)."""
 
-        Reads the ``RA_OBJ`` keyword from the ``EVENTS`` extension of the
-        unfiltered event file.
-
-        Returns:
-            Right ascension of the observed object in degrees (J2000).
-        """
-
-        hdu = fits.open(self.ufevtfile)
-        val = hdu['EVENTS'].header['RA_OBJ']
-        hdu.close()
-
-        return val
+        return self._read_event_header_float('RA_OBJ')
 
     @property
     def dec(self):
-        """Return the target declination in degrees from the event header.
+        """Return the target declination (``DEC_OBJ``) in degrees (J2000)."""
 
-        Reads the ``DEC_OBJ`` keyword from the ``EVENTS`` extension of the
-        unfiltered event file.
+        return self._read_event_header_float('DEC_OBJ')
 
-        Returns:
-            Declination of the observed object in degrees (J2000).
-        """
-
-        hdu = fits.open(self.ufevtfile)
-        val = hdu['EVENTS'].header['DEC_OBJ']
-        hdu.close()
-
-        return val
-
-    def _run_comands(self, commands):
-
-        process = subprocess.Popen(
-            commands,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-
-        stdout, stderr = process.communicate()
-
-        return stdout, stderr
-
-    def _bateconvert(self, std=False):
-
-        commands = [
-            'bateconvert',
-            f'infile={self.ufevtfile}',
-            f'calfile={self.caldbfile}',
-            'residfile=CALDB',
-            'pulserfile=CALDB',
-            'fltpulserfile=CALDB',
-        ]
-
-        stdout, stderr = self._run_comands(commands)
-
-        if std:
-            print(stdout)
-            print(stderr)
-
-    def _batbinevt(self, std=False):
-
-        commands = [
-            'batbinevt',
-            'weighted=no',
-            'outunits=counts',
-            f'infile={self.ufevtfile}',
-            f'outfile={self.dpifile}',
-            'outtype=dpi',
-            'timedel=0',
-            'timebinalg=uniform',
-            'energybins=-',
-        ]
-
-        stdout, stderr = self._run_comands(commands)
-
-        if std:
-            print(stdout)
-            print(stderr)
-
-    def _bathotpix(self, std=False):
-
-        commands = [
-            'bathotpix',
-            f'detmask={self.detmaskfile}',
-            f'infile={self.dpifile}',
-            f'outfile={self.maskfile}',
-        ]
-
-        stdout, stderr = self._run_comands(commands)
-
-        if std:
-            print(stdout)
-            print(stderr)
-
-    def _batmaskwtevt(self, std=False):
-
-        commands = [
-            'batmaskwtevt',
-            f'detmask={self.maskfile}',
-            f'infile={self.ufevtfile}',
-            f'attitude={self.attfile}',
-            f'ra={self.ra}',
-            f'dec={self.dec}',
-        ]
-
-        stdout, stderr = self._run_comands(commands)
-
-        if std:
-            print(stdout)
-            print(stderr)
-
-    def _general_processing(self):
-
-        clear_cached_property(self)
-
-        self.general_savepath = os.path.dirname(os.path.dirname(self.ufevtfile)) + '/batpipe'
-
-        self.dpifile = self.general_savepath + '/grb.dpi'
-        self.maskfile = self.general_savepath + '/grb.mask'
-
-        if not (os.path.exists(self.dpifile) and os.path.exists(self.maskfile)):
-            if os.path.exists(self.general_savepath):
-                os.rmdir(self.general_savepath)
-            os.makedirs(self.general_savepath)
-
-            self._bateconvert()
-            self._batbinevt()
-            self._bathotpix()
-            self._batmaskwtevt()
-
-    def _batbinevt_image(self, std=False):
-
-        commands = [
-            'batbinevt',
-            f'detmask={self.maskfile}',
-            'ecol=energy',
-            'weighted=no',
-            'outunits=counts',
-            f'infile={self.ufevtfile}',
-            f'outfile={self.dpi4file}',
-            'outtype=dpi',
-            'timedel=0',
-            'timebinalg=uniform',
-            'energybins=15-25, 25-50, 50-100, 100-350',
-        ]
-
-        stdout, stderr = self._run_comands(commands)
-
-        if std:
-            print(stdout)
-            print(stderr)
-
-    def _batfftimage(self, std=False):
-
-        commands = [
-            'batfftimage',
-            f'detmask={self.maskfile}',
-            f'infile={self.dpi4file}',
-            f'outfile={self.img4file}',
-            f'attitude={self.attfile}',
-        ]
-
-        stdout, stderr = self._run_comands(commands)
-
-        if std:
-            print(stdout)
-            print(stderr)
-
-    def extract_image(self, std=False):
-        """Generate a four-band sky image via coded-aperture deconvolution.
-
-        Runs ``batbinevt`` in DPI mode with the standard four BAT energy bands
-        (15-25, 25-50, 50-100, 100-350 keV) and then deconvolves the result
-        with ``batfftimage``.  Any pre-existing intermediate files are removed
-        before the run.  Outputs ``grb_4.dpi`` and ``grb_4.img`` under
-        ``general_savepath``.
-
-        Args:
-            std: When ``True``, print the stdout and stderr of each
-                HEASOFT subprocess to the console.
-        """
-
-        self.dpi4file = self.general_savepath + '/grb_4.dpi'
-
-        if os.path.exists(self.dpi4file):
-            os.remove(self.dpi4file)
-
-        self.img4file = self.general_savepath + '/grb_4.img'
-
-        if os.path.exists(self.img4file):
-            os.remove(self.img4file)
-
-        self._batbinevt_image(std=std)
-        self._batfftimage(std=std)
-
-    @cached_property()
+    @memoized_property()
     def utcf(self):
-        """Return the UTC correction factor stored in the event file header.
+        """Return the ``UTCFINIT`` clock correction factor in seconds."""
 
-        Reads the ``UTCFINIT`` keyword from the ``EVENTS`` extension, which is
-        the initial UTC correction (seconds) applied by the Swift clock.
+        return self._read_event_header_float('UTCFINIT')
 
-        Returns:
-            UTC correction factor in seconds.
-        """
-
-        hdu = fits.open(self._ufevtfile)
-        val = hdu['EVENTS'].header['UTCFINIT']
-        hdu.close()
-
-        return val
-
-    @cached_property()
+    @memoized_property()
     def trigtime(self):
-        """Return the trigger time in Swift Mission Elapsed Time (MET).
+        """Return the trigger time (``TRIGTIME``) in Swift MET seconds."""
 
-        Reads the ``TRIGTIME`` keyword from the ``EVENTS`` extension header.
+        return self._read_event_header_float('TRIGTIME')
 
-        Returns:
-            Trigger time in seconds (MET).
-        """
-
-        hdu = fits.open(self._ufevtfile)
-        val = hdu['EVENTS'].header['TRIGTIME']
-        hdu.close()
-
-        return val
-
-    @cached_property()
+    @memoized_property()
     def tstart(self):
-        """Return the observation start time in Swift MET seconds.
+        """Return the observation start time (``TSTART``) in Swift MET seconds."""
 
-        Reads the ``TSTART`` keyword from the ``EVENTS`` extension header.
+        return self._read_event_header_float('TSTART')
 
-        Returns:
-            Observation start time in seconds (MET).
-        """
-
-        hdu = fits.open(self._ufevtfile)
-        val = hdu['EVENTS'].header['TSTART']
-        hdu.close()
-
-        return val
-
-    @cached_property()
+    @memoized_property()
     def tstop(self):
-        """Return the observation stop time in Swift MET seconds.
+        """Return the observation stop time (``TSTOP``) in Swift MET seconds."""
 
-        Reads the ``TSTOP`` keyword from the ``EVENTS`` extension header.
-
-        Returns:
-            Observation stop time in seconds (MET).
-        """
-
-        hdu = fits.open(self._ufevtfile)
-        val = hdu['EVENTS'].header['TSTOP']
-        hdu.close()
-
-        return val
+        return self._read_event_header_float('TSTOP')
 
     @property
     def timezero(self):
@@ -465,13 +409,67 @@ class batPipe:
 
     @property
     def timezero_utc(self):
-        """Return ``timezero`` converted to a UTC string.
-
-        Returns:
-            ISO-format UTC string corresponding to the current ``timezero``.
-        """
+        """Return ``timezero`` converted to an ISO-format UTC string."""
 
         return swift_met_to_utc(self.timezero, self.utcf)
+
+    def _run_batbinevt_image(self, std=False):
+
+        commands = [
+            'batbinevt',
+            f'detmask={self.maskfile}',
+            'ecol=energy',
+            'weighted=no',
+            'outunits=counts',
+            f'infile={self.ufevtfile}',
+            f'outfile={self.dpi4file}',
+            'outtype=dpi',
+            'timedel=0',
+            'timebinalg=uniform',
+            'energybins=15-25, 25-50, 50-100, 100-350',
+        ]
+        stdout, stderr = self._run_commands(commands)
+        if std:
+            print(stdout)
+            print(stderr)
+
+    def _run_batfftimage(self, std=False):
+
+        commands = [
+            'batfftimage',
+            f'detmask={self.maskfile}',
+            f'infile={self.dpi4file}',
+            f'outfile={self.img4file}',
+            f'attitude={self.attfile}',
+        ]
+        stdout, stderr = self._run_commands(commands)
+        if std:
+            print(stdout)
+            print(stderr)
+
+    def extract_image(self, std=False):
+        """Generate a four-band sky image via coded-aperture deconvolution.
+
+        Runs ``batbinevt`` in DPI mode with the standard four BAT energy bands
+        (15-25, 25-50, 50-100, 100-350 keV) and then deconvolves the result
+        with ``batfftimage``. Any pre-existing intermediate files are removed
+        before the run. Outputs ``grb_4.dpi`` and ``grb_4.img`` under
+        ``general_savepath``.
+
+        Args:
+            std: When ``True``, print the stdout and stderr of each
+                HEASOFT subprocess to the console.
+        """
+
+        self.dpi4file = self.general_savepath + '/grb_4.dpi'
+        self.img4file = self.general_savepath + '/grb_4.img'
+
+        for path in (self.dpi4file, self.img4file):
+            if os.path.exists(path):
+                os.remove(path)
+
+        self._run_batbinevt_image(std=std)
+        self._run_batfftimage(std=std)
 
     def filter_time(self, t1t2=None, timezero=None):
         """Set the time interval used for light curve and spectral extraction.
@@ -495,19 +493,18 @@ class batPipe:
                 if ``timezero`` is not a number, string, or ``None``.
         """
 
-        if not isinstance(t1t2, (list, tuple, type(None))):
-            raise ValueError('t1t2 is expected to be list, tuple or None')
-
-        if not isinstance(timezero, (float, int, str, type(None))):
-            raise ValueError('timezero is expected to be float, int, str or None')
+        t1t2 = parse_range('t1t2', t1t2, allow_none=True)
 
         if isinstance(timezero, str):
             timezero = swift_utc_to_met(timezero, self.utcf)
+        else:
+            timezero = validate_scalar('timezero', timezero, float, allow_none=True)
 
         self._time_filter = t1t2
         self._timezero = timezero
 
-        clear_cached_property(self)
+        clear_memoized_property(self)
+        self._clear_lc_state()
 
     def filter_energy(self, e1e2=None):
         """Set the energy band used for light curve and spectral extraction.
@@ -521,12 +518,12 @@ class batPipe:
             ValueError: If ``e1e2`` is neither a list nor ``None``.
         """
 
-        if not isinstance(e1e2, (list, tuple, type(None))):
-            raise ValueError('e1e2 is expected to be list, tuple or None')
+        e1e2 = parse_range('e1e2', e1e2, allow_none=True)
 
         self._energy_filter = e1e2
 
-        clear_cached_property(self)
+        clear_memoized_property(self)
+        self._clear_lc_state()
 
     @property
     def time_filter(self):
@@ -535,10 +532,6 @@ class batPipe:
         Falls back to the full observation span ``[tstart, tstop]`` (shifted by
         ``timezero``) when no filter has been set or when it was explicitly
         cleared to ``None``.
-
-        Returns:
-            Two-element list of start and stop times in seconds relative to
-            ``timezero``.
         """
 
         try:
@@ -551,14 +544,7 @@ class batPipe:
 
     @property
     def energy_filter(self):
-        """Return the active energy filter as ``[e1, e2]`` in keV.
-
-        Falls back to ``[15, 350]`` when no filter has been set or when it was
-        explicitly cleared to ``None``.
-
-        Returns:
-            Two-element list of lower and upper energy bounds in keV.
-        """
+        """Return the active energy filter as ``[e1, e2]`` in keV (default ``[15, 350]``)."""
 
         try:
             if self._energy_filter is None:
@@ -574,9 +560,6 @@ class batPipe:
 
         Falls back to ``time_filter`` when no explicit light curve interval
         has been set or when it was cleared to ``None``.
-
-        Returns:
-            Two-element list ``[t1, t2]`` in seconds relative to ``timezero``.
         """
 
         try:
@@ -592,32 +575,18 @@ class batPipe:
     @lc_t1t2.setter
     def lc_t1t2(self, new_lc_t1t2):
 
-        if isinstance(new_lc_t1t2, (list, type(None))):
-            self._lc_t1t2 = new_lc_t1t2
-        else:
-            raise ValueError('lc_t1t2 is extected to be list or None')
+        self._lc_t1t2 = parse_range('lc_t1t2', new_lc_t1t2, allow_none=True)
+        self._clear_lc_state()
 
     @property
     def lc_interval(self):
-        """Return the total duration of the light curve time range in seconds.
-
-        Returns:
-            Duration as ``lc_t1t2[1] - lc_t1t2[0]`` in seconds.
-        """
+        """Return the total duration of the light curve time range in seconds."""
 
         return self.lc_t1t2[1] - self.lc_t1t2[0]
 
     @property
     def lc_binsize(self):
-        """Return the light curve bin size in seconds.
-
-        Defaults to ``lc_interval / 300`` (yielding approximately 300 bins)
-        when no explicit bin size has been set or when it was cleared to
-        ``None``.
-
-        Returns:
-            Bin width in seconds.
-        """
+        """Return the light curve bin size in seconds (default ``lc_interval / 300``)."""
 
         try:
             _ = self._lc_binsize
@@ -632,42 +601,52 @@ class batPipe:
     @lc_binsize.setter
     def lc_binsize(self, new_lc_binsize):
 
-        if isinstance(new_lc_binsize, (int, float, type(None))):
-            self._lc_binsize = new_lc_binsize
-        else:
-            raise ValueError('lc_binsize is expected to be int, float or None')
+        self._lc_binsize = validate_scalar(
+            'lc_binsize', new_lc_binsize, float, allow_none=True, gt=0.0
+        )
+        self._clear_lc_state()
 
     @property
     def lc_tstart(self):
-        """Return the light curve extraction start time in Swift MET seconds.
-
-        Returns:
-            Absolute start time in seconds (MET).
-        """
+        """Return the light curve extraction start time in Swift MET seconds."""
 
         return self.lc_t1t2[0] + self.timezero
 
     @property
     def lc_tstop(self):
-        """Return the light curve extraction stop time in Swift MET seconds.
-
-        Returns:
-            Absolute stop time in seconds (MET).
-        """
+        """Return the light curve extraction stop time in Swift MET seconds."""
 
         return self.lc_t1t2[1] + self.timezero
 
     @property
     def lc_ebin(self):
-        """Return the energy band string passed to ``batbinevt`` for the light curve.
-
-        Returns:
-            Energy range formatted as ``'e1-e2'`` in keV (e.g. ``'15-350'``).
-        """
+        """Return the energy band string passed to ``batbinevt`` (``'e1-e2'`` keV)."""
 
         return f'{self.energy_filter[0]}-{self.energy_filter[1]}'
 
-    def _batbinevt_curve(self, std=False):
+    @property
+    def gs_p0(self):
+        """Return the Bayesian-block prior probability for signal classification (default 0.05)."""
+
+        return getattr(self, '_gs_p0', 0.05)
+
+    @gs_p0.setter
+    def gs_p0(self, new_gs_p0):
+
+        self._gs_p0 = validate_scalar('gs_p0', new_gs_p0, float, gt=0.0, lt=1.0)
+
+    @property
+    def gs_sigma(self):
+        """Return the significance threshold for pulse detection in sigma units (default 3)."""
+
+        return getattr(self, '_gs_sigma', 3)
+
+    @gs_sigma.setter
+    def gs_sigma(self, new_gs_sigma):
+
+        self._gs_sigma = validate_scalar('gs_sigma', new_gs_sigma, float, gt=0.0)
+
+    def _run_batbinevt_curve(self, std=False):
 
         commands = [
             'batbinevt',
@@ -681,12 +660,20 @@ class batPipe:
             'timebinalg=uniform',
             f'energybins={self.lc_ebin}',
         ]
-
-        stdout, stderr = self._run_comands(commands)
-
+        stdout, stderr = self._run_commands(commands)
         if std:
             print(stdout)
             print(stderr)
+
+    @property
+    def _lc_params(self):
+
+        return (
+            tuple(float(bound) for bound in self.lc_t1t2),
+            float(self.lc_binsize),
+            tuple(float(bound) for bound in self.energy_filter),
+            float(self.timezero),
+        )
 
     def _extract_curve(self, std=False):
 
@@ -695,83 +682,97 @@ class batPipe:
         if os.path.exists(self.lcfile):
             os.remove(self.lcfile)
 
-        self._batbinevt_curve(std=std)
+        self._run_batbinevt_curve(std=std)
+
+        if not os.path.exists(self.lcfile):
+            raise RuntimeError(f'batbinevt did not create light curve file {self.lcfile}')
 
         with fits.open(self.lcfile) as lc_hdu:
             rate_hdu = lc_hdu['RATE']
             raw_time = np.array(rate_hdu.data['TIME'], dtype=float) - self.timezero
-            self.lc_net_rate = np.array(rate_hdu.data['RATE'], dtype=float)
-            self.lc_net_rate_err = np.array(rate_hdu.data['ERROR'], dtype=float)
+            raw_rate = np.array(rate_hdu.data['RATE'], dtype=float)
+            raw_err = np.array(rate_hdu.data['ERROR'], dtype=float)
             self.ngoodpix = rate_hdu.header['NGOODPIX']
             timepixr = float(rate_hdu.header.get('TIMEPIXR', 0.0))
             timedel = float(rate_hdu.header.get('TIMEDEL', self.lc_binsize))
 
-        # Reconstruct true bin edges from FITS TIMEPIXR (0 = left edge, 0.5 = center)
-        # while keeping lc_time at bin centers for downstream consumers.
+        if raw_time.size == 0:
+            raise ValueError('extracted BAT light curve is empty')
+
+        # reconstruct true bin edges from FITS TIMEPIXR (0 = left edge, 0.5 = center)
+        # while scaling edge tolerance with MET ULP so sub-ms curves at ~7.5e8 s do not drift
         lbins = raw_time - timepixr * timedel
         rbins = lbins + timedel
+        edge_tol = max(1e-3 * timedel, calc_met_ulp_tol(self.timezero))
+        if lbins.size > 1 and np.any(lbins[1:] < rbins[:-1] - edge_tol):
+            raise ValueError('overlapping or unsorted BAT light curve bins')
+
+        gap_mask = (lbins[1:] - rbins[:-1]) > edge_tol if lbins.size > 1 else np.zeros(0, bool)
+        if lbins.size > 1:
+            # snap sub-edge_tol float jitter on contiguous joins so lc_bins stays monotonic
+            rbins[:-1] = np.where(~gap_mask, lbins[1:], rbins[:-1])
+        if np.any(rbins <= lbins):
+            raise ValueError('duplicate or non-positive-width bins in BAT light curve')
+
+        gap_idx = np.where(gap_mask)[0]
+        if gap_idx.size > 0:
+            # insert one NaN gap bin per time break so lc_bins remains contiguous
+            new_lbins = []
+            new_rbins = []
+            new_rate = []
+            new_err = []
+            prev = 0
+            for idx in gap_idx:
+                end = idx + 1
+                new_lbins.append(lbins[prev:end])
+                new_rbins.append(rbins[prev:end])
+                new_rate.append(raw_rate[prev:end])
+                new_err.append(raw_err[prev:end])
+                new_lbins.append(np.array([rbins[idx]]))
+                new_rbins.append(np.array([lbins[end]]))
+                new_rate.append(np.array([np.nan]))
+                new_err.append(np.array([np.nan]))
+                prev = end
+            new_lbins.append(lbins[prev:])
+            new_rbins.append(rbins[prev:])
+            new_rate.append(raw_rate[prev:])
+            new_err.append(raw_err[prev:])
+            lbins = np.concatenate(new_lbins)
+            rbins = np.concatenate(new_rbins)
+            raw_rate = np.concatenate(new_rate)
+            raw_err = np.concatenate(new_err)
+
+        self.lc_net_rate = raw_rate
+        self.lc_net_rate_err = raw_err
         self.lc_time = 0.5 * (lbins + rbins)
         self.lc_bin_list = np.vstack((lbins, rbins)).T
         self.lc_bins = np.append(lbins, rbins[-1])
 
-        self.lc_net_crate = np.cumsum(self.lc_net_rate)
+        self.lc_net_crate = np.nancumsum(self.lc_net_rate)
         self.lc_net_cts = self.lc_net_rate * timedel
         self.lc_net_cts_err = self.lc_net_rate_err * timedel
+        self._extracted_lc_params = self._lc_params
 
     @property
-    def gs_p0(self):
-        """Return the Bayesian-block prior probability for signal classification.
+    def lc_gs_params(self):
+        """Return the ``ggSignal`` cache key covering all light-curve and gs inputs."""
 
-        Controls the false-positive rate in the ``ggSignal`` Bayesian block
-        analysis.  Defaults to ``0.05`` when no value has been explicitly set.
+        return (*self._lc_params, self.gs_p0, self.gs_sigma)
 
-        Returns:
-            Prior probability (dimensionless, in the range ``(0, 1)``).
-        """
-
-        return getattr(self, '_gs_p0', 0.05)
-
-    @gs_p0.setter
-    def gs_p0(self, new_gs_p0):
-
-        if isinstance(new_gs_p0, (float, int)):
-            self._gs_p0 = new_gs_p0
-        else:
-            raise ValueError('gs_p0 is expected to be float or int')
-
-    @property
-    def gs_sigma(self):
-        """Return the significance threshold for pulse detection in sigma units.
-
-        Used by ``ggSignal`` and ``ggTxx`` to identify statistically significant
-        emission intervals.  Defaults to ``3`` when no value has been set.
-
-        Returns:
-            Detection threshold in units of Gaussian standard deviations.
-        """
-
-        return getattr(self, '_gs_sigma', 3)
-
-    @gs_sigma.setter
-    def gs_sigma(self, new_gs_sigma):
-
-        if isinstance(new_gs_sigma, (int, float)):
-            self._gs_sigma = new_gs_sigma
-        else:
-            raise ValueError('gs_sigma is expected to be int or float')
-
-    @property
+    @memoized_property(lambda self: self.lc_gs_params)
     def lc_gs(self):
-        """Extract the light curve and return a fitted ``ggSignal`` object.
+        """Extract the light curve if needed and return a cached ``ggSignal`` object.
 
-        Runs ``_extract_curve`` on every access, then applies Bayesian block
-        signal classification with ``gs_p0`` and ``gs_sigma``.
+        Runs ``_extract_curve`` when the current light-curve parameters have
+        not been extracted yet, then applies Bayesian block signal
+        classification with ``gs_p0`` and ``gs_sigma``.
 
         Returns:
             A ``ggSignal`` instance with the ``loop`` analysis already executed.
         """
 
-        self._extract_curve()
+        if getattr(self, '_extracted_lc_params', None) != self._lc_params:
+            self._extract_curve()
 
         lc_gs = ggSignal(self.lc_net_cts, self.lc_net_cts_err, self.lc_bins)
         lc_gs.loop(p0=self.gs_p0, sigma=self.gs_sigma)
@@ -782,11 +783,11 @@ class batPipe:
         """Extract the light curve and save plots and data files to disk.
 
         Runs signal classification (``ggSignal``) when ``sig`` is ``True``,
-        otherwise performs a plain extraction.  Produces an interactive HTML
+        otherwise performs a plain extraction. Produces an interactive HTML
         light curve and a cumulative count-rate plot in ``savepath``.
 
         Args:
-            savepath: Directory where output files are written.  Created if it
+            savepath: Directory where output files are written. Created if it
                 does not already exist.
             sig: When ``True``, run Bayesian block signal classification via
                 ``lc_gs`` and save its results under ``savepath/ggsignal``.
@@ -801,50 +802,48 @@ class batPipe:
         if not os.path.exists(savepath):
             os.makedirs(savepath)
 
-        if sig:
-            self.lc_gs.save(savepath=savepath + '/ggsignal')
-        else:
+        if std or getattr(self, '_extracted_lc_params', None) != self._lc_params:
             self._extract_curve(std=std)
 
-        fig = go.Figure()
-        net = go.Scatter(
-            x=self.lc_time,
-            y=self.lc_net_rate,
-            mode='lines+markers',
-            name='net counts rate',
-            showlegend=True,
-            error_y=dict(type='data', array=self.lc_net_rate_err, thickness=1.5, width=0),
-            marker=dict(symbol='cross-thin', size=0),
-        )
-        fig.add_trace(net)
-
-        fig.update_xaxes(title_text=f'Time since {self.timezero_utc} (s)')
-        fig.update_yaxes(title_text=f'Counts per second per detector (binsize={self.lc_binsize} s)')
-        fig.update_layout(template='plotly_white', height=600, width=800)
-        fig.update_layout(legend=dict(x=1, y=1, xanchor='right', yanchor='bottom'))
-
-        if show:
-            fig.show()
-        fig.write_html(savepath + '/lc.html', include_plotlyjs='cdn')
-        # fig.write_image(savepath + '/lc.pdf')
+        if sig:
+            self.lc_gs.save(savepath=savepath + '/ggsignal')
 
         fig = go.Figure()
-        net = go.Scatter(
-            x=self.lc_time,
-            y=self.lc_net_crate,
-            mode='lines',
-            name='net cumulated rate',
-            showlegend=True,
+        fig.add_trace(
+            go.Scatter(
+                x=self.lc_time,
+                y=self.lc_net_rate,
+                mode='lines+markers',
+                name='net counts rate',
+                showlegend=True,
+                error_y=dict(type='data', array=self.lc_net_rate_err, thickness=1.5, width=0),
+                marker=dict(symbol='cross-thin', size=0),
+            )
         )
-        fig.add_trace(net)
+        finalize_plotly_fig(
+            fig,
+            f'Time since {self.timezero_utc} (s)',
+            f'Counts per second per detector (binsize={self.lc_binsize} s)',
+            save_path=savepath + '/lc.html',
+            show=show,
+        )
 
-        fig.update_xaxes(title_text=f'Time since {self.timezero_utc} (s)')
-        fig.update_yaxes(title_text=f'Cumulated count rate (binsize={self.lc_binsize} s)')
-        fig.update_layout(template='plotly_white', height=600, width=800)
-        fig.update_layout(legend=dict(x=1, y=1, xanchor='right', yanchor='bottom'))
-
-        fig.write_html(savepath + '/cum_lc.html', include_plotlyjs='cdn')
-        # fig.write_image(savepath + '/cum_lc.pdf')
+        cum_fig = go.Figure()
+        cum_fig.add_trace(
+            go.Scatter(
+                x=self.lc_time,
+                y=self.lc_net_crate,
+                mode='lines',
+                name='net cumulated rate',
+                showlegend=True,
+            )
+        )
+        finalize_plotly_fig(
+            cum_fig,
+            f'Time since {self.timezero_utc} (s)',
+            f'Cumulated count rate (binsize={self.lc_binsize} s)',
+            save_path=savepath + '/cum_lc.html',
+        )
 
     def calculate_txx(
         self,
@@ -860,7 +859,7 @@ class batPipe:
 
         Uses ``ggTxx`` to locate the pulse interval via Bayesian block signal
         detection and then integrates the specified fraction ``xx`` of the
-        total counts.  Results are serialised to ``savepath``.
+        total counts. Results are serialised to ``savepath``.
 
         Args:
             mp: When ``True``, use multi-pulse mode in ``ggTxx.find_pulse``.
@@ -871,10 +870,10 @@ class batPipe:
                 the pulse to "none detected"); ``None`` uses the pulse detected
                 by ``find_pulse``.
             lbkg: Left background interval as ``[t1, t2]`` in seconds relative
-                to ``timezero``.  Auto-selected when ``None``.
+                to ``timezero``. Auto-selected when ``None``.
             rbkg: Right background interval as ``[t1, t2]`` in seconds relative
-                to ``timezero``.  Auto-selected when ``None``.
-            savepath: Directory where duration products are written.  Created
+                to ``timezero``. Auto-selected when ``None``.
+            savepath: Directory where duration products are written. Created
                 if it does not already exist.
             std: When ``True``, print the stdout and stderr of each HEASOFT
                 subprocess to the console.
@@ -894,36 +893,39 @@ class batPipe:
 
     def extract_rebin_curve(
         self,
-        trange=None,
+        tranges=None,
         min_sigma=None,
         min_evt=None,
         max_bin=None,
         savepath='./curve',
         loglog=False,
+        step=False,
         std=False,
         show=False,
     ):
         """Extract a rebinned light curve with adaptive bin sizes and save plots.
 
         Applies the ``rebin`` utility (``gstat`` statistic) to merge bins in
-        the extracted light curve so that each merged bin meets at least one of
-        the supplied significance or count thresholds.  Saves an interactive
-        HTML plot and its JSON equivalent.
+        each range of ``tranges`` (splitting at data gaps so gaps are never
+        bridged) until each merged bin meets the supplied significance or count
+        thresholds. Saves an interactive HTML plot.
 
         Args:
-            trange: Two-element list ``[t1, t2]`` in seconds relative to
-                ``timezero`` restricting which bins are rebinned.  All bins are
-                used when ``None``.
-            min_sigma: Minimum signal-to-noise ratio per rebinned bin.  Ignored
+            tranges: List of ``[t1, t2]`` windows in seconds relative to
+                ``timezero``; a single ``[t1, t2]`` sequence is also accepted.
+                All valid bins are used when ``None``.
+            min_sigma: Minimum signal-to-noise ratio per rebinned bin. Ignored
                 when ``None``.
-            min_evt: Minimum number of net counts per rebinned bin.  Ignored
+            min_evt: Minimum number of net counts per rebinned bin. Ignored
                 when ``None``.
-            max_bin: Maximum number of original bins to merge into one.  Ignored
+            max_bin: Maximum number of original bins to merge into one. Ignored
                 when ``None``.
-            savepath: Directory where output files are written.  Created if it
+            savepath: Directory where output files are written. Created if it
                 does not already exist.
             loglog: When ``True``, render both axes of the output plot on a
                 logarithmic scale.
+            step: When ``True``, overlay a step-function representation of
+                the rebinned light curve.
             std: When ``True``, print the stdout and stderr of each HEASOFT
                 subprocess to the console.
             show: When ``True``, display the Plotly figure interactively in
@@ -937,61 +939,107 @@ class batPipe:
 
         self._extract_curve(std=std)
 
-        if trange is not None:
-            idx = (self.lc_bin_list[:, 0] >= trange[0]) * (self.lc_bin_list[:, 1] <= trange[1])
-        else:
-            idx = np.ones(len(self.lc_bin_list), dtype=bool)
+        valid = np.isfinite(self.lc_net_cts) & np.isfinite(self.lc_net_cts_err)
+        tol = max(1e-6 * self.lc_binsize, calc_met_ulp_tol(self.timezero))
+        parsed_tranges = normalize_rebin_tranges(tranges)
 
-        self.lc_rebin_list, self.lc_net_rects, self.lc_net_rects_err, _, _ = rebin(
-            self.lc_bin_list[idx],
-            'gstat',
-            self.lc_net_cts[idx],
-            cts_err=self.lc_net_cts_err[idx],
-            bcts=None,
-            bcts_err=None,
-            min_sigma=min_sigma,
-            min_evt=min_evt,
-            max_bin=max_bin,
-            backscale=1,
+        range_masks = (
+            [valid]
+            if parsed_tranges is None
+            else [
+                valid
+                & (self.lc_bin_list[:, 0] >= trange[0] - tol)
+                & (self.lc_bin_list[:, 1] <= trange[1] + tol)
+                for trange in parsed_tranges
+            ]
         )
+
+        rebin_lists, rects_list, rects_err_list = [], [], []
+        for idx in range_masks:
+            if not np.any(idx):
+                continue
+            # rebin each contiguous valid run separately so gaps are never bridged
+            edges_run = np.diff(np.concatenate(([0], idx.astype(int), [0])))
+            run_starts = np.where(edges_run == 1)[0]
+            run_stops = np.where(edges_run == -1)[0]
+
+            for start, stop in zip(run_starts, run_stops, strict=True):
+                rb_bins, rb_cts, rb_err, _, _ = rebin(
+                    self.lc_bin_list[start:stop],
+                    'gstat',
+                    self.lc_net_cts[start:stop],
+                    cts_err=self.lc_net_cts_err[start:stop],
+                    bcts=None,
+                    bcts_err=None,
+                    min_sigma=min_sigma,
+                    min_evt=min_evt,
+                    max_bin=max_bin,
+                    backscale=1,
+                )
+                rebin_lists.append(rb_bins)
+                rects_list.append(rb_cts)
+                rects_err_list.append(rb_err)
+
+        if not rebin_lists:
+            raise ValueError('no valid BAT light curve bins fall within selected tranges')
+
+        self.lc_rebin_list = np.vstack(rebin_lists)
+        self.lc_net_rects = np.hstack(rects_list)
+        self.lc_net_rects_err = np.hstack(rects_err_list)
 
         self.lc_retime = np.mean(self.lc_rebin_list, axis=1)
         self.lc_rebinsize = self.lc_rebin_list[:, 1] - self.lc_rebin_list[:, 0]
+        self.lc_retime_err = self.lc_rebinsize / 2
         self.lc_net_rerate = self.lc_net_rects / self.lc_rebinsize
         self.lc_net_rerate_err = self.lc_net_rects_err / self.lc_rebinsize
 
+        self.lc_retime_step = self.lc_rebin_list.flatten()
+        self.lc_net_rerate_step = np.repeat(self.lc_net_rerate, 2)
+
         fig = go.Figure()
-        net = go.Scatter(
-            x=self.lc_retime,
-            y=self.lc_net_rerate,
-            mode='lines+markers',
-            name='net lightcurve',
-            showlegend=True,
-            error_y=dict(type='data', array=self.lc_net_rerate_err, thickness=1.5, width=0),
-            marker=dict(symbol='cross-thin', size=0),
+        fig.add_trace(
+            go.Scatter(
+                x=self.lc_retime,
+                y=self.lc_net_rerate,
+                mode='markers' if step else 'lines+markers',
+                name='net lightcurve',
+                showlegend=True,
+                error_x=dict(type='data', array=self.lc_retime_err, thickness=1.5, width=0)
+                if step
+                else None,
+                error_y=dict(type='data', array=self.lc_net_rerate_err, thickness=1.5, width=0),
+                marker=dict(color='#636EFA', symbol='circle', size=3)
+                if step
+                else dict(symbol='cross-thin', size=0),
+            )
         )
-        fig.add_trace(net)
 
-        if loglog:
-            fig.update_xaxes(title_text=f'Time since {self.timezero_utc} (s)', type='log')
-            fig.update_yaxes(title_text='Counts per second', type='log')
-        else:
-            fig.update_xaxes(title_text=f'Time since {self.timezero_utc} (s)')
-            fig.update_yaxes(title_text='Counts per second')
-        fig.update_layout(template='plotly_white', height=600, width=800)
-        fig.update_layout(legend=dict(x=1, y=1, xanchor='right', yanchor='bottom'))
+        if step:
+            fig.add_trace(
+                go.Scatter(
+                    x=self.lc_retime_step,
+                    y=self.lc_net_rerate_step,
+                    mode='lines',
+                    showlegend=False,
+                    line=dict(width=1.5, color='#636EFA'),
+                )
+            )
 
-        if show:
-            fig.show()
-        fig.write_html(savepath + '/rebin_lc.html', include_plotlyjs='cdn')
-        # fig.write_image(savepath + '/rebin_lc.pdf')
+        finalize_plotly_fig(
+            fig,
+            f'Time since {self.timezero_utc} (s)',
+            'Counts per second',
+            loglog=loglog,
+            save_path=savepath + '/rebin_lc.html',
+            show=show,
+        )
 
     @property
     def spec_slices(self):
         """Return the list of time intervals used for spectral extraction.
 
         Each element is a two-element list ``[t1, t2]`` in seconds relative to
-        ``timezero``.  Defaults to ``[time_filter]`` (a single interval
+        ``timezero``. Defaults to ``[time_filter]`` (a single interval
         spanning the full active time range) when no slices have been set.
 
         Returns:
@@ -1004,99 +1052,55 @@ class batPipe:
             return [self.time_filter]
 
     @spec_slices.setter
-    def spec_slices(self, new_spec_slice):
+    def spec_slices(self, new_spec_slices):
 
-        if isinstance(new_spec_slice, list):
-            if isinstance(new_spec_slice[0], list):
-                self._spec_slices = new_spec_slice
-            else:
-                raise ValueError('not expected spec_slices type')
-        else:
-            raise ValueError('not expected spec_slices type')
-
-    def batbinevt_spectrum(self, std=False):
-        """Extract a PHA spectrum for the current slice and apply corrections.
-
-        Runs three HEASOFT tools in sequence:
-
-        1. ``batbinevt`` -- bins events into a 80-channel CALDB PHA file.
-        2. ``batphasyserr`` -- adds CALDB systematic errors to the spectrum.
-        3. ``batupdatephakw`` -- updates header keywords from the auxiliary file.
-
-        The output file is written to ``self.specfile``, which must be set
-        before calling this method (``extract_spectrum`` does this
-        automatically).
-
-        Args:
-            std: When ``True``, print the stdout and stderr of each HEASOFT
-                subprocess to the console.
-        """
-
-        commands = [
-            'batbinevt',
-            f'detmask={self.maskfile}',
-            f'tstart={self.spec_tstart}',
-            f'tstop={self.spec_tstop}',
-            f'infile={self.ufevtfile}',
-            f'outfile={self.specfile}',
-            'outtype=pha',
-            'timedel=0',
-            'timebinalg=uniform',
-            'energybins=CALDB:80',
+        lslices, rslices = validate_spec_slices(new_spec_slices)
+        self._spec_slices = [
+            [float(left), float(right)] for left, right in zip(lslices, rslices, strict=True)
         ]
 
-        stdout, stderr = self._run_comands(commands)
+    def _run_batbinevt_spectrum(self, std=False):
+        """Run ``batbinevt``, ``batphasyserr``, and ``batupdatephakw`` for ``self.specfile``."""
 
-        if std:
-            print(stdout)
-            print(stderr)
+        if self.auxfile is None:
+            raise ValueError('auxfile is required to extract BAT spectra')
 
-        commands = ['batphasyserr', f'infile={self.specfile}', 'syserrfile=CALDB']
+        commands_seq = (
+            [
+                'batbinevt',
+                f'detmask={self.maskfile}',
+                f'tstart={self.spec_tstart}',
+                f'tstop={self.spec_tstop}',
+                f'infile={self.ufevtfile}',
+                f'outfile={self.specfile}',
+                'outtype=pha',
+                'timedel=0',
+                'timebinalg=uniform',
+                'energybins=CALDB:80',
+            ],
+            ['batphasyserr', f'infile={self.specfile}', 'syserrfile=CALDB'],
+            ['batupdatephakw', f'infile={self.specfile}', f'auxfile={self.auxfile}'],
+        )
 
-        stdout, stderr = self._run_comands(commands)
+        for commands in commands_seq:
+            stdout, stderr = self._run_commands(commands)
+            if std:
+                print(stdout)
+                print(stderr)
 
-        if std:
-            print(stdout)
-            print(stderr)
-
-        commands = ['batupdatephakw', f'infile={self.specfile}', f'auxfile={self.auxfile}']
-
-        stdout, stderr = self._run_comands(commands)
-
-        if std:
-            print(stdout)
-            print(stderr)
-
-    def batdrmgen(self, std=False):
-        """Generate a detector response matrix for the current spectrum.
-
-        Runs ``batdrmgen`` using ``self.specfile`` as input and writes the
-        response to ``self.respfile``.  Both attributes must be set before
-        calling this method (``extract_response`` does this automatically).
-
-        Args:
-            std: When ``True``, print the stdout and stderr of the HEASOFT
-                subprocess to the console.
-        """
-
-        commands = ['batdrmgen', f'infile={self.specfile}', f'outfile={self.respfile}']
-
-        stdout, stderr = self._run_comands(commands)
-
-        if std:
-            print(stdout)
-            print(stderr)
+        if not os.path.exists(self.specfile):
+            raise RuntimeError(f'batbinevt_spectrum did not create {self.specfile}')
 
     def extract_spectrum(self, savepath='./spectrum', std=False):
         """Extract PHA spectra for all time slices in ``spec_slices``.
 
         Iterates over every ``[t1, t2]`` pair in ``spec_slices``, sets
-        ``specfile`` to a filename derived from the slice boundaries, and calls
-        ``batbinevt_spectrum``.  Any pre-existing PHA file for a given slice is
-        removed before extraction.
+        ``specfile`` to a filename derived from the slice boundaries, and runs
+        the BAT spectrum-extraction sequence. Any pre-existing PHA file for a
+        given slice is removed before extraction.
 
         Args:
-            savepath: Directory where PHA files are written.  Created if it
+            savepath: Directory where PHA files are written. Created if it
                 does not already exist.
             std: When ``True``, print the stdout and stderr of each HEASOFT
                 subprocess to the console.
@@ -1107,35 +1111,41 @@ class batPipe:
         if not os.path.exists(savepath):
             os.makedirs(savepath)
 
-        lslices = np.array(self.spec_slices)[:, 0]
-        rslices = np.array(self.spec_slices)[:, 1]
+        lslices, rslices = validate_spec_slices(self.spec_slices)
+        stems = format_slice_names(lslices, rslices)
 
-        for left_slice, right_slice in zip(lslices, rslices, strict=True):
+        for left_slice, right_slice, file_name in zip(lslices, rslices, stems, strict=True):
             self.spec_tstart = self.timezero + left_slice
             self.spec_tstop = self.timezero + right_slice
-
-            new_l = f'{left_slice:+.2f}'.replace('-', 'm').replace('.', 'd').replace('+', 'p')
-            new_r = f'{right_slice:+.2f}'.replace('-', 'm').replace('.', 'd').replace('+', 'p')
-
-            file_name = '_'.join([new_l, new_r])
-
             self.specfile = savepath + f'/{file_name}.pha'
 
             if os.path.exists(self.specfile):
                 os.remove(self.specfile)
 
-            self.batbinevt_spectrum(std=std)
+            self._run_batbinevt_spectrum(std=std)
+
+    def _run_batdrmgen(self, std=False):
+        """Run ``batdrmgen`` for ``self.specfile`` and write ``self.respfile``."""
+
+        commands = ['batdrmgen', f'infile={self.specfile}', f'outfile={self.respfile}']
+        stdout, stderr = self._run_commands(commands)
+        if std:
+            print(stdout)
+            print(stderr)
+
+        if not os.path.exists(self.respfile):
+            raise RuntimeError(f'batdrmgen did not create {self.respfile}')
 
     def extract_response(self, savepath='./spectrum', std=False):
         """Generate detector response matrices for all time slices.
 
-        Iterates over every ``[t1, t2]`` pair in ``spec_slices``.  If the
+        Iterates over every ``[t1, t2]`` pair in ``spec_slices``. If the
         corresponding PHA file does not already exist it is created first via
-        ``batbinevt_spectrum``.  Any pre-existing response file is removed
-        before ``batdrmgen`` is called.
+        the BAT spectrum-extraction sequence. Any pre-existing response file is
+        removed before ``batdrmgen`` is called.
 
         Args:
-            savepath: Directory where RSP files are written.  Created if it
+            savepath: Directory where RSP files are written. Created if it
                 does not already exist.
             std: When ``True``, print the stdout and stderr of each HEASOFT
                 subprocess to the console.
@@ -1146,26 +1156,20 @@ class batPipe:
         if not os.path.exists(savepath):
             os.makedirs(savepath)
 
-        lslices = np.array(self.spec_slices)[:, 0]
-        rslices = np.array(self.spec_slices)[:, 1]
+        lslices, rslices = validate_spec_slices(self.spec_slices)
+        stems = format_slice_names(lslices, rslices)
 
-        for left_slice, right_slice in zip(lslices, rslices, strict=True):
+        for left_slice, right_slice, file_name in zip(lslices, rslices, stems, strict=True):
             self.spec_tstart = self.timezero + left_slice
             self.spec_tstop = self.timezero + right_slice
-
-            new_l = f'{left_slice:+.2f}'.replace('-', 'm').replace('.', 'd').replace('+', 'p')
-            new_r = f'{right_slice:+.2f}'.replace('-', 'm').replace('.', 'd').replace('+', 'p')
-
-            file_name = '_'.join([new_l, new_r])
-
             self.specfile = savepath + f'/{file_name}.pha'
 
             if not os.path.exists(self.specfile):
-                self.batbinevt_spectrum(std=std)
+                self._run_batbinevt_spectrum(std=std)
 
             self.respfile = savepath + f'/{file_name}.rsp'
 
             if os.path.exists(self.respfile):
                 os.remove(self.respfile)
 
-            self.batdrmgen(std=std)
+            self._run_batdrmgen(std=std)

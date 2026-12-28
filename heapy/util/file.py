@@ -7,9 +7,10 @@ pattern or keyword list, and saving/loading 2-D data tables to and from
 formatted plain-text files.
 """
 
+import contextlib
+import fnmatch
 import os
 from pathlib import Path
-import re
 import shutil
 import warnings
 
@@ -34,13 +35,13 @@ def cat_file(file_path, encoding='utf-8'):
         raise FileNotFoundError(f"File '{file_path}' not found.")
 
     try:
-        with open(file_path, encoding=encoding) as f:
-            for line in f:
+        with open(file_path, encoding=encoding) as file_obj:
+            for line in file_obj:
                 print(line.rstrip())
     except UnicodeDecodeError:
         print(f"Error: Could not decode '{file_path}' using {encoding}. Try a different encoding.")
-    except Exception as e:
-        print(f'An unexpected error occurred: {e}')
+    except Exception as exc:
+        print(f'An unexpected error occurred: {exc}')
 
 
 def copy_file(src, dst):
@@ -104,17 +105,17 @@ def remove_file(file_path):
 def find_file(root_dir, pattern, recursive=True):
     """Search for files matching a pattern within a directory tree.
 
-    Accepts either a glob-style string (with ``*`` as wildcard) or a list of
-    keyword strings. All keywords must appear in the file name for a file to
-    be considered a match. Hidden files (names starting with ``.``) are
-    excluded.
+    Accepts a string pattern or a list of keyword strings. When ``pattern``
+    is a string containing glob metacharacters (``*``, ``?``, ``[``), it is
+    matched with :func:`fnmatch.fnmatch`; plain strings without wildcards
+    match by substring containment for backward compatibility. When a list
+    of strings is passed, all keywords must appear in the file name. Hidden
+    files (names starting with ``.``) are excluded.
 
     Args:
         root_dir: Root directory to search within.
-        pattern: Pattern to match file names against. A string may contain
-            ``'*'`` as a wildcard; all non-wildcard substrings must be present
-            in the file name. A list of strings requires every element to be
-            present in the file name.
+        pattern: Glob pattern string, plain substring, or list of keyword
+            strings to match against file names.
         recursive: If ``True``, search subdirectories recursively.
             Defaults to ``True``.
 
@@ -127,12 +128,12 @@ def find_file(root_dir, pattern, recursive=True):
     root = Path(root_dir)
     if not root.exists():
         warnings.warn(f'Path not found: {root_dir}', UserWarning, stacklevel=2)
+
         return None
 
-    if isinstance(pattern, str):
-        keywords = [k for k in re.split(r'[*]', pattern) if k]
-    else:
-        keywords = list(pattern)
+    is_str = isinstance(pattern, str)
+    is_glob = is_str and any(ch in pattern for ch in '*?[')
+    keywords = None if is_str else list(pattern)
 
     search_func = root.rglob if recursive else root.glob
     matches = []
@@ -141,12 +142,21 @@ def find_file(root_dir, pattern, recursive=True):
         for path in search_func('*'):
             if path.is_file():
                 filename = path.name
-                if not filename.startswith('.') and all(kw in filename for kw in keywords):
+                if filename.startswith('.'):
+                    continue
+                if is_glob:
+                    matched = fnmatch.fnmatch(filename, pattern)
+                elif is_str:
+                    matched = pattern in filename
+                else:
+                    matched = all(kw in filename for kw in keywords)
+                if matched:
                     matches.append(str(path.absolute()))
 
         if not matches:
             msg = f'No files found matching: {pattern} in {root_dir}'
             warnings.warn(msg, UserWarning, stacklevel=2)
+
             return None
 
         matches.sort()
@@ -155,7 +165,41 @@ def find_file(root_dir, pattern, recursive=True):
 
     except Exception as e:
         warnings.warn(f'Error during search: {e}', UserWarning, stacklevel=2)
+
         return None
+
+
+def _normalize_table_fmt(fmt, n_rows, n_cols, trans=False, default_fmt=None):
+    """Expand a scalar, 1-D, or 2-D table format specification to ``(n_rows, n_cols)``.
+
+    Returns ``None`` after emitting a ``UserWarning`` when ``fmt`` is invalid.
+    """
+
+    if fmt is None:
+        return None if default_fmt is None else [[default_fmt] * n_cols] * n_rows
+    if isinstance(fmt, str):
+        return [[fmt] * n_cols] * n_rows
+    if isinstance(fmt, list) and len(fmt) > 0 and not isinstance(fmt[0], list):
+        if len(fmt) != n_cols:
+            suffix = '(after trans)' if trans else ''
+            warnings.warn(f'the fmt length should equal to col{suffix}', UserWarning, stacklevel=3)
+
+            return None
+
+        return [fmt] * n_rows
+    if isinstance(fmt, list) and len(fmt) > 0 and isinstance(fmt[0], list):
+        fmt_grid = transpose_2d_matrix(fmt) if trans else fmt
+
+        if len(fmt_grid) != n_rows or len(fmt_grid[0]) != n_cols:
+            warnings.warn('the fmt shape should be same with data', UserWarning, stacklevel=3)
+
+            return None
+
+        return fmt_grid
+
+    warnings.warn('wrong fmt', UserWarning, stacklevel=3)
+
+    return None
 
 
 def savetxt(file, data, fmt=None, trans=False, header=None):
@@ -185,75 +229,95 @@ def savetxt(file, data, fmt=None, trans=False, header=None):
         header validation error occurred.
     """
 
-    if data is None or len(data) == 0:
-        data = [[]]
-    elif (type(data[0]) is not list) and (type(data[0]) is not np.ndarray):
-        msg = 'data is 1-D array or list'
-        warnings.warn(msg, UserWarning, stacklevel=2)
-        data = [data]
+    if isinstance(data, np.ndarray):
+        if data.size == 0:
+            data = []
+        elif data.ndim == 1:
+            warnings.warn('data is 1-D array or list', UserWarning, stacklevel=2)
+            data = [data.tolist()]
+        else:
+            data = data.tolist()
 
-    data = pad_2d_matrix(data)
+    if data is None or len(data) == 0:
+        with open(file, 'w+') as file_obj:
+            file_obj.write('')
+
+        return True
+    if not isinstance(data[0], (list, np.ndarray)):
+        warnings.warn('data is 1-D array or list', UserWarning, stacklevel=2)
+        data = [list(data)]
+    else:
+        data = [list(row_item) for row_item in data]
+
+    data = pad_2d_matrix(data, fillvalue='--')
+    if data is False:
+        return False
     if trans:
         data = transpose_2d_matrix(data)
-    row = len(data)
-    col = len(data[0])
+    n_rows = len(data)
+    n_cols = len(data[0])
 
-    if col == 0:
-        with open(file, 'w+') as f:
-            _ = [f.write(''.join(data[r]) + '\n') for r in range(row)]
+    if n_cols == 0:
+        with open(file, 'w+') as file_obj:
+            for row_idx in range(n_rows):
+                file_obj.write(''.join(data[row_idx]) + '\n')
+
         return True
 
-    if fmt is None:
-        fmt = [['s'] * col] * row
-    elif type(fmt) is str:
-        fmt = [[fmt] * col] * row
-    elif (type(fmt) is list) and (type(fmt[0]) is not list):
-        if len(fmt) != col:
-            msg = 'the fmt lenth should equal to col(after trans)'
-            warnings.warn(msg, UserWarning, stacklevel=2)
-            return False
-        else:
-            fmt = [fmt] * row
-    elif (type(fmt) is list) and (type(fmt[0]) is list):
-        if trans:
-            fmt = transpose_2d_matrix(fmt)
-        if len(fmt) != row or len(fmt[0]) != col:
-            msg = 'the fmt shape should be same with data'
-            warnings.warn(msg, UserWarning, stacklevel=2)
-            return False
-    else:
-        msg = 'wrong fmt'
-        warnings.warn(msg, UserWarning, stacklevel=2)
+    fmt_grid = _normalize_table_fmt(fmt, n_rows, n_cols, trans=trans, default_fmt='s')
+    if fmt_grid is None:
         return False
 
     data = [
-        ['--' if data[r][c] == '--' else ('%' + fmt[r][c]) % data[r][c] for c in range(col)]
-        for r in range(row)
+        [
+            '--'
+            if data[row_idx][col_idx] == '--'
+            else ('%' + fmt_grid[row_idx][col_idx]) % data[row_idx][col_idx]
+            for col_idx in range(n_cols)
+        ]
+        for row_idx in range(n_rows)
     ]
 
     if header is None:
-        header = []
-        length = [max([len(data[r][c]) for r in range(row)]) for c in range(col)]
+        header_cells = []
+        col_widths = [
+            max(len(data[row_idx][col_idx]) for row_idx in range(n_rows))
+            for col_idx in range(n_cols)
+        ]
     else:
-        if len(header) != col:
-            msg = 'the header length should equal to col(after trans)'
-            warnings.warn(msg, UserWarning, stacklevel=2)
-            return False
-        else:
-            header = [f'{h}' for h in header]
-            length = [
-                max([len(data[r][c]) for r in range(row)] + [len(header[c])]) for c in range(col)
-            ]
+        if len(header) != n_cols:
+            warnings.warn(
+                'the header length should equal to col(after trans)', UserWarning, stacklevel=2
+            )
 
-    header = [h + ' ' * (length[c] + 4 - len(h)) for c, h in enumerate(header)]
+            return False
+        header_cells = [f'{col_header}' for col_header in header]
+        col_widths = [
+            max(
+                [len(data[row_idx][col_idx]) for row_idx in range(n_rows)]
+                + [len(header_cells[col_idx])]
+            )
+            for col_idx in range(n_cols)
+        ]
+
+    header_cells = [
+        col_header + ' ' * (col_widths[col_idx] + 4 - len(col_header))
+        for col_idx, col_header in enumerate(header_cells)
+    ]
     data = [
-        [data[r][c] + ' ' * (length[c] + 4 - len(data[r][c])) for c in range(col)]
-        for r in range(row)
+        [
+            data[row_idx][col_idx] + ' ' * (col_widths[col_idx] + 4 - len(data[row_idx][col_idx]))
+            for col_idx in range(n_cols)
+        ]
+        for row_idx in range(n_rows)
     ]
 
-    with open(file, 'w+') as f:
-        f.write('' if len(header) == 0 else ''.join(header) + '\n')
-        _ = [f.write(''.join(data[r]) + '\n') for r in range(row)]
+    with open(file, 'w+') as file_obj:
+        if header_cells:
+            file_obj.write(''.join(header_cells) + '\n')
+        for row_idx in range(n_rows):
+            file_obj.write(''.join(data[row_idx]) + '\n')
+
     return True
 
 
@@ -281,52 +345,41 @@ def loadtxt(file, fmt=None, trans=False):
     """
 
     data = []
-    with open(file) as f:
-        for line in f:
-            data.append([i for i in re.split(r'[\t\n\s]', line) if i != ''])
+    with open(file) as file_obj:
+        for line in file_obj:
+            tokens = line.split()
+            if tokens:
+                data.append(tokens)
 
-    row = len(data)
-    col = len(data[0])
+    if not data:
+        return []
 
-    if col == 0:
-        return data
+    n_rows = len(data)
+    n_cols = len(data[0])
 
-    for r in range(row):
-        for c in range(col):
+    for row_idx in range(n_rows):
+        for col_idx in range(len(data[row_idx])):
             try:
-                data[r][c] = int(data[r][c])
+                data[row_idx][col_idx] = int(data[row_idx][col_idx])
             except ValueError:
-                try:
-                    data[r][c] = float(data[r][c])
-                except ValueError:
-                    data[r][c] = data[r][c]
+                with contextlib.suppress(ValueError):
+                    data[row_idx][col_idx] = float(data[row_idx][col_idx])
 
     if fmt is not None:
-        if type(fmt) is str:
-            fmt = [[fmt] * col] * row
-        elif (type(fmt) is list) and (type(fmt[0]) is not list):
-            if len(fmt) != col:
-                msg = 'the fmt lenth should equal to col(after trans)'
-                warnings.warn(msg, UserWarning, stacklevel=2)
-                return False
-            else:
-                fmt = [fmt] * row
-        elif (type(fmt) is list) and (type(fmt[0]) is list):
-            if len(fmt) != row or len(fmt[0]) != col:
-                msg = 'the fmt shape should be same with data'
-                warnings.warn(msg, UserWarning, stacklevel=2)
-                return False
-        else:
-            msg = 'wrong fmt'
-            warnings.warn(msg, UserWarning, stacklevel=2)
+        fmt_grid = _normalize_table_fmt(fmt, n_rows, n_cols, trans=False, default_fmt=None)
+        if fmt_grid is None:
+            return False
 
-        for r in range(row):
-            for c in range(col):
+        for row_idx in range(n_rows):
+            for col_idx in range(min(len(data[row_idx]), n_cols)):
                 try:
-                    data[r][c] = ('%' + fmt[r][c]) % data[r][c]
+                    data[row_idx][col_idx] = ('%' + fmt_grid[row_idx][col_idx]) % data[row_idx][
+                        col_idx
+                    ]
                 except TypeError:
-                    msg = f'format {fmt[r][c]} is not suitable for data {data[r][c]}'
+                    msg = f'format {fmt_grid[row_idx][col_idx]} is not suitable for data {data[row_idx][col_idx]}'
                     warnings.warn(msg, UserWarning, stacklevel=2)
     if trans:
         data = transpose_2d_matrix(data)
+
     return data

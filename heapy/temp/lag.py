@@ -20,6 +20,7 @@ Example:
 """
 
 import os
+import warnings
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -30,14 +31,18 @@ from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import RBF, WhiteKernel
 
 from ..auto.signal import ggSignal, pgSignal, ppSignal
-from ..util.tools import format_message, json_dump, plt_rc_context
-from .temp_utils import (
+from ..util.tools import format_message, json_dump, plt_rc_context, validate_scalar
+from .temp_util import (
     LagPlotter,
     box_smooth_batch,
     calculate_ccf_batch,
+    derive_uniform_dt,
     generate_mc_sample,
+    is_same_dt,
+    is_same_time_grid,
     resolve_analysis_window,
     resolve_time_grid,
+    set_diagnostic_axis,
     validate_input,
 )
 
@@ -46,8 +51,8 @@ class Lag:
     """Estimate the cross-correlation lag between two light curves.
 
     Computes the normalised CCF via FFT for the observed data and for
-    ``nmc`` Monte Carlo realisations, then locates the lag by fitting or
-    searching for the CCF peak.  Supports Poisson/Gaussian noise models and
+    1000 Monte Carlo realisations, then locates the lag by fitting or
+    searching for the CCF peak. Supports Poisson/Gaussian noise models and
     the MCCF box-smoothing variant.
 
     Attributes:
@@ -57,6 +62,20 @@ class Lag:
         dt_analysis: Effective time resolution used for the CCF
             (:math:`M \\times dt`).
     """
+
+    _PARAMETRIC_MODELS = (
+        'gaussian',
+        'asymmetric_gaussian',
+        'double_gaussian',
+        'lorentzian',
+        'pseudo_voigt',
+    )
+    _ALLOWED_METHODS = frozenset({'argmax', 'polyfit', 'spline', 'gp'} | set(_PARAMETRIC_MODELS))
+    _UNIMODAL_MODELS = frozenset({'gaussian', 'asymmetric_gaussian', 'lorentzian', 'pseudo_voigt'})
+    _POINT_ESTIMATES = ('observed', 'mean', 'median')
+    _DEFAULT_NMC = 1000
+    _DEFAULT_SPLINE_S = 0.05
+    _INTERP_POINTS = 1000
 
     def __init__(
         self,
@@ -124,8 +143,8 @@ class Lag:
                 given the specified noise model.
         """
 
-        self.xcts = np.asarray(xcts, dtype=float)
-        self.ycts = np.asarray(ycts, dtype=float)
+        self.xcts = np.array(xcts, dtype=float, copy=True)
+        self.ycts = np.array(ycts, dtype=float, copy=True)
 
         if self.xcts.ndim != 1 or self.ycts.ndim != 1:
             raise ValueError('xcts and ycts must be one-dimensional arrays')
@@ -134,9 +153,7 @@ class Lag:
         if self.xcts.size == 0:
             raise ValueError('xcts and ycts cannot be empty')
 
-        self.M = int(M)
-        if self.M < 1:
-            raise ValueError('M must be a positive integer')
+        self.M = validate_scalar('M', M, int, ge=1)
 
         self.dt, self.time, self.bins = resolve_time_grid(
             self.xcts.size, bins=bins, dt=dt, time=time
@@ -154,9 +171,23 @@ class Lag:
             ytype, ycts, ycts_err, ybcts, ybcts_err, 'y'
         )
 
+        for name, values in (
+            ('xcts', self.xcts),
+            ('ycts', self.ycts),
+            ('xcts_err', self.xcts_err),
+            ('ycts_err', self.ycts_err),
+            ('xbcts', self.xbcts),
+            ('ybcts', self.ybcts),
+            ('xbcts_err', self.xbcts_err),
+            ('ybcts_err', self.ybcts_err),
+        ):
+            if not np.isfinite(values).all():
+                raise ValueError(f'{name} must contain only finite values for Lag')
+
         self.xncts = self.xcts - self.xbcts * self.xbackscale
         self.yncts = self.ycts - self.ybcts * self.ybackscale
         self.nsample = len(self.xcts)
+        self.lag_res = None
 
         self.model_funcs = {
             'gaussian': Lag.gaussian,
@@ -219,11 +250,9 @@ class Lag:
         else:
             raise TypeError('expected signal to be a pgSignal, ppSignal, or ggSignal instance')
 
-        binsize = signal.binsize
-        if not np.allclose(binsize, binsize[0]):
-            raise ValueError('signal bins must be uniform (constant width) for Lag')
+        dt = derive_uniform_dt(signal.bins)
 
-        return dtype, cts, cts_err, bcts, bcts_err, backscale, float(binsize[0]), signal.time
+        return dtype, cts, cts_err, bcts, bcts_err, backscale, dt, signal.time
 
     @classmethod
     def from_signals(cls, x_signal, y_signal, M=1):
@@ -252,7 +281,7 @@ class Lag:
             RuntimeError: If a ``pgSignal`` channel's background fit has
                 not run yet.
             ValueError: If either signal's bins are non-uniform, or the two
-                signals don't share the same bin width.
+                signals do not share the same bin width or time grid.
         """
 
         xtype, xcts, xcts_err, xbcts, xbcts_err, xbackscale, x_dt, x_time = cls.get_signal_data(
@@ -262,9 +291,14 @@ class Lag:
             y_signal
         )
 
-        if not np.isclose(x_dt, y_dt):
+        time_scale = max(
+            float(np.max(np.abs(x_time))) if len(x_time) else 1.0,
+            float(np.max(np.abs(y_time))) if len(y_time) else 1.0,
+            1.0,
+        )
+        if not is_same_dt(x_dt, y_dt, time_scale=time_scale):
             raise ValueError('x_signal and y_signal must share the same bin width (dt)')
-        if not np.allclose(x_time, y_time):
+        if not is_same_time_grid(x_time, y_time, x_dt):
             raise ValueError('x_signal and y_signal must share the same time grid')
 
         return cls(
@@ -451,6 +485,269 @@ class Lag:
         )
         self.mc_yncts = np.vstack([self.yncts, yncts_sample])
 
+    @staticmethod
+    def _estimate_ccf_p0_bounds(method, fit_taus, fit_ccfs, dt):
+        """Estimate data-driven initial parameters and physical bounds for CCF fits.
+
+        Args:
+            method: Parametric CCF model name.
+            fit_taus: 1D delay grid within the fit window.
+            fit_ccfs: Observed CCF values on ``fit_taus``.
+            dt: Light-curve bin width in seconds.
+
+        Returns:
+            Tuple ``(p0, (lower, upper))`` suitable for ``scipy.optimize.curve_fit``.
+        """
+
+        tau_lo = float(fit_taus[0])
+        tau_hi = float(fit_taus[-1])
+        span = max(tau_hi - tau_lo, dt)
+        c_min = float(np.min(fit_ccfs))
+        c_max = float(np.max(fit_ccfs))
+        amp0 = max(c_max - c_min, 1e-3)
+        mu0 = float(fit_taus[int(np.argmax(fit_ccfs))])
+
+        above = np.flatnonzero(fit_ccfs >= c_min + 0.5 * amp0)
+        fwhm = float(fit_taus[above[-1]] - fit_taus[above[0]]) if above.size >= 2 else 2.0 * dt
+        sigma_lo = dt * 0.1
+        sigma_hi = span * 5.0
+        sigma0 = float(np.clip(fwhm / 2.355, sigma_lo * 2.0, sigma_hi * 0.5))
+
+        if method in ('gaussian', 'lorentzian'):
+            p0 = np.array([c_min, amp0, mu0, sigma0], dtype=float)
+            lo = np.array([-np.inf, 0.0, tau_lo, sigma_lo], dtype=float)
+            hi = np.array([np.inf, np.inf, tau_hi, sigma_hi], dtype=float)
+        elif method == 'asymmetric_gaussian':
+            p0 = np.array([c_min, amp0, mu0, sigma0, sigma0], dtype=float)
+            lo = np.array([-np.inf, 0.0, tau_lo, sigma_lo, sigma_lo], dtype=float)
+            hi = np.array([np.inf, np.inf, tau_hi, sigma_hi, sigma_hi], dtype=float)
+        elif method == 'double_gaussian':
+            sigma2 = float(np.clip(sigma0 * 2.0, sigma_lo * 2.0, sigma_hi * 0.8))
+            p0 = np.array([c_min, 0.7 * amp0, mu0, sigma0, 0.3 * amp0, mu0, sigma2], dtype=float)
+            lo = np.array([-np.inf, 0.0, tau_lo, sigma_lo, 0.0, tau_lo, sigma_lo], dtype=float)
+            hi = np.array([np.inf, np.inf, tau_hi, sigma_hi, np.inf, tau_hi, sigma_hi], dtype=float)
+        else:
+            # pseudo_voigt
+            p0 = np.array([c_min, amp0, mu0, sigma0, 0.5], dtype=float)
+            lo = np.array([-np.inf, 0.0, tau_lo, sigma_lo, 0.0], dtype=float)
+            hi = np.array([np.inf, np.inf, tau_hi, sigma_hi, 1.0], dtype=float)
+
+        eps = 1e-12
+        p0 = np.clip(p0, lo + eps, hi - eps)
+
+        return p0, (lo, hi)
+
+    @staticmethod
+    def _refine_peak_1d(grid, values, step):
+        """Locate the discrete maximum on ``grid`` with 3-point parabolic refinement.
+
+        Args:
+            grid: Uniformly spaced 1D abscissa array.
+            values: Function values aligned with ``grid``.
+            step: Grid spacing ``grid[1] - grid[0]``.
+
+        Returns:
+            Refined peak position as a Python float.
+        """
+
+        peak_pos = int(np.argmax(values))
+        lag_peak = float(grid[peak_pos])
+        if 0 < peak_pos < len(values) - 1:
+            y0, y1, y2 = values[peak_pos - 1], values[peak_pos], values[peak_pos + 1]
+            denom = y0 - 2.0 * y1 + y2
+            if denom != 0.0:
+                offset = 0.5 * (y0 - y2) / denom
+                if abs(offset) < 1.0:
+                    lag_peak = float(grid[peak_pos] + offset * step)
+
+        return lag_peak
+
+    @staticmethod
+    def _find_func_peak_1d(func, grid, extra_points=None):
+        """Find the global maximum of ``func`` over ``grid`` via local refinement.
+
+        Evaluates ``func`` on the dense union of ``grid`` and any
+        ``extra_points`` (such as fitted component centers), identifies the
+        global discrete argmax, and refines only inside the tight local
+        bracket around it so wide-window golden-section searches never
+        underflow into flat Gaussian tails.
+
+        Args:
+            func: Vectorized callable ``x -> y``.
+            grid: Sorted 1D search grid spanning the allowed delay bounds.
+            extra_points: Optional sequence of extra candidate abscissae.
+
+        Returns:
+            Abscissa of the maximum as a Python float.
+        """
+
+        lo_t = float(grid[0])
+        hi_t = float(grid[-1])
+        if extra_points is not None:
+            extras = np.asarray(extra_points, dtype=float)
+            extras = extras[np.isfinite(extras) & (extras >= lo_t) & (extras <= hi_t)]
+            sample_grid = np.unique(np.concatenate([grid, extras])) if extras.size > 0 else grid
+        else:
+            sample_grid = grid
+
+        sample_vals = np.asarray(func(sample_grid), dtype=float)
+        peak_idx = int(np.argmax(sample_vals))
+        peak_x = float(sample_grid[peak_idx])
+        peak_y = float(sample_vals[peak_idx])
+
+        b_lo = float(sample_grid[max(0, peak_idx - 1)])
+        b_hi = float(sample_grid[min(len(sample_grid) - 1, peak_idx + 1)])
+        if b_hi > b_lo:
+            opt_res = minimize_scalar(
+                lambda x: -float(func(x)), bounds=(b_lo, b_hi), method='bounded'
+            )
+            refined_x = float(opt_res.x)
+            refined_y = float(func(refined_x))
+            if np.isfinite(refined_y) and refined_y >= peak_y:
+                peak_x = refined_x
+
+        return peak_x
+
+    def _select_ccf_window(self, width_bins, threshold):
+        """Select CCF delay-index window around the observed CCF peak."""
+
+        pidx = int(np.argmax(self.ccfs))
+        pval = float(self.ccfs[pidx])
+        nccf = len(self.ccfs)
+
+        if width_bins is None and threshold is None:
+            return np.arange(nccf)
+        if width_bins is not None:
+            lo = max(0, pidx - width_bins)
+            hi = min(nccf, pidx + width_bins + 1)
+
+            return np.arange(lo, hi)
+
+        if pval <= 0.0:
+            warnings.warn(
+                'observed CCF peak is non-positive; ignoring threshold and using full CCF',
+                UserWarning,
+                stacklevel=3,
+            )
+
+            return np.arange(nccf)
+
+        lidx = pidx
+        while lidx > 0 and self.ccfs[lidx - 1] >= threshold * pval:
+            lidx -= 1
+        ridx = pidx
+        while ridx < nccf - 1 and self.ccfs[ridx + 1] >= threshold * pval:
+            ridx += 1
+
+        return np.arange(lidx, ridx + 1)
+
+    def _fit_ccf_gp(self, fit_taus, all_fit_ccfs):
+        """Fit a shared GP kernel to the observed CCF and locate all MC peaks."""
+
+        try:
+            kernel = 1.0 * RBF(length_scale=0.1) + WhiteKernel(noise_level=0.01)
+            gpr = GaussianProcessRegressor(
+                kernel=kernel, n_restarts_optimizer=5, random_state=450001
+            )
+            gpr.fit(fit_taus.reshape(-1, 1), all_fit_ccfs[0])
+            gp_k_star = gpr.kernel_(self.itp_taus.reshape(-1, 1), fit_taus.reshape(-1, 1))
+            alphas = cho_solve((gpr.L_, True), all_fit_ccfs.T)
+            with np.errstate(divide='ignore', over='ignore', invalid='ignore'):
+                all_mu = (gp_k_star @ alphas).T
+            if not np.all(np.isfinite(all_mu)):
+                raise ValueError('GP prediction produced non-finite values')
+        except Exception as err:
+            raise RuntimeError('failed to fit the CCF for the original light curves') from err
+
+        step = float(self.itp_taus[1] - self.itp_taus[0])
+        mc_fit_lags = [self._refine_peak_1d(self.itp_taus, mu, step) for mu in all_mu]
+
+        return all_mu[0], mc_fit_lags
+
+    def _fit_ccf_polyfit(self, fit_taus, all_fit_ccfs, poly_deg):
+        """Fit a polynomial to all MC CCF curves and locate each peak analytically."""
+
+        try:
+            all_coeffs = np.polyfit(fit_taus, all_fit_ccfs.T, deg=poly_deg)
+        except Exception as err:
+            raise RuntimeError('failed to fit the CCF for the original light curves') from err
+
+        itp_ccfs = np.polyval(all_coeffs[:, 0], self.itp_taus)
+        lo_t, hi_t = self.nrange
+        mc_fit_lags = []
+        for i in range(all_coeffs.shape[1]):
+            coeffs = all_coeffs[:, i]
+            candidates = [lo_t, hi_t]
+            deriv = np.polyder(coeffs)
+            if deriv.size > 0 and np.any(deriv != 0.0):
+                roots = np.roots(deriv)
+                real_roots = roots[np.abs(roots.imag) < 1e-9].real
+                in_bounds = real_roots[(real_roots > lo_t) & (real_roots < hi_t)]
+                candidates.extend(float(root) for root in in_bounds)
+            lag_i = float(candidates[int(np.argmax(np.polyval(coeffs, candidates)))])
+            mc_fit_lags.append(lag_i)
+
+        return itp_ccfs, mc_fit_lags
+
+    def _fit_ccf_per_sample(self, method, fit_taus, all_fit_ccfs, spline_s):
+        """Locate CCF peaks per realisation for argmax, spline, and parametric models."""
+
+        search_grid = (
+            np.unique(np.concatenate([fit_taus, self.itp_taus]))
+            if method in ('spline', 'double_gaussian')
+            else None
+        )
+        spline_k = min(3, len(fit_taus) - 1)
+        itp_ccfs = self.itp_ccfs
+        mc_fit_lags = []
+        n_failed = 0
+        obs_popt = None
+        obs_bounds = None
+
+        for i, fit_ccfs in enumerate(all_fit_ccfs):
+            try:
+                if method == 'argmax':
+                    lag_i = self._refine_peak_1d(fit_taus, fit_ccfs, self.dt)
+                elif method == 'spline':
+                    spline = UnivariateSpline(fit_taus, fit_ccfs, k=spline_k, s=spline_s)
+                    lag_i = self._find_func_peak_1d(spline, search_grid)
+                    if i == 0:
+                        itp_ccfs = spline(self.itp_taus)
+                else:
+                    func = self.model_funcs[method]
+                    if i == 0 or obs_popt is None:
+                        p0, bounds = self._estimate_ccf_p0_bounds(
+                            method, fit_taus, fit_ccfs, self.dt
+                        )
+                        obs_bounds = bounds
+                    else:
+                        p0 = np.clip(obs_popt, obs_bounds[0] + 1e-12, obs_bounds[1] - 1e-12)
+                        bounds = obs_bounds
+                    popt, _ = curve_fit(func, fit_taus, fit_ccfs, p0=p0, bounds=bounds, maxfev=5000)
+                    if i == 0:
+                        obs_popt = popt
+                        itp_ccfs = func(self.itp_taus, *popt)
+                    if method in self._UNIMODAL_MODELS:
+                        lag_i = float(popt[2])
+                    else:
+                        lag_i = self._find_func_peak_1d(
+                            lambda x, model_fn=func, params=popt: model_fn(x, *params),
+                            search_grid,
+                            extra_points=(popt[2], popt[5]),
+                        )
+
+                mc_fit_lags.append(lag_i)
+
+            except Exception as err:
+                if i == 0:
+                    raise RuntimeError(
+                        'failed to fit the CCF for the original light curves'
+                    ) from err
+                n_failed += 1
+                continue
+
+        return itp_ccfs, mc_fit_lags, n_failed
+
     def calculate(
         self,
         twin=None,
@@ -466,26 +763,26 @@ class Lag:
         Performs background subtraction, applies MCCF box-smoothing when
         ``M > 1``, computes the normalised CCF for the observed data and
         all MC realisations via FFT, then fits or searches the CCF peak
-        using the chosen method.  Prints a summary table and stores results
+        using the chosen method. Prints a summary table and stores results
         in ``self.lag`` and ``self.lag_res``.
 
         Args:
             twin: Optional ``[t1, t2]`` analysis window. ``None`` uses the
                 full light curve.
-            method: Peak-location method.  One of ``'argmax'``,
+            method: Peak-location method. One of ``'argmax'``,
                 ``'polyfit'``, ``'spline'``, ``'gp'``, ``'gaussian'``,
                 ``'asymmetric_gaussian'``, ``'double_gaussian'``,
-                ``'lorentzian'``, or ``'pseudo_voigt'``.  Defaults to
+                ``'lorentzian'``, or ``'pseudo_voigt'``. Defaults to
                 ``'argmax'`` when ``M > 1``, otherwise ``'gp'``.
-            width: Restrict the fit/search to ±``width`` bins around the
-                CCF peak; ``None`` uses the full CCF.
-            threshold: Restrict to the region where CCF ≥ ``threshold``
+            width: Restrict the fit/search to +/-``width`` bins around the
+                CCF peak (integer >= 1); ``None`` uses the full CCF.
+            threshold: Restrict to the region where CCF >= ``threshold``
                 times the peak value; ignored when ``width`` is also set.
             poly_deg: Polynomial degree for the ``'polyfit'`` method;
                 defaults to ``min(2, len(window) - 1)``.
             spline_s: Smoothing factor for the ``'spline'`` method;
                 defaults to ``0.05``.
-            point_estimate: Central value reported for the lag.  One of:
+            point_estimate: Central value reported for the lag. One of:
 
                 - ``'observed'`` (default): lag from the unperturbed data.
                 - ``'mean'``: mean of MC realisations.
@@ -496,16 +793,32 @@ class Lag:
 
         Raises:
             ValueError: If ``point_estimate`` is not one of the allowed
-                values, or if an unknown ``method`` is requested.
-            RuntimeError: If the CCF peak fit fails for the observed data.
+                values, ``method`` is unknown, or ``M`` exceeds the number
+                of selected bins.
+            RuntimeError: If the CCF peak fit fails for the observed data
+                or for all Monte Carlo realisations.
         """
 
         if method is None:
             method = 'argmax' if self.M > 1 else 'gp'
 
-        analysis_index, analysis_window = resolve_analysis_window(self.time, twin)
+        if method not in self._ALLOWED_METHODS:
+            raise ValueError(f'unknown method: {method}')
 
-        self.generate_mc_simulation(1000)
+        if point_estimate not in self._POINT_ESTIMATES:
+            raise ValueError(
+                f"point_estimate must be 'observed'|'mean'|'median', got {point_estimate!r}"
+            )
+
+        width_bins = validate_scalar('width', width, int, allow_none=True, ge=1)
+
+        analysis_index, analysis_window = resolve_analysis_window(self.time, twin)
+        if analysis_index.size < self.M:
+            raise ValueError(
+                f'smoothing width M={self.M} exceeds selected window size ({analysis_index.size})'
+            )
+
+        self.generate_mc_simulation(self._DEFAULT_NMC)
         mc_xncts = self.mc_xncts[:, analysis_index]
         mc_yncts = self.mc_yncts[:, analysis_index]
 
@@ -519,131 +832,51 @@ class Lag:
         self.mc_ccfs = calculate_ccf_batch(mc_xncts, mc_yncts)
         self.ccfs = self.mc_ccfs[0]
 
-        pidx = np.argmax(self.ccfs)
-        pval = self.ccfs[pidx]
-        nccf = len(self.ccfs)
+        self.nidx = self._select_ccf_window(width_bins, threshold)
 
-        if width is None and threshold is None:
-            self.nidx = np.arange(nccf)
-        elif width is not None:
-            lo = max(0, pidx - width)
-            hi = min(nccf, pidx + width + 1)
-            self.nidx = np.arange(lo, hi)
-        elif threshold is not None:
-            lidx = pidx
-            while lidx > 0 and self.ccfs[lidx - 1] >= threshold * pval:
-                lidx -= 1
-            ridx = pidx
-            while ridx < nccf - 1 and self.ccfs[ridx + 1] >= threshold * pval:
-                ridx += 1
-            self.nidx = np.arange(lidx, ridx + 1)
+        if method != 'argmax' and self.nidx.size < 3:
+            raise ValueError(
+                'fit window must contain at least 3 CCF bins; relax width or threshold'
+            )
 
         if method == 'polyfit' and poly_deg is None:
             poly_deg = min(2, len(self.nidx) - 1)
 
         if method == 'spline' and spline_s is None:
-            spline_s = 0.05
+            spline_s = self._DEFAULT_SPLINE_S
 
-        if point_estimate not in ('observed', 'mean', 'median'):
-            raise ValueError(
-                f"point_estimate must be 'observed'|'mean'|'median', got {point_estimate!r}"
-            )
-
-        self.nrange = (self.taus[self.nidx[0]], self.taus[self.nidx[-1]])
+        self.nrange = (float(self.taus[self.nidx[0]]), float(self.taus[self.nidx[-1]]))
 
         if method == 'argmax':
             self.itp_taus = None
             self.itp_ccfs = None
         else:
-            self.itp_taus = np.linspace(self.nrange[0], self.nrange[1], 1000)
+            self.itp_taus = np.linspace(self.nrange[0], self.nrange[1], self._INTERP_POINTS)
             self.itp_ccfs = np.zeros_like(self.itp_taus, dtype=float)
 
-        self.mc_fit_lags = []
-
         fit_taus = self.taus[self.nidx]
-        fitted_kernel = None
-        gp_L = None
-        gp_K_star = None
+        all_fit_ccfs = self.mc_ccfs[:, self.nidx]
+        n_failed = 0
 
-        for i, ccfs_i in enumerate(self.mc_ccfs):
-            fit_ccfs = ccfs_i[self.nidx]
+        if method == 'gp':
+            self.itp_ccfs, self.mc_fit_lags = self._fit_ccf_gp(fit_taus, all_fit_ccfs)
+        elif method == 'polyfit':
+            self.itp_ccfs, self.mc_fit_lags = self._fit_ccf_polyfit(
+                fit_taus, all_fit_ccfs, poly_deg
+            )
+        else:
+            self.itp_ccfs, self.mc_fit_lags, n_failed = self._fit_ccf_per_sample(
+                method, fit_taus, all_fit_ccfs, spline_s
+            )
 
-            try:
-                if method == 'argmax':
-                    peak_pos = int(np.argmax(fit_ccfs))
-                    lag_i = fit_taus[peak_pos]
-                    if 0 < peak_pos < len(fit_ccfs) - 1:
-                        y0 = fit_ccfs[peak_pos - 1]
-                        y1 = fit_ccfs[peak_pos]
-                        y2 = fit_ccfs[peak_pos + 1]
-                        denom = y0 - 2 * y1 + y2
-                        if denom != 0:
-                            offset = 0.5 * (y0 - y2) / denom
-                            if abs(offset) < 1.0:
-                                lag_i = fit_taus[peak_pos] + offset * self.dt
-
-                elif method == 'polyfit':
-                    polyfit = np.polyfit(fit_taus, fit_ccfs, deg=poly_deg)
-                    lag_i = minimize_scalar(
-                        lambda x, p=polyfit: -np.polyval(p, x), bounds=self.nrange, method='bounded'
-                    ).x
-                    if i == 0:
-                        self.itp_ccfs = np.polyval(polyfit, self.itp_taus)
-
-                elif method == 'spline':
-                    spline = UnivariateSpline(fit_taus, fit_ccfs, s=spline_s)
-                    lag_i = minimize_scalar(
-                        lambda x, s=spline: -s(x), bounds=self.nrange, method='bounded'
-                    ).x
-                    if i == 0:
-                        self.itp_ccfs = spline(self.itp_taus)
-
-                elif method == 'gp':
-                    if fitted_kernel is None:
-                        kernel = 1.0 * RBF(length_scale=0.1) + WhiteKernel(noise_level=0.01)
-                        gpr = GaussianProcessRegressor(kernel=kernel, n_restarts_optimizer=5)
-                        gpr.fit(fit_taus.reshape(-1, 1), fit_ccfs)
-                        fitted_kernel = gpr.kernel_
-                        gp_L = gpr.L_
-                        gp_K_star = fitted_kernel(
-                            self.itp_taus.reshape(-1, 1), fit_taus.reshape(-1, 1)
-                        )
-
-                    alpha = cho_solve((gp_L, True), fit_ccfs)
-                    mu = gp_K_star @ alpha
-                    peak_pos = int(np.argmax(mu))
-                    lag_i = self.itp_taus[peak_pos]
-                    if 0 < peak_pos < len(mu) - 1:
-                        y0, y1, y2 = mu[peak_pos - 1], mu[peak_pos], mu[peak_pos + 1]
-                        denom = y0 - 2 * y1 + y2
-                        if denom != 0:
-                            step = self.itp_taus[1] - self.itp_taus[0]
-                            offset = 0.5 * (y0 - y2) / denom
-                            if abs(offset) < 1.0:
-                                lag_i = self.itp_taus[peak_pos] + offset * step
-                    if i == 0:
-                        self.itp_ccfs = mu
-
-                elif method in self.model_funcs:
-                    func = self.model_funcs[method]
-                    popt, _ = curve_fit(func, fit_taus, fit_ccfs, maxfev=5000)
-                    lag_i = minimize_scalar(
-                        lambda x, f=func, p=popt: -f(x, *p), bounds=self.nrange, method='bounded'
-                    ).x
-                    if i == 0:
-                        self.itp_ccfs = func(self.itp_taus, *popt)
-
-                else:
-                    raise ValueError(f'unknown method: {method}')
-
-                self.mc_fit_lags.append(lag_i)
-
-            except Exception as err:
-                if i == 0:
-                    raise RuntimeError(
-                        'failed to fit the CCF for the original light curves'
-                    ) from err
-                continue
+        if len(self.mc_fit_lags) <= 1:
+            raise RuntimeError('all Monte Carlo CCF fits failed')
+        if n_failed > 0:
+            warnings.warn(
+                f'{n_failed} of {self.nmc} Monte Carlo CCF fits failed',
+                UserWarning,
+                stacklevel=2,
+            )
 
         mc_fit_lags_filter = np.asarray(self.mc_fit_lags[1:])
 
@@ -686,7 +919,7 @@ class Lag:
 
         Serialises ``lag_res`` as a JSON file and writes two PDF figures:
         a two-panel figure via
-        :class:`~heapy.temp.temp_utils.LagPlotter` (the ``x``/``y`` light
+        :class:`~heapy.temp.temp_util.LagPlotter` (the ``x``/``y`` light
         curves on top, the CCF with the fitted profile overlay on the
         bottom), and a histogram of the MC lag distribution with the
         central value and 1-sigma interval marked.
@@ -694,7 +927,13 @@ class Lag:
         Args:
             savepath: Directory path where output files are written; created
                 if it does not exist.
+
+        Raises:
+            RuntimeError: If :meth:`calculate` has not been called yet.
         """
+
+        if self.lag_res is None:
+            raise RuntimeError('call .calculate() before .save(...)')
 
         if not os.path.exists(savepath):
             os.makedirs(savepath)
@@ -702,10 +941,10 @@ class Lag:
         json_dump(self.lag_res, savepath + '/lag_res.json')
 
         with plt_rc_context():
-            fig = LagPlotter()
-            fig.plot_curves(self.time, self.xncts, self.yncts)
-            fig.plot_analysis_window(self.lag_res['analysis_window'])
-            fig.plot_ccf(
+            plotter = LagPlotter()
+            plotter.plot_curves(self.time, self.xncts, self.yncts)
+            plotter.plot_analysis_window(self.lag_res['analysis_window'])
+            plotter.plot_ccf(
                 self.taus,
                 self.mc_ccfs[0],
                 self.nidx,
@@ -713,26 +952,27 @@ class Lag:
                 itp_ccfs=self.itp_ccfs,
                 lag=self.lag,
             )
-            fig.save(savepath + '/lag.pdf')
+            plotter.save(savepath + '/lag.pdf')
 
-            fig, ax = plt.subplots(1, 1, figsize=(7, 6))
+            hist_fig, hist_ax = plt.subplots(1, 1, figsize=(7, 6))
             mc_only = self.mc_fit_lags[1:]
-            lag_bins = np.linspace(min(mc_only), max(mc_only), 30)
-            ax.hist(mc_only, lag_bins, density=False, histtype='step', color='b', lw=1.0)
-            ax.axvline(self.lag[0], c='grey', lw=1.0)
-            ax.axvline(self.lag[0] - self.lag[1], c='grey', ls='--', lw=1.0)
-            ax.axvline(self.lag[0] + self.lag[2], c='grey', ls='--', lw=1.0)
-            ax.set_xlabel('Lags (sec)')
-            ax.set_ylabel('Counts')
-            ax.set_title(
+            lo_lag, hi_lag = float(min(mc_only)), float(max(mc_only))
+            if hi_lag <= lo_lag:
+                half = 0.5 * self.dt
+                lag_bins = np.linspace(lo_lag - half, hi_lag + half, 30)
+            else:
+                lag_bins = np.linspace(lo_lag, hi_lag, 30)
+            hist_ax.hist(mc_only, lag_bins, density=False, histtype='step', color='b', lw=1.0)
+            hist_ax.axvline(self.lag[0], c='grey', lw=1.0)
+            hist_ax.axvline(self.lag[0] - self.lag[1], c='grey', ls='--', lw=1.0)
+            hist_ax.axvline(self.lag[0] + self.lag[2], c='grey', ls='--', lw=1.0)
+            hist_ax.set_xlabel('Lags (sec)')
+            hist_ax.set_ylabel('Counts')
+            hist_ax.set_title(
                 rf'$\tau={self.lag[0]:.4g}_{{-{self.lag[1]:.4g}}}^{{+{self.lag[2]:.4g}}}~{{\rm s}}$'
             )
-            ax.minorticks_on()
-            ax.tick_params(axis='x', which='both', direction='in')
-            ax.tick_params(axis='y', which='both', direction='in')
-            ax.tick_params(which='major', width=1.0, length=5)
-            ax.tick_params(which='minor', width=1.0, length=3)
-            ax.xaxis.set_ticks_position('both')
-            ax.yaxis.set_ticks_position('both')
-            fig.savefig(savepath + '/lag_pdf.pdf', bbox_inches='tight', pad_inches=0.1, dpi=300)
-            plt.close(fig)
+            set_diagnostic_axis(hist_ax)
+            hist_fig.savefig(
+                savepath + '/lag_pdf.pdf', bbox_inches='tight', pad_inches=0.1, dpi=300
+            )
+            plt.close(hist_fig)

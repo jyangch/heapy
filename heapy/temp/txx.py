@@ -39,16 +39,22 @@ Example:
     txx.calculate(xx=0.9)
 """
 
+from itertools import pairwise
 import os
 import warnings
 
 import numpy as np
 
 from ..auto.signal import ggSignal, pgSignal, ppSignal
-from ..auto.signal_utils import indices_in_intervals
-from ..util.data import union
-from ..util.tools import format_message, json_dump, plt_rc_context
-from .temp_utils import TxxPlotter, calculate_txx, generate_mc_sample, get_mc_errors, validate_input
+from ..util.data import indices_in_intervals, parse_bin_grid, union
+from ..util.tools import format_message, json_dump, plt_rc_context, validate_scalar
+from .temp_util import (
+    TxxPlotter,
+    calculate_txx,
+    generate_mc_sample,
+    get_mc_errors,
+    validate_input,
+)
 
 
 class Txx:
@@ -112,32 +118,27 @@ class Txx:
                 exposure exceeds its bin width.
         """
 
-        self.cts = np.asarray(cts, dtype=float)
-        self.bins = np.asarray(bins, dtype=float)
+        self.cts = np.array(cts, dtype=float, copy=True)
+        self.bins, self.lbins, self.rbins, self.binsize, self.exp = parse_bin_grid(
+            bins, exp=exp, n_counts=self.cts.size
+        )
 
-        if len(pulse) > 0 and not isinstance(pulse[0], (list, tuple, np.ndarray)):
-            pulse = [pulse]
-        self.pulse = [list(p) for p in pulse]
-        self.detected_pulse = [list(p) for p in pulse]
+        self.pulse = self._normalize_pulse_intervals(pulse)
+        self.detected_pulse = self._normalize_pulse_intervals(pulse)
 
-        self.backscale = backscale
-
-        self.lbins = self.bins[:-1]
-        self.rbins = self.bins[1:]
-        self.binsize = self.rbins - self.lbins
-        self.exp = self.binsize if exp is None else np.asarray(exp, dtype=float)
-
-        if (self.exp.size + 1) != self.bins.size:
-            raise TypeError('expected size(exp) + 1 = size(bins)')
-        if not (self.exp <= self.binsize).all():
-            raise TypeError('expected exp <= binsize')
+        self.backscale = validate_scalar('backscale', backscale, float, gt=0.0)
 
         self.type = type
         self.cts_err, self.bcts, self.bcts_err = validate_input(
             type, self.cts, cts_err, bcts, bcts_err
         )
 
-        nan_mask = np.isnan(self.cts) | np.isnan(self.bcts)
+        nan_mask = (
+            np.isnan(self.cts)
+            | np.isnan(self.cts_err)
+            | np.isnan(self.bcts)
+            | np.isnan(self.bcts_err)
+        )
         self.gap_int = None
         if nan_mask.any():
             raw_nan = [
@@ -145,8 +146,10 @@ class Txx:
             ]
             self.gap_int = union(raw_nan)
 
-        self.ncts = self.cts - self.bcts * self.backscale
-        self.ncts_err = np.sqrt(self.cts_err**2 + (self.bcts_err * self.backscale) ** 2)
+        self.ncts = np.where(nan_mask, np.nan, self.cts - self.bcts * self.backscale)
+        self.ncts_err = np.where(
+            nan_mask, np.nan, np.sqrt(self.cts_err**2 + (self.bcts_err * self.backscale) ** 2)
+        )
 
         self.time = (self.lbins + self.rbins) / 2
         self.rate = self.cts / self.exp
@@ -154,6 +157,16 @@ class Txx:
         self.net = self.ncts / self.exp
 
         self.txx_res = None
+        self._calculated = False
+
+    @staticmethod
+    def _normalize_pulse_intervals(pulse):
+        """Normalize a single interval pair or list of pairs into a list of lists."""
+
+        if len(pulse) > 0 and not isinstance(pulse[0], (list, tuple, np.ndarray)):
+            pulse = [pulse]
+
+        return [list(pair) for pair in pulse]
 
     @classmethod
     def from_pgsignal(cls, signal):
@@ -308,9 +321,7 @@ class Txx:
         )
         self.mc_ncts = np.vstack([self.ncts, sample])
 
-        # Mark gap bins as NaN across all MC rows so :meth:`calculate`'s
-        # ``np.nancumsum`` treats them as no-contribution rather than a
-        # spurious sampled value at a position with no real data.
+        # mark gap bins as NaN across all MC rows so np.nancumsum skips them
         if self.gap_int:
             gap_idx = indices_in_intervals(self.lbins, self.rbins, self.gap_int)
             self.mc_ncts[:, gap_idx] = np.nan
@@ -340,40 +351,62 @@ class Txx:
             ``False`` if no pulse is detected; ``None`` on success (results
             are stored as instance attributes).
         """
+
+        xx = float(xx)
+        if not np.isfinite(xx) or not (0.0 < xx < 1.0):
+            raise ValueError('xx must be strictly between 0 and 1')
+
         self.xx = xx
+        self.txx_res = None
+        self._calculated = False
 
         if getattr(self, 'pulse', None) is None:
             self.find_pulse()
-        detected_pulse = [list(p) for p in self.detected_pulse]
+        detected_pulse = self._normalize_pulse_intervals(self.detected_pulse)
 
-        user_pulse = None
-        if pulse is not None:
-            if len(pulse) > 0 and not isinstance(pulse[0], (list, tuple, np.ndarray)):
-                pulse = [pulse]
-            user_pulse = [list(p) for p in pulse]
+        user_pulse = None if pulse is None else self._normalize_pulse_intervals(pulse)
         self.pulse = detected_pulse if user_pulse is None else user_pulse
 
-        self.pstart = np.sort([p[0] for p in self.pulse])
-        self.pstop = np.sort([p[1] for p in self.pulse])
+        validated_pairs = []
+        for pair in self.pulse:
+            if len(pair) != 2:
+                raise ValueError('each pulse interval must be a [pstart, pstop] pair')
+            p1, p2 = float(pair[0]), float(pair[1])
+            if not (np.isfinite(p1) and np.isfinite(p2)) or p1 >= p2:
+                raise ValueError(f'pulse interval must satisfy finite pstart < pstop, got {pair!r}')
+            validated_pairs.append((p1, p2))
+        validated_pairs.sort(key=lambda pair: (pair[0], pair[1]))
+
+        for (_, prev_stop), (curr_start, _) in pairwise(validated_pairs):
+            if curr_start < prev_stop:
+                raise ValueError('pulse intervals must not overlap')
+
+        self.pstart = np.array([pair[0] for pair in validated_pairs], dtype=float)
+        self.pstop = np.array([pair[1] for pair in validated_pairs], dtype=float)
 
         if len(self.pstart) == 0:
+            self._calculated = True
             msg = 'there is no pulse'
             warnings.warn(msg, UserWarning, stacklevel=2)
+
             return False
 
-        lbkg = np.inf if lbkg is None else lbkg
-        rbkg = np.inf if rbkg is None else rbkg
+        lbkg_out = None if lbkg is None else float(lbkg)
+        rbkg_out = None if rbkg is None else float(rbkg)
+        lbkg_limit = np.inf if lbkg_out is None else lbkg_out
+        rbkg_limit = np.inf if rbkg_out is None else rbkg_out
 
-        tmin = max(self.pstart[0] - lbkg, self.time[0])
-        tmax = min(self.pstop[-1] + rbkg, self.time[-1])
+        tmin = max(self.pstart[0] - lbkg_limit, self.time[0])
+        tmax = min(self.pstop[-1] + rbkg_limit, self.time[-1])
 
         self.tindex = np.where((self.time >= tmin) & (self.time <= tmax))[0]
-
-        # NaN-aware cumsum so gap bins (NaN in self.ncts) contribute zero
-        # without propagating NaN through the rest of the cumulative curve.
-        self.ccts = np.nancumsum(self.ncts)
+        if self.tindex.size < 2:
+            raise ValueError('analysis window selects fewer than 2 bins')
 
         self.generate_mc_simulation(1000)
+
+        # derive cumulative curve from the same gap-masked observation row used in MC Txx
+        self.ccts = np.nancumsum(self.mc_ncts[0])
 
         mc_csf, mc_csf1, mc_csf2 = [], [], []
         mc_txx, mc_txx1, mc_txx2 = [], [], []
@@ -419,17 +452,19 @@ class Txx:
             'ccts': self.ccts,
             'detected_pulse': detected_pulse,
             'user_pulse': user_pulse,
-            'lbkg': lbkg,
-            'rbkg': rbkg,
+            'lbkg': lbkg_out,
+            'rbkg': rbkg_out,
         }
+        self._calculated = True
 
-        XX = int(self.xx * 100)
+        xx_pct = int(self.xx * 100)
 
         msg = [
-            f'{"id#":<5}{f"T{XX}":<10}{f"T{XX}-":<8}{f"T{XX}+":<8}{f"T{XX}1":<8}{f"T{XX}2":<8}'
+            f'{"id#":<5}{f"T{xx_pct}":<10}{f"T{xx_pct}-":<8}'
+            f'{f"T{xx_pct}+":<8}{f"T{xx_pct}1":<8}{f"T{xx_pct}2":<8}'
         ] + [
-            f'{i + 1:<5d}{t:<10.3f}{t_err[0]:<8.3f}{t_err[1]:<8.3f}{t1:<8.3f}{t2:<8.3f}'
-            for i, (t, t_err, t1, t2) in enumerate(
+            f'{i + 1:<5d}{dur:<10.3f}{t_err[0]:<8.3f}{t_err[1]:<8.3f}{t1:<8.3f}{t2:<8.3f}'
+            for i, (dur, t_err, t1, t2) in enumerate(
                 zip(
                     self.txx_res['txx'],
                     self.txx_res['txx_err'],
@@ -444,10 +479,10 @@ class Txx:
     def save(self, savepath):
         """Save Txx results and diagnostic plots to disk.
 
-        Serialises ``self.txx_res`` (whose ``'pulse'`` key holds the
-        pulse intervals) as a JSON file and renders the two-panel
+        Serialises ``self.txx_res`` (including ``'detected_pulse'`` and
+        ``'user_pulse'``) as a JSON file and renders the two-panel
         diagnostic figure via
-        :class:`~heapy.temp.temp_utils.TxxPlotter`. Gap intervals recorded
+        :class:`~heapy.temp.temp_util.TxxPlotter`. Gap intervals recorded
         on ``self.gap_int`` are masked in the plot. The primary curve is
         the net rate for ``type='gg'`` (already background-subtracted)
         and the total rate with background overlay otherwise.
@@ -458,11 +493,18 @@ class Txx:
 
         Returns:
             ``False`` if no pulse has been detected; ``None`` on success.
+
+        Raises:
+            RuntimeError: If :meth:`calculate` has not been called yet.
         """
 
-        if len(self.pstart) == 0:
+        if not getattr(self, '_calculated', False):
+            raise RuntimeError('call .calculate() before .save(...)')
+
+        if len(self.pstart) == 0 or self.txx_res is None:
             msg = 'there is no pulse'
             warnings.warn(msg, UserWarning, stacklevel=2)
+
             return False
 
         if not os.path.exists(savepath):
@@ -506,6 +548,8 @@ class pgTxx(Txx):
         self._signal = pgSignal(ts, bins, exp=exp, ignore=ignore)
         self.pulse = None
         self.txx_res = None
+        self._calculated = False
+        self._fit_params = None
 
     @classmethod
     def frombin(cls, cts, bins, exp=None, ignore=None, random_seed=450001):
@@ -515,6 +559,8 @@ class pgTxx(Txx):
         inst._signal = pgSignal.frombin(cts, bins, exp=exp, ignore=ignore, random_seed=random_seed)
         inst.pulse = None
         inst.txx_res = None
+        inst._calculated = False
+        inst._fit_params = None
 
         return inst
 
@@ -526,17 +572,19 @@ class pgTxx(Txx):
         inst._signal = pgSignal.from_components(obj_list)
         inst.pulse = None
         inst.txx_res = None
+        inst._calculated = False
+        inst._fit_params = None
 
         return inst
 
     def find_pulse(self, p0=0.05, sigma=3, deg=None, mp=True):
         """Run the wrapped pgSignal's pipeline and adopt its detected pulse.
 
-        Runs the background polynomial fit if not already done (via
-        ``loop``), or re-thresholds an existing segmentation via
-        ``sorting`` without recomputing it. Then (re)initializes this
-        instance's own :class:`Txx` state from the signal's ``cts``,
-        ``bcts``, ``bcts_err``, and ``pulse``.
+        Runs the background polynomial fit if not already done or if
+        ``p0``/``deg`` changed since the previous call, and otherwise
+        re-thresholds the existing segmentation via ``sorting``. Then
+        (re)initializes this instance's own :class:`Txx` state from the
+        signal's ``cts``, ``bcts``, ``bcts_err``, and ``pulse``.
 
         Args:
             p0: Bayesian-blocks prior probability for a new change point.
@@ -545,13 +593,17 @@ class pgTxx(Txx):
             deg: Polynomial degree for the background fit, or ``None`` to
                 select automatically.
             mp: When ``True``, keep multiple separate pulse intervals.
-                When ``False``, merge all intervals into one and emit a
-                warning if more than one interval is found.
+                When ``False``, collapse all intervals into one span.
         """
 
         sig = self._signal
-        if sig.sort_res is None:
+        params = (p0, deg)
+        if sig.sort_res is None or params != getattr(self, '_fit_params', None):
+            if not getattr(sig, 'bkg_fixed', False):
+                sig.poly_res = None
+                sig.sort_res = None
             sig.loop(p0=p0, sigma=sigma, deg=deg, mp=mp)
+            self._fit_params = params
         else:
             sig.sorting(sigma=sigma, mp=mp)
 
@@ -591,6 +643,8 @@ class ppTxx(Txx):
         self._signal = ppSignal(ts, bts, bins, backscale=backscale, exp=exp)
         self.pulse = None
         self.txx_res = None
+        self._calculated = False
+        self._fit_p0 = None
 
     @classmethod
     def frombin(cls, cts, bcts, bins, backscale=1, exp=None, random_seed=450001):
@@ -602,6 +656,8 @@ class ppTxx(Txx):
         )
         inst.pulse = None
         inst.txx_res = None
+        inst._calculated = False
+        inst._fit_p0 = None
 
         return inst
 
@@ -613,13 +669,13 @@ class ppTxx(Txx):
             sigma: Minimum SNR threshold for a block to be classified as
                 a pulse.
             mp: When ``True``, keep multiple separate pulse intervals.
-                When ``False``, merge all intervals into one and emit a
-                warning if more than one interval is found.
+                When ``False``, collapse all intervals into one span.
         """
 
         sig = self._signal
-        if sig.sort_res is None:
+        if sig.sort_res is None or p0 != getattr(self, '_fit_p0', None):
             sig.loop(p0=p0, sigma=sigma, mp=mp)
+            self._fit_p0 = p0
         else:
             sig.sorting(sigma=sigma, mp=mp)
 
@@ -657,6 +713,8 @@ class ggTxx(Txx):
         self._signal = ggSignal(ncts, ncts_err, bins, exp=exp)
         self.pulse = None
         self.txx_res = None
+        self._calculated = False
+        self._fit_p0 = None
 
     def find_pulse(self, p0=0.05, sigma=3, mp=True):
         """Run the wrapped ggSignal's pipeline and adopt its detected pulse.
@@ -666,13 +724,13 @@ class ggTxx(Txx):
             sigma: Minimum SNR threshold for a block to be classified as
                 a pulse.
             mp: When ``True``, keep multiple separate pulse intervals.
-                When ``False``, merge all intervals into one and emit a
-                warning if more than one interval is found.
+                When ``False``, collapse all intervals into one span.
         """
 
         sig = self._signal
-        if sig.sort_res is None:
+        if sig.sort_res is None or p0 != getattr(self, '_fit_p0', None):
             sig.loop(p0=p0, sigma=sigma, mp=mp)
+            self._fit_p0 = p0
         else:
             sig.sorting(sigma=sigma, mp=mp)
 

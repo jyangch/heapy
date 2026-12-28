@@ -2,7 +2,7 @@
 
 Wraps HEASOFT tools (``xselect``, ``ximage``, ``xrtlccorr``, ``xrtmkarf``,
 ``xrtexpomap``, ``quzcif``) via subprocess to extract source and background
-light curves, images, and spectra from detector-image event files.  The
+light curves, images, and spectra from detector-image event files. The
 module exposes a generic ``Image`` base class and two instrument-specific
 subclasses: ``epImage`` (Einstein Probe WXT/FXT) and ``swiftImage``
 (Swift/XRT).
@@ -16,7 +16,7 @@ Example:
 
 import os
 import shutil
-import subprocess
+import tempfile
 
 from astropy import table
 from astropy.io import fits
@@ -27,13 +27,21 @@ from plotly.subplots import make_subplots
 from ..auto.signal import ppSignal
 from ..data.retrieve import epRetrieve, swiftRetrieve
 from ..temp.txx import ppTxx
-from ..util.data import rebin, union
+from ..util.data import intersection, rebin, union
 from ..util.file import copy_file
 from ..util.time import ep_met_to_utc, ep_utc_to_met, swift_met_to_utc, swift_utc_to_met
-from ..util.tools import cached_property, clear_cached_property, json_dump
+from ..util.tools import clear_memoized_property, json_dump, memoized_property, validate_scalar
 from .filter import Filter
-
-docs_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/docs'
+from .pipe_util import (
+    calc_met_ulp_tol,
+    finalize_plotly_fig,
+    format_slice_names,
+    normalize_rebin_tranges,
+    parse_range,
+    run_headas_command,
+    validate_required_paths,
+    validate_spec_slices,
+)
 
 
 class Image:
@@ -42,7 +50,7 @@ class Image:
     Orchestrates HEASOFT command-line tool execution to separate source
     and background event lists using spatial region files, then provides
     light curve extraction, PSF pile-up diagnostics, and spectrum
-    extraction.  Dead-time and vignetting corrections are delegated to
+    extraction. Dead-time and vignetting corrections are delegated to
     instrument-specific subclasses.
 
     Attributes:
@@ -60,7 +68,13 @@ class Image:
             scaling.
     """
 
-    os.environ['HEADASNOQUERY'] = '1'
+    _PSF_MODEL_DIR = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        'refs',
+        'psf_model',
+    )
+    _PSF_PARAMS = None
+    _DEFAULT_PSF_FITRADIUS = None
 
     def __init__(self, file, regfile, bkregfile):
         """Initialize Image, run xselect to separate source and background events.
@@ -69,7 +83,12 @@ class Image:
             file: Path to the input event FITS file.
             regfile: Path to the source spatial region file (DS9 format).
             bkregfile: Path to the background spatial region file (DS9 format).
+
+        Raises:
+            ValueError: If any required file path is ``None``.
         """
+
+        validate_required_paths(file=file, regfile=regfile, bkregfile=bkregfile)
 
         self._file = file
         self._regfile = regfile
@@ -77,125 +96,56 @@ class Image:
 
         self.prefix = ''
 
-        self._ini_xselect()
-
-    @property
-    def file(self):
-        """Return the absolute path to the event FITS file."""
-
-        return os.path.abspath(self._file)
-
-    @file.setter
-    def file(self, new_file):
-
-        self._file = new_file
-
-        self._ini_xselect()
-
-    @property
-    def regfile(self):
-        """Return the absolute path to the source region file."""
-
-        return os.path.abspath(self._regfile)
-
-    @regfile.setter
-    def regfile(self, new_regfile):
-
-        self._regfile = new_regfile
-
-        self._ini_xselect()
-
-    @property
-    def bkregfile(self):
-        """Return the absolute path to the background region file."""
-
-        return os.path.abspath(self._bkregfile)
-
-    @bkregfile.setter
-    def bkregfile(self, new_bkregfile):
-
-        self._bkregfile = new_bkregfile
-
-        self._ini_xselect()
+        self._init_xselect()
 
     @staticmethod
-    def _run_xselect(commands):
+    def _run_xselect(commands, cwd=None):
 
-        process = subprocess.Popen(
-            'xselect',
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+        return run_headas_command(
+            'xselect', input_text='\n'.join(commands) + '\nexit\nno\n', cwd=cwd
         )
 
-        stdout, stderr = process.communicate(input='\n'.join(commands) + '\nexit\nno\n')
+    def _run_commands(self, commands, cwd=None):
 
-        return stdout, stderr
+        return run_headas_command(commands, cwd=cwd)
 
-    @staticmethod
-    def _run_ximage(commands):
+    def _init_xselect(self):
 
-        process = subprocess.Popen(
-            'ximage',
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        clear_memoized_property(self)
 
-        stdout, stderr = process.communicate(input='\n'.join(commands))
-
-        return stdout, stderr
-
-    def _run_commands(self, commands):
-
-        process = subprocess.Popen(
-            commands,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-
-        stdout, stderr = process.communicate()
-
-        return stdout, stderr
-
-    def _ini_xselect(self):
-
-        curve_savepath = os.path.dirname(self.file) + f'/{self.prefix}curve'
-
+        base_dir = os.path.dirname(self.file)
+        curve_savepath = base_dir + f'/{self.prefix}curve'
         self.src_curvefile = curve_savepath + '/src.lc'
         self.bkg_curvefile = curve_savepath + '/bkg.lc'
 
-        spectra_savepath = os.path.dirname(self.file) + f'/{self.prefix}spectra'
-
+        spectra_savepath = base_dir + f'/{self.prefix}spectra'
         self.src_specfile = spectra_savepath + '/src.pi'
         self.bkg_specfile = spectra_savepath + '/bkg.pi'
 
-        events_savepath = os.path.dirname(self.file) + f'/{self.prefix}events'
-
+        events_savepath = base_dir + f'/{self.prefix}events'
         self.src_evtfile = events_savepath + '/src.evt'
         self.bkg_evtfile = events_savepath + '/bkg.evt'
 
-        if os.path.exists(curve_savepath):
-            shutil.rmtree(curve_savepath)
-        os.makedirs(curve_savepath)
+        for out_dir in (curve_savepath, spectra_savepath, events_savepath):
+            os.makedirs(out_dir, exist_ok=True)
 
-        if os.path.exists(spectra_savepath):
-            shutil.rmtree(spectra_savepath)
-        os.makedirs(spectra_savepath)
-
-        if os.path.exists(events_savepath):
-            shutil.rmtree(events_savepath)
-        os.makedirs(events_savepath)
+        expected_outputs = (
+            self.src_curvefile,
+            self.bkg_curvefile,
+            self.src_specfile,
+            self.bkg_specfile,
+            self.src_evtfile,
+            self.bkg_evtfile,
+        )
+        for out_file in expected_outputs:
+            if os.path.exists(out_file):
+                os.remove(out_file)
 
         commands = [
             'xsel',
             'read events',
-            os.path.dirname(self.file),
-            self.file.split('/')[-1],
+            base_dir,
+            os.path.basename(self.file),
             'yes',
             f'filter region {self.regfile}',
             'extract curve',
@@ -217,52 +167,134 @@ class Image:
             'no',
         ]
 
-        _, _ = self._run_xselect(commands)
+        stdout, stderr = self._run_xselect(commands)
 
-        src_hdu = fits.open(self.src_specfile)
-        self.src_backscale = src_hdu['SPECTRUM'].header['BACKSCAL']
-        src_hdu.close()
+        missing = [path for path in expected_outputs if not os.path.exists(path)]
+        if missing:
+            detail = (stderr or stdout).strip()
+            raise RuntimeError(f'xselect did not create expected outputs {missing}: {detail}')
 
-        bkg_hdu = fits.open(self.bkg_specfile)
-        self.bkg_backscale = bkg_hdu['SPECTRUM'].header['BACKSCAL']
-        bkg_hdu.close()
+        with fits.open(self.src_specfile) as src_hdu:
+            self.src_backscale = float(src_hdu['SPECTRUM'].header['BACKSCAL'])
+
+        with fits.open(self.bkg_specfile) as bkg_hdu:
+            self.bkg_backscale = float(bkg_hdu['SPECTRUM'].header['BACKSCAL'])
+
+        if self.bkg_backscale <= 0:
+            raise ValueError(f'bkg_backscale must be positive, got {self.bkg_backscale}')
 
         self.backscale = self.src_backscale / self.bkg_backscale
 
-        hdu = fits.open(self.file)
-        self._event = table.Table.read(hdu['EVENTS'])
-        self._gti = table.Table.read(hdu['GTI'])
-        self._mintime = hdu['EVENTS'].header['TSTART']
-        self._filter = Filter(self._event)
-        hdu.close()
+        with fits.open(self.file) as hdu:
+            self._event = table.Table.read(hdu['EVENTS'])
+            self._gti = table.Table.read(hdu['GTI'])
+            self._mintime = float(hdu['EVENTS'].header['TSTART'])
+            self._filter = Filter(self._event)
 
-        src_hdu = fits.open(self.src_evtfile)
-        self._src_event = table.Table.read(src_hdu['EVENTS'])
-        self._src_filter = Filter(self._src_event)
-        src_hdu.close()
+        with fits.open(self.src_evtfile) as src_hdu:
+            self._src_event = table.Table.read(src_hdu['EVENTS'])
+            self._src_filter = Filter(self._src_event)
 
-        bkg_hdu = fits.open(self.bkg_evtfile)
-        self._bkg_event = table.Table.read(bkg_hdu['EVENTS'])
-        self._bkg_filter = Filter(self._bkg_event)
-        bkg_hdu.close()
+        with fits.open(self.bkg_evtfile) as bkg_hdu:
+            self._bkg_event = table.Table.read(bkg_hdu['EVENTS'])
+            self._bkg_filter = Filter(self._bkg_event)
 
         self._filter_info = {'time': None, 'pi': None, 'tag': None}
+        self._time_filter = None
+        self._pi_filter = None
+
+    @property
+    def file(self):
+        """Return the absolute path to the event FITS file."""
+
+        return os.path.abspath(self._file)
+
+    @file.setter
+    def file(self, new_file):
+
+        validate_required_paths(file=new_file)
+        old_file = self._file
+        self._file = new_file
+        try:
+            self._init_xselect()
+        except Exception:
+            self._file = old_file
+            raise
+
+    def _update_filter(self, filter_info=None):
+
+        target_info = self._filter_info if filter_info is None else filter_info
+        cand_filters = (Filter(self._event), Filter(self._src_event), Filter(self._bkg_event))
+        for evt_filter in cand_filters:
+            for expr in target_info.values():
+                evt_filter.eval(expr)
+
+        self._filter_info = dict(target_info)
+        self._filter, self._src_filter, self._bkg_filter = cand_filters
+        clear_memoized_property(self)
+
+    def _reapply_saved_filters(self, saved_info, saved_time, saved_pi):
+        """Restore active time, PI, and expression filters after region re-extraction."""
+
+        cand_info = dict(saved_info)
+        if any(expr is not None for expr in cand_info.values()):
+            self._update_filter(cand_info)
+        else:
+            self._filter_info = cand_info
+        self._time_filter = list(saved_time) if saved_time is not None else None
+        self._pi_filter = list(saved_pi) if saved_pi is not None else None
+
+    def _update_region_attr(self, attr_name, new_value):
+        """Update a region attribute, re-run xselect, preserve filters, and rollback on failure."""
+
+        old_value = getattr(self, attr_name)
+        saved_info = dict(getattr(self, '_filter_info', {'time': None, 'pi': None, 'tag': None}))
+        saved_time = getattr(self, '_time_filter', None)
+        saved_pi = getattr(self, '_pi_filter', None)
+        setattr(self, attr_name, new_value)
+        try:
+            self._init_xselect()
+            self._reapply_saved_filters(saved_info, saved_time, saved_pi)
+        except Exception:
+            setattr(self, attr_name, old_value)
+            raise
+
+    @property
+    def regfile(self):
+        """Return the absolute path to the source region file."""
+
+        return os.path.abspath(self._regfile)
+
+    @regfile.setter
+    def regfile(self, new_regfile):
+
+        validate_required_paths(regfile=new_regfile)
+        self._update_region_attr('_regfile', new_regfile)
+
+    @property
+    def bkregfile(self):
+        """Return the absolute path to the background region file."""
+
+        return os.path.abspath(self._bkregfile)
+
+    @bkregfile.setter
+    def bkregfile(self, new_bkregfile):
+
+        validate_required_paths(bkregfile=new_bkregfile)
+        self._update_region_attr('_bkregfile', new_bkregfile)
 
     @property
     def event(self):
-        """Return the filtered full-field event table."""
 
         return self._filter.evt
 
     @property
     def src_event(self):
-        """Return the filtered source-region event table."""
 
         return self._src_filter.evt
 
     @property
     def bkg_event(self):
-        """Return the filtered background-region event table."""
 
         return self._bkg_filter.evt
 
@@ -273,10 +305,17 @@ class Image:
         Values are expressed relative to ``timezero``.
         """
 
-        tstart = self._gti['START'] - self.timezero
-        tstop = self._gti['STOP'] - self.timezero
+        if self._gti is None or len(self._gti) == 0:
+            return np.empty((0, 2), dtype=float)
 
-        return np.array(union(np.vstack((tstart, tstop)).T))
+        tstart = np.asarray(self._gti['START'], dtype=float) - self.timezero
+        tstop = np.asarray(self._gti['STOP'], dtype=float) - self.timezero
+        merged = union(np.vstack((tstart, tstop)).T)
+
+        if len(merged) == 0:
+            return np.empty((0, 2), dtype=float)
+
+        return np.asarray(merged, dtype=float)
 
     @property
     def mintime(self):
@@ -317,9 +356,18 @@ class Image:
 
     @property
     def psf_fitradius(self):
-        """Return the PSF fit radius in arcseconds, or ``None`` if not defined."""
+        """Return the PSF fit outer radius in arcseconds, or ``None`` if not defined."""
 
-        return None
+        fitradius = getattr(self, '_psf_fitradius', None)
+
+        return self._DEFAULT_PSF_FITRADIUS if fitradius is None else fitradius
+
+    @psf_fitradius.setter
+    def psf_fitradius(self, new_psf_fitradius):
+
+        self._psf_fitradius = validate_scalar(
+            'psf_fitradius', new_psf_fitradius, float, allow_none=True, gt=0.0
+        )
 
     def slice_time(self, t1t2, timezero):
         """Trim all event tables in-place to a relative time window.
@@ -340,13 +388,8 @@ class Image:
                 ``timezero`` is neither a ``float`` nor an ``int``.
         """
 
-        if not isinstance(t1t2, (list, tuple)):
-            raise ValueError('t1t2 is expected to be list or tuple')
-
-        if not isinstance(timezero, (float, int)):
-            raise ValueError('timezero is expected to be float or int')
-
-        t1, t2 = t1t2
+        t1, t2 = parse_range('t1t2', t1t2)
+        timezero = validate_scalar('timezero', timezero, float)
 
         met_t1 = timezero + t1
         met_t2 = timezero + t2
@@ -367,9 +410,12 @@ class Image:
         self._src_filter = Filter(self._src_event)
         self._bkg_filter = Filter(self._bkg_event)
 
-        self._clear_filter()
+        self._filter_info = {'time': None, 'pi': None, 'tag': None}
+        self._time_filter = None
+        self._pi_filter = None
+        self._timezero = timezero
 
-        clear_cached_property(self)
+        clear_memoized_property(self)
 
     def _utc_to_met(self, utc):
         """Convert a UTC string to mission elapsed time (MET) seconds.
@@ -413,30 +459,28 @@ class Image:
                 concrete subclass does not implement :meth:`_utc_to_met`.
         """
 
-        if not isinstance(t1t2, (list, tuple, type(None))):
-            raise ValueError('t1t2 is expected to be list, tuple, or None')
-
-        if not isinstance(timezero, (float, int, str, type(None))):
-            raise ValueError('timezero is expected to be float, int, str, or None')
+        t1t2 = parse_range('t1t2', t1t2, allow_none=True)
 
         if isinstance(timezero, str):
             timezero = self._utc_to_met(timezero)
+        else:
+            timezero = validate_scalar('timezero', timezero, float, allow_none=True)
+
+        eff_timezero = self.mintime if timezero is None else timezero
+        if t1t2 is None:
+            expr = None
+        else:
+            t1, t2 = t1t2
+            met_t1 = eff_timezero + t1
+            met_t2 = eff_timezero + t2
+            expr = f'(TIME >= {met_t1}) & (TIME <= {met_t2})'
+
+        cand_info = dict(self._filter_info)
+        cand_info['time'] = expr
+        self._update_filter(cand_info)
 
         self._time_filter = t1t2
         self._timezero = timezero
-
-        if t1t2 is None:
-            expr = None
-
-        else:
-            t1, t2 = t1t2
-            met_t1 = self.timezero + t1
-            met_t2 = self.timezero + t2
-            expr = f'(TIME >= {met_t1}) * (TIME <= {met_t2})'
-
-        self._filter_info['time'] = expr
-
-        self._filter_update()
 
     def filter_pi(self, p1p2=None):
         """Apply a reversible PI channel range filter to all event tables.
@@ -449,21 +493,19 @@ class Image:
             ValueError: If ``p1p2`` is neither a list nor ``None``.
         """
 
-        if not isinstance(p1p2, (list, tuple, type(None))):
-            raise ValueError('p1p2 is expected to be list, tuple, or None')
-
-        self._pi_filter = p1p2
+        p1p2 = parse_range('p1p2', p1p2, allow_none=True, strict=False, preserve_int=True)
 
         if p1p2 is None:
             expr = None
-
         else:
             p1, p2 = p1p2
-            expr = f'(PI >= {p1}) * (PI <= {p2})'
+            expr = f'(PI >= {p1}) & (PI <= {p2})'
 
-        self._filter_info['pi'] = expr
+        cand_info = dict(self._filter_info)
+        cand_info['pi'] = expr
+        self._update_filter(cand_info)
 
-        self._filter_update()
+        self._pi_filter = p1p2
 
     def filter(self, expr):
         """Apply an arbitrary boolean expression filter to all event tables.
@@ -473,41 +515,16 @@ class Image:
                 ``astropy.table.Table`` evaluation, or ``None`` to clear.
         """
 
-        self._filter_info['tag'] = expr
-
-        self._filter_update()
-
-    def _filter_update(self):
-
-        clear_cached_property(self)
-
-        self._clear_filter()
-
-        self._filter.eval(self._filter_info['time'])
-        self._filter.eval(self._filter_info['pi'])
-        self._filter.eval(self._filter_info['tag'])
-
-        self._src_filter.eval(self._filter_info['time'])
-        self._src_filter.eval(self._filter_info['pi'])
-        self._src_filter.eval(self._filter_info['tag'])
-
-        self._bkg_filter.eval(self._filter_info['time'])
-        self._bkg_filter.eval(self._filter_info['pi'])
-        self._bkg_filter.eval(self._filter_info['tag'])
-
-    def _clear_filter(self):
-
-        self._filter.clear()
-        self._src_filter.clear()
-        self._bkg_filter.clear()
+        cand_info = dict(self._filter_info)
+        cand_info['tag'] = expr
+        self._update_filter(cand_info)
 
     @property
     def filter_info(self):
-        """Return the current filter expression dictionary."""
 
         return self._filter_info
 
-    @cached_property()
+    @memoized_property()
     def time_filter(self):
         """Return the active time-filter window ``[t1, t2]`` in seconds.
 
@@ -516,6 +533,9 @@ class Image:
         """
 
         if self._filter_info['time'] is None:
+            if len(self._event) == 0:
+                raise ValueError('event table is empty')
+
             return [
                 np.floor(np.min(self._event['TIME'])) - self.timezero,
                 np.ceil(np.max(self._event['TIME'])) - self.timezero,
@@ -523,7 +543,7 @@ class Image:
         else:
             return self._time_filter
 
-    @cached_property()
+    @memoized_property()
     def pi_filter(self):
         """Return the active PI filter window ``[p1, p2]``.
 
@@ -531,6 +551,9 @@ class Image:
         """
 
         if self._filter_info['pi'] is None:
+            if len(self._event) == 0:
+                raise ValueError('event table is empty')
+
             return [np.min(self._event['PI']), np.max(self._event['PI'])]
         else:
             return self._pi_filter
@@ -568,7 +591,7 @@ class Image:
             'xsel',
             'read events',
             os.path.dirname(self.file),
-            self.file.split('/')[-1],
+            os.path.basename(self.file),
             'yes',
             'filter time scc',
             f'{scc_start}, {scc_stop}',
@@ -584,27 +607,28 @@ class Image:
             print(stdout)
             print(stderr)
 
-        H, xedges, yedges = np.histogram2d(self.event['X'], self.event['Y'], bins=128)
-        H[H == 0] = 1
+        if not os.path.exists(self.imagefile):
+            detail = (stderr or stdout).strip()
+            raise RuntimeError(f'xselect did not create image file {self.imagefile}: {detail}')
+
+        hist2d, xedges, yedges = np.histogram2d(self.event['X'], self.event['Y'], bins=128)
+        hist2d[hist2d == 0] = 1
 
         fig = go.Figure()
-        image = go.Heatmap(x=xedges, y=yedges, z=np.log10(H.T), colorscale='Jet')
-        fig.add_trace(image)
-
+        fig.add_trace(go.Heatmap(x=xedges, y=yedges, z=np.log10(hist2d.T), colorscale='Jet'))
         fig.update_layout(template='plotly_white', height=700, width=700)
 
         if show:
             fig.show()
         fig.write_html(savepath + '/image.html', include_plotlyjs='cdn')
-        # fig.write_image(savepath + '/image.pdf')
 
-    @cached_property()
+    @memoized_property()
     def src_ts(self):
         """Return filtered source-region event times in seconds relative to ``timezero``."""
 
         return np.array(self.src_event['TIME'], dtype=float) - self.timezero
 
-    @cached_property()
+    @memoized_property()
     def bkg_ts(self):
         """Return filtered background-region event times in seconds relative to ``timezero``."""
 
@@ -631,10 +655,7 @@ class Image:
     @lc_t1t2.setter
     def lc_t1t2(self, new_lc_t1t2):
 
-        if isinstance(new_lc_t1t2, (list, type(None))):
-            self._lc_t1t2 = new_lc_t1t2
-        else:
-            raise ValueError('lc_t1t2 is extected to be list or None')
+        self._lc_t1t2 = parse_range('lc_t1t2', new_lc_t1t2, allow_none=True)
 
     @property
     def lc_interval(self):
@@ -662,10 +683,9 @@ class Image:
     @lc_binsize.setter
     def lc_binsize(self, new_lc_binsize):
 
-        if isinstance(new_lc_binsize, (int, float, type(None))):
-            self._lc_binsize = new_lc_binsize
-        else:
-            raise ValueError('lc_binsize is extected to be int, float or None')
+        self._lc_binsize = validate_scalar(
+            'lc_binsize', new_lc_binsize, float, allow_none=True, gt=0.0
+        )
 
     @property
     def lc_params(self):
@@ -673,7 +693,7 @@ class Image:
 
         return (self.lc_t1t2, self.lc_binsize)
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_src_ts(self):
         """Return source-region event times within the light curve window in seconds."""
 
@@ -681,7 +701,7 @@ class Image:
 
         return self.src_ts[idx]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_bkg_ts(self):
         """Return background-region event times within the light curve window in seconds."""
 
@@ -689,13 +709,20 @@ class Image:
 
         return self.bkg_ts[idx]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_bins(self):
         """Return the light curve bin edges array in seconds."""
 
-        return np.arange(self.lc_t1t2[0], self.lc_t1t2[1] + 1e-5, self.lc_binsize)
+        if self.lc_binsize <= 0:
+            raise ValueError('lc_binsize must be positive')
+        if self.lc_t1t2[1] <= self.lc_t1t2[0]:
+            raise ValueError('lc_t1t2 must satisfy t1 < t2')
 
-    @cached_property(lambda self: self.lc_params)
+        tol = 1e-9 * self.lc_binsize
+
+        return np.arange(self.lc_t1t2[0], self.lc_t1t2[1] + tol, self.lc_binsize)
+
+    @memoized_property(lambda self: self.lc_params)
     def lc_bin_list(self):
         """Return light curve bin boundaries as an (N, 2) array in seconds."""
 
@@ -703,52 +730,59 @@ class Image:
 
         return np.vstack((lbins, rbins)).T
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_mask(self):
         """Return a boolean mask selecting bins that fall entirely within a GTI."""
 
+        if len(self.lc_bin_list) == 0:
+            return np.zeros(0, dtype=bool)
+        if len(self.gti) == 0:
+            return np.zeros(len(self.lc_bin_list), dtype=bool)
+
+        tol = max(1e-6 * self.lc_binsize, calc_met_ulp_tol(self.timezero))
+
         return np.any(
-            (self.lc_bin_list[:, None, 0] >= self.gti[:, 0])
-            & (self.lc_bin_list[:, None, 1] <= self.gti[:, 1]),
+            (self.lc_bin_list[:, None, 0] >= self.gti[:, 0] - tol)
+            & (self.lc_bin_list[:, None, 1] <= self.gti[:, 1] + tol),
             axis=1,
         )
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_mask_bin_list(self):
         """Return light curve bins restricted to GTI-covered intervals."""
 
         return self.lc_bin_list[self.lc_mask]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_exps(self):
         """Return the exposure per light curve bin in seconds.
 
         Subclasses may override this to apply vignetting or dead-time
-        corrections.  The base implementation returns ``lc_binsize`` for
-        all bins (uniform exposure, no correction).
+        corrections. The base implementation returns each bin's geometric
+        width as a 1-D array matching :attr:`lc_bin_list`.
         """
 
-        return self.lc_binsize
+        return np.asarray(self.lc_bin_list[:, 1] - self.lc_bin_list[:, 0], dtype=float)
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_mask_exps(self):
         """Return GTI-masked light curve exposures in seconds."""
 
         return self.lc_exps[self.lc_mask]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_time(self):
         """Return light curve bin center times in seconds."""
 
         return np.mean(self.lc_bin_list, axis=1)
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_mask_time(self):
         """Return GTI-masked light curve bin center times in seconds."""
 
         return self.lc_time[self.lc_mask]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_time_err(self):
         """Return half-widths of light curve bins in seconds."""
 
@@ -756,157 +790,157 @@ class Image:
 
         return (rbins - lbins) / 2
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_mask_time_err(self):
         """Return GTI-masked light curve bin half-widths in seconds."""
 
         return self.lc_time_err[self.lc_mask]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_src_cts(self):
         """Return source counts per light curve bin."""
 
         return np.histogram(self.lc_src_ts, bins=self.lc_bins)[0]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_mask_src_cts(self):
         """Return GTI-masked source counts per light curve bin."""
 
         return self.lc_src_cts[self.lc_mask]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_src_cts_err(self):
         """Return Poisson 1-sigma uncertainties on source counts per bin."""
 
         return np.sqrt(self.lc_src_cts)
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_mask_src_cts_err(self):
         """Return GTI-masked Poisson 1-sigma uncertainties on source counts."""
 
         return self.lc_src_cts_err[self.lc_mask]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_src_rate(self):
         """Return source count rate per bin in counts per second."""
 
         return self.lc_src_cts / self.lc_exps
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_mask_src_rate(self):
         """Return GTI-masked source count rate in counts per second."""
 
         return self.lc_src_rate[self.lc_mask]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_src_rate_err(self):
         """Return 1-sigma uncertainty on source count rate in counts per second."""
 
         return self.lc_src_cts_err / self.lc_exps
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_mask_src_rate_err(self):
         """Return GTI-masked 1-sigma uncertainty on source count rate."""
 
         return self.lc_src_rate_err[self.lc_mask]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_bkg_cts(self):
         """Return background counts per light curve bin."""
 
         return np.histogram(self.lc_bkg_ts, bins=self.lc_bins)[0]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_mask_bkg_cts(self):
         """Return GTI-masked background counts per light curve bin."""
 
         return self.lc_bkg_cts[self.lc_mask]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_bkg_cts_err(self):
         """Return Poisson 1-sigma uncertainties on background counts per bin."""
 
         return np.sqrt(self.lc_bkg_cts)
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_mask_bkg_cts_err(self):
         """Return GTI-masked Poisson 1-sigma uncertainties on background counts."""
 
         return self.lc_bkg_cts_err[self.lc_mask]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_bkg_rate(self):
         """Return background count rate scaled to the source region in counts per second."""
 
         return self.lc_bkg_cts / self.lc_exps * self.backscale
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_mask_bkg_rate(self):
         """Return GTI-masked scaled background rate in counts per second."""
 
         return self.lc_bkg_rate[self.lc_mask]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_bkg_rate_err(self):
         """Return 1-sigma uncertainty on the scaled background rate in counts per second."""
 
         return self.lc_bkg_cts_err / self.lc_exps * self.backscale
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_mask_bkg_rate_err(self):
         """Return GTI-masked 1-sigma uncertainty on scaled background rate."""
 
         return self.lc_bkg_rate_err[self.lc_mask]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_net_rate(self):
         """Return background-subtracted net count rate in counts per second."""
 
         return self.lc_src_rate - self.lc_bkg_rate
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_mask_net_rate(self):
         """Return GTI-masked net count rate in counts per second."""
 
         return self.lc_net_rate[self.lc_mask]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_net_rate_err(self):
         """Return 1-sigma uncertainty on net count rate in counts per second."""
 
         return np.sqrt(self.lc_src_rate_err**2 + self.lc_bkg_rate_err**2)
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_mask_net_rate_err(self):
         """Return GTI-masked 1-sigma uncertainty on net count rate."""
 
         return self.lc_net_rate_err[self.lc_mask]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_net_cts(self):
         """Return net (background-subtracted) counts per light curve bin."""
 
         return self.lc_net_rate * self.lc_exps
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_mask_net_cts(self):
         """Return GTI-masked net counts per light curve bin."""
 
         return self.lc_net_cts[self.lc_mask]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_net_cts_err(self):
         """Return 1-sigma uncertainty on net counts per light curve bin."""
 
         return self.lc_net_rate_err * self.lc_exps
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_mask_net_cts_err(self):
         """Return GTI-masked 1-sigma uncertainty on net counts per bin."""
 
         return self.lc_net_cts_err[self.lc_mask]
 
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_net_ccts(self):
         """Return cumulative net counts over all light curve bins."""
 
@@ -926,10 +960,7 @@ class Image:
     @ps_p0.setter
     def ps_p0(self, new_ps_p0):
 
-        if isinstance(new_ps_p0, (float, int)):
-            self._ps_p0 = new_ps_p0
-        else:
-            raise ValueError('ps_p0 is extected to be float or int')
+        self._ps_p0 = validate_scalar('ps_p0', new_ps_p0, float, gt=0.0, lt=1.0)
 
     @property
     def ps_sigma(self):
@@ -945,36 +976,51 @@ class Image:
     @ps_sigma.setter
     def ps_sigma(self, new_ps_sigma):
 
-        if isinstance(new_ps_sigma, (int, float)):
-            self._ps_sigma = new_ps_sigma
-        else:
-            raise ValueError('ps_sigma is extected to be int or float')
+        self._ps_sigma = validate_scalar('ps_sigma', new_ps_sigma, float, gt=0.0)
 
     @property
     def lc_ps_params(self):
         """Return the ``ppSignal`` cache key as a tuple of all ps inputs."""
 
-        return (self.lc_t1t2, self.lc_binsize, self.ps_p0, self.ps_sigma)
+        return (
+            self.lc_t1t2,
+            self.lc_binsize,
+            self.ps_p0,
+            self.ps_sigma,
+            self.backscale,
+            self.timezero,
+        )
 
-    @cached_property(lambda self: self.lc_ps_params)
+    def _calc_signal_exps(self):
+
+        bin_widths = np.asarray(self.lc_bin_list[:, 1] - self.lc_bin_list[:, 0], dtype=float)
+
+        return np.minimum(np.asarray(self.lc_exps, dtype=float), bin_widths)
+
+    @memoized_property(lambda self: self.lc_ps_params)
     def lc_ps(self):
         """Compute and return a ``ppSignal`` object for the light curve.
 
-        Fits a source+background model to the binned counts using
-        ``ppSignal.loop`` and returns the result each time this property
-        is accessed.
+        Fits a source+background model to the in-window event timestamps
+        using ``ppSignal.loop`` and caches the result.
         """
 
-        lc_ps = ppSignal(self.src_ts, self.bkg_ts, self.lc_bins, backscale=self.backscale)
+        lc_ps = ppSignal(
+            self.lc_src_ts,
+            self.lc_bkg_ts,
+            self.lc_bins,
+            backscale=self.backscale,
+            exp=self._calc_signal_exps(),
+        )
         lc_ps.loop(p0=self.ps_p0, sigma=self.ps_sigma)
 
         return lc_ps
 
     def extract_curve(self, savepath='./curve', sig=True, show=False):
-        """Extract source, background, and net light curves and save as HTML/JSON.
+        """Extract source, background, and net light curves and save as HTML.
 
         When ``sig`` is enabled, runs ``ppSignal`` signal detection and
-        saves results under ``savepath/ppsignal``.  Produces a three-panel
+        saves results under ``savepath/ppsignal``. Produces a three-panel
         rate light curve and a cumulative net-counts plot.
 
         Args:
@@ -993,69 +1039,50 @@ class Image:
             self.lc_ps.save(savepath=savepath + '/ppsignal')
 
         fig = go.Figure()
-        src = go.Scatter(
-            x=self.lc_mask_time,
-            y=self.lc_mask_src_rate,
-            mode='markers',
-            name='src counts rate',
-            showlegend=True,
-            error_x=dict(type='data', array=self.lc_mask_time_err, thickness=1.5, width=0),
-            error_y=dict(type='data', array=self.lc_mask_src_rate_err, thickness=1.5, width=0),
-            marker=dict(symbol='circle', size=3),
-        )
-        bkg = go.Scatter(
-            x=self.lc_mask_time,
-            y=self.lc_mask_bkg_rate,
-            mode='markers',
-            name='bkg counts rate',
-            showlegend=True,
-            error_x=dict(type='data', array=self.lc_mask_time_err, thickness=1.5, width=0),
-            error_y=dict(type='data', array=self.lc_mask_bkg_rate_err, thickness=1.5, width=0),
-            marker=dict(symbol='circle', size=3),
-        )
-        net = go.Scatter(
-            x=self.lc_mask_time,
-            y=self.lc_mask_net_rate,
-            mode='markers',
-            name='net counts rate',
-            showlegend=True,
-            error_x=dict(type='data', array=self.lc_mask_time_err, thickness=1.5, width=0),
-            error_y=dict(type='data', array=self.lc_mask_net_rate_err, thickness=1.5, width=0),
-            marker=dict(symbol='circle', size=3),
+        for rate, rate_err, label in (
+            (self.lc_mask_src_rate, self.lc_mask_src_rate_err, 'src counts rate'),
+            (self.lc_mask_bkg_rate, self.lc_mask_bkg_rate_err, 'bkg counts rate'),
+            (self.lc_mask_net_rate, self.lc_mask_net_rate_err, 'net counts rate'),
+        ):
+            fig.add_trace(
+                go.Scatter(
+                    x=self.lc_mask_time,
+                    y=rate,
+                    mode='markers',
+                    name=label,
+                    showlegend=True,
+                    error_x=dict(type='data', array=self.lc_mask_time_err, thickness=1.5, width=0),
+                    error_y=dict(type='data', array=rate_err, thickness=1.5, width=0),
+                    marker=dict(symbol='circle', size=3),
+                )
+            )
+
+        finalize_plotly_fig(
+            fig,
+            f'Time since {self.timezero_utc} (s)',
+            f'Counts per second (binsize={self.lc_binsize} s)',
+            x_range=self.lc_t1t2,
+            save_path=savepath + '/lc.html',
+            show=show,
         )
 
-        fig.add_trace(src)
-        fig.add_trace(bkg)
-        fig.add_trace(net)
-
-        fig.update_xaxes(title_text=f'Time since {self.timezero_utc} (s)', range=self.lc_t1t2)
-        fig.update_yaxes(title_text=f'Counts per second (binsize={self.lc_binsize} s)')
-        fig.update_layout(template='plotly_white', height=600, width=800)
-        fig.update_layout(legend=dict(x=1, y=1, xanchor='right', yanchor='bottom'))
-
-        if show:
-            fig.show()
-        fig.write_html(savepath + '/lc.html', include_plotlyjs='cdn')
-        # fig.write_image(savepath + '/lc.pdf')
-
-        fig = go.Figure()
-        net = go.Scatter(
-            x=self.lc_time,
-            y=self.lc_net_ccts,
-            mode='lines',
-            name='net cumulated counts',
-            showlegend=True,
+        cum_fig = go.Figure()
+        cum_fig.add_trace(
+            go.Scatter(
+                x=self.lc_time,
+                y=self.lc_net_ccts,
+                mode='lines',
+                name='net cumulated counts',
+                showlegend=True,
+            )
         )
-
-        fig.add_trace(net)
-
-        fig.update_xaxes(title_text=f'Time since {self.timezero_utc} (s)', range=self.lc_t1t2)
-        fig.update_yaxes(title_text=f'Cumulated counts (binsize={self.lc_binsize} s)')
-        fig.update_layout(template='plotly_white', height=600, width=800)
-        fig.update_layout(legend=dict(x=1, y=1, xanchor='right', yanchor='bottom'))
-
-        fig.write_html(savepath + '/cum_lc.html', include_plotlyjs='cdn')
-        # fig.write_image(savepath + '/cum_lc.pdf')
+        finalize_plotly_fig(
+            cum_fig,
+            f'Time since {self.timezero_utc} (s)',
+            f'Cumulated counts (binsize={self.lc_binsize} s)',
+            x_range=self.lc_t1t2,
+            save_path=savepath + '/cum_lc.html',
+        )
 
     def calculate_txx(
         self,
@@ -1089,7 +1116,13 @@ class Image:
         if not os.path.exists(savepath):
             os.makedirs(savepath)
 
-        txx = ppTxx(self.src_ts, self.bkg_ts, self.lc_bins, self.backscale)
+        txx = ppTxx(
+            self.lc_src_ts,
+            self.lc_bkg_ts,
+            self.lc_bins,
+            backscale=self.backscale,
+            exp=self._calc_signal_exps(),
+        )
         txx.find_pulse(p0=self.ps_p0, sigma=self.ps_sigma, mp=mp)
         txx.calculate(xx=xx, pulse=pulse, lbkg=lbkg, rbkg=rbkg)
         txx.save(savepath=savepath)
@@ -1105,14 +1138,16 @@ class Image:
         step=False,
         show=False,
     ):
-        """Rebin the net light curve using cstat and save as HTML and JSON.
+        """Rebin the net light curve using cstat and save as HTML.
 
-        Merges bins within each range in ``tranges`` until the significance
-        criterion is met.  Background scaling is applied via ``backscale``.
+        Merges bins within each GTI-intersected range in ``tranges`` until
+        the significance criterion is met, accumulating per-bin exposures
+        from :attr:`lc_exps` so orbital gaps and vignetting corrections are
+        respected. Background scaling is applied via ``backscale``.
 
         Args:
             tranges: List of ``[t1, t2]`` windows in seconds; a single
-                ``[t1, t2]`` list is also accepted.  Defaults to the full
+                ``[t1, t2]`` list is also accepted. Defaults to the full
                 light curve range.
             min_sigma: Minimum signal-to-noise ratio per merged bin, or
                 ``None`` to skip.
@@ -1124,7 +1159,8 @@ class Image:
             show: If ``True``, display the plot interactively in the browser.
 
         Raises:
-            ValueError: If ``tranges`` is not a list.
+            ValueError: If ``tranges`` is invalid or no light curve bins
+                fall within the selected ranges and GTIs.
         """
 
         savepath = os.path.abspath(savepath)
@@ -1132,29 +1168,36 @@ class Image:
         if not os.path.exists(savepath):
             os.makedirs(savepath)
 
-        if tranges is not None:
-            if isinstance(tranges, list) and not isinstance(tranges[0], list):
-                tranges = [tranges]
-            elif isinstance(tranges, list) and isinstance(tranges[0], list):
-                tranges = tranges
-            else:
-                raise ValueError('trange is expected to be a list')
-        else:
-            tranges = [[np.min(self.lc_bin_list[:, 0]), np.max(self.lc_bin_list[:, 1])]]
+        if len(self.lc_bin_list) == 0:
+            raise ValueError('no light curve bins available to rebin')
 
-        lc_rebin_list, lc_src_rects, lc_src_rects_err, lc_bkg_rebcts, lc_bkg_rebcts_err = (
-            [],
-            [],
-            [],
-            [],
-            [],
-        )
+        default_span = [
+            float(np.min(self.lc_bin_list[:, 0])),
+            float(np.max(self.lc_bin_list[:, 1])),
+        ]
+        tranges = normalize_rebin_tranges(tranges, default_span=default_span)
+        tranges = [] if len(self.gti) == 0 else intersection(tranges, self.gti)
+
+        lc_rebin_list = []
+        lc_reexps = []
+        lc_src_rects = []
+        lc_src_rects_err = []
+        lc_bkg_rebcts = []
+        lc_bkg_rebcts_err = []
+        tol = max(1e-6 * self.lc_binsize, calc_met_ulp_tol(self.timezero))
 
         for trange in tranges:
-            idx = (self.lc_bin_list[:, 0] >= trange[0]) * (self.lc_bin_list[:, 1] <= trange[1])
+            idx = (self.lc_bin_list[:, 0] >= trange[0] - tol) & (
+                self.lc_bin_list[:, 1] <= trange[1] + tol
+            )
+            if not np.any(idx):
+                continue
+
+            seg_bins = self.lc_bin_list[idx]
+            seg_exps = self.lc_exps[idx]
 
             new_bins, new_cts, new_cts_err, new_bcts, new_bcts_err = rebin(
-                self.lc_bin_list[idx],
+                seg_bins,
                 'cstat',
                 self.lc_src_cts[idx],
                 cts_err=self.lc_src_cts_err[idx],
@@ -1166,13 +1209,23 @@ class Image:
                 backscale=self.backscale,
             )
 
+            i0 = np.searchsorted(seg_bins[:, 0], new_bins[:, 0] - tol, side='left')
+            i1 = np.searchsorted(seg_bins[:, 1], new_bins[:, 1] + tol, side='right')
+            cum_exp = np.concatenate(([0.0], np.cumsum(seg_exps, dtype=float)))
+            new_exps = cum_exp[i1] - cum_exp[i0]
+
             lc_rebin_list.append(new_bins)
+            lc_reexps.append(new_exps)
             lc_src_rects.append(new_cts)
             lc_src_rects_err.append(new_cts_err)
             lc_bkg_rebcts.append(new_bcts)
             lc_bkg_rebcts_err.append(new_bcts_err)
 
+        if not lc_rebin_list:
+            raise ValueError('no light curve bins fall within the selected tranges/GTI')
+
         self.lc_rebin_list = np.vstack(lc_rebin_list)
+        self.lc_reexps = np.hstack(lc_reexps)
         self.lc_src_rects = np.hstack(lc_src_rects)
         self.lc_src_rects_err = np.hstack(lc_src_rects_err)
         self.lc_bkg_rebcts = np.hstack(lc_bkg_rebcts)
@@ -1185,83 +1238,220 @@ class Image:
         self.lc_net_rects_err = np.sqrt(
             self.lc_src_rects_err**2 + (self.lc_bkg_rebcts_err * self.backscale) ** 2
         )
-        self.lc_net_rerate = self.lc_net_rects / self.lc_rebinsize
-        self.lc_net_rerate_err = self.lc_net_rects_err / self.lc_rebinsize
+        self.lc_net_rerate = self.lc_net_rects / self.lc_reexps
+        self.lc_net_rerate_err = self.lc_net_rects_err / self.lc_reexps
 
         self.lc_retime_step = self.lc_rebin_list.flatten()
         self.lc_net_rerate_step = np.repeat(self.lc_net_rerate, 2)
 
         fig = go.Figure()
-        net = go.Scatter(
-            x=self.lc_retime,
-            y=self.lc_net_rerate,
-            mode='markers',
-            name='net lightcurve',
-            showlegend=True,
-            error_x=dict(type='data', array=self.lc_retime_err, thickness=1.5, width=0),
-            error_y=dict(type='data', array=self.lc_net_rerate_err, thickness=1.5, width=0),
-            marker=dict(color='#636EFA', symbol='circle', size=3),
+        fig.add_trace(
+            go.Scatter(
+                x=self.lc_retime,
+                y=self.lc_net_rerate,
+                mode='markers',
+                name='net lightcurve',
+                showlegend=True,
+                error_x=dict(type='data', array=self.lc_retime_err, thickness=1.5, width=0),
+                error_y=dict(type='data', array=self.lc_net_rerate_err, thickness=1.5, width=0),
+                marker=dict(color='#636EFA', symbol='circle', size=3),
+            )
         )
-        fig.add_trace(net)
 
         if step:
-            net_step = go.Scatter(
-                x=self.lc_retime_step,
-                y=self.lc_net_rerate_step,
-                mode='lines',
-                showlegend=False,
-                line=dict(width=1.5, color='#636EFA'),
+            fig.add_trace(
+                go.Scatter(
+                    x=self.lc_retime_step,
+                    y=self.lc_net_rerate_step,
+                    mode='lines',
+                    showlegend=False,
+                    line=dict(width=1.5, color='#636EFA'),
+                )
             )
-            fig.add_trace(net_step)
 
-        if loglog:
-            fig.update_xaxes(title_text=f'Time since {self.timezero_utc} (s)', type='log')
-            fig.update_yaxes(title_text='Counts per second', type='log')
-        else:
-            fig.update_xaxes(title_text=f'Time since {self.timezero_utc} (s)')
-            fig.update_yaxes(title_text='Counts per second')
-        fig.update_layout(template='plotly_white', height=600, width=800)
+        finalize_plotly_fig(
+            fig,
+            f'Time since {self.timezero_utc} (s)',
+            'Counts per second',
+            loglog=loglog,
+            save_path=savepath + '/rebin_lc.html',
+            show=show,
+        )
+
+    @staticmethod
+    def _run_ximage(commands, cwd=None):
+
+        return run_headas_command('ximage', input_text='\n'.join(commands), cwd=cwd)
+
+    @classmethod
+    def _eval_psf_model(cls, radius, norm):
+        """Evaluate the instrument King+Gaussian radial PSF profile."""
+
+        if cls._PSF_PARAMS is None:
+            raise NotImplementedError(
+                'PSF model parameters are only defined on instrument-specific subclasses'
+            )
+
+        rc, beta, sigma, weight = cls._PSF_PARAMS
+        king_part = (1 + (radius / rc) ** 2) ** (-beta)
+        gauss_part = np.exp(-(radius**2) / (2 * sigma**2))
+
+        return norm * (king_part + weight * gauss_part)
+
+    @staticmethod
+    def _parse_qdp_data(qdp_lines):
+        """Parse numeric rows from an ximage QDP file, mapping ``NO`` to ``NaN``."""
+
+        rows = []
+        for raw_line in qdp_lines:
+            stripped = raw_line.split('!', 1)[0].strip()
+            if not stripped or stripped.startswith('@'):
+                continue
+            tokens = stripped.split()
+            parsed = []
+            has_number = False
+            valid_row = True
+            for tok in tokens:
+                if tok.upper() == 'NO':
+                    parsed.append(np.nan)
+                else:
+                    try:
+                        parsed.append(float(tok))
+                        has_number = True
+                    except ValueError:
+                        valid_row = False
+                        break
+            if valid_row and has_number:
+                rows.append(parsed)
+
+        if not rows:
+            raise ValueError('no numeric data rows found in ximage QDP output')
+
+        return np.asarray(rows, dtype=float)
+
+    @staticmethod
+    def _plot_psf_pileup(qdp_data, radius_arr, psf_arr, psf_savepath, show):
+        """Render the two-panel EEF and radial PSF diagnostic HTML plot."""
+
+        fig = make_subplots(
+            rows=2,
+            cols=1,
+            row_heights=[0.5, 0.5],
+            shared_xaxes=True,
+            horizontal_spacing=0,
+            vertical_spacing=0.05,
+        )
+
+        fig.add_trace(
+            go.Scatter(
+                x=qdp_data[:, 0],
+                y=qdp_data[:, 4],
+                mode='markers',
+                name='Encircled energy fraction',
+                showlegend=True,
+                error_x=dict(type='data', array=qdp_data[:, 1], thickness=1.5, width=0),
+                error_y=dict(type='data', array=qdp_data[:, 5], thickness=1.5, width=0),
+                marker=dict(symbol='circle', size=3),
+            ),
+            row=1,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=np.append(qdp_data[:, 0] - qdp_data[:, 1], qdp_data[-1, 0] + qdp_data[-1, 1]),
+                y=np.append(qdp_data[:, 6], qdp_data[-1, 6]),
+                mode='lines',
+                name='EEF nominal model',
+                line_shape='hv',
+                showlegend=True,
+            ),
+            row=1,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=qdp_data[:, 0],
+                y=qdp_data[:, 7],
+                mode='markers',
+                name='Point spread function',
+                showlegend=True,
+                error_x=dict(type='data', array=qdp_data[:, 1], thickness=1.5, width=0),
+                error_y=dict(type='data', array=qdp_data[:, 8], thickness=1.5, width=0),
+                marker=dict(symbol='circle', size=3),
+            ),
+            row=2,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=np.append(qdp_data[:, 0] - qdp_data[:, 1], qdp_data[-1, 0] + qdp_data[-1, 1]),
+                y=np.append(qdp_data[:, 9], qdp_data[-1, 9]),
+                mode='lines',
+                name='PSF nominal model',
+                line_shape='hv',
+                showlegend=True,
+            ),
+            row=2,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=radius_arr,
+                y=psf_arr,
+                name='PSF best model',
+                showlegend=True,
+                mode='lines',
+                line=dict(width=2),
+            ),
+            row=2,
+            col=1,
+        )
+
+        fig.update_xaxes(title_text='', row=1, col=1, type='log')
+        fig.update_xaxes(title_text='Radius (arcsec)', row=2, col=1, type='log')
+        fig.update_yaxes(title_text='Encircled energy fraction', row=1, col=1, type='log')
+        fig.update_yaxes(title_text='PSF (ct/sq.arcsec/s)', row=2, col=1, type='log')
+        fig.update_layout(template='plotly_white', height=700, width=700)
         fig.update_layout(legend=dict(x=1, y=1, xanchor='right', yanchor='bottom'))
 
         if show:
             fig.show()
-        fig.write_html(savepath + '/rebin_lc.html', include_plotlyjs='cdn')
-        # fig.write_image(savepath + '/rebin_lc.pdf')
+        fig.write_html(psf_savepath + '/psf.html', include_plotlyjs='cdn')
 
     def check_pileup(self, std=False, show=False):
         """Diagnose pile-up by fitting a PSF model to the radial profile.
 
-        Runs ximage to extract the encircled energy fraction (EEF) and PSF
-        radial profile from the image, fits the instrument PSF model, and
-        saves an interactive two-panel plot.  The ratio of the fitted
-        normalisation to the nominal model indicates the degree of pile-up.
+        Runs ximage in an isolated temporary directory containing the
+        instrument PSF model files to extract the encircled energy fraction
+        (EEF) and PSF radial profile, fits the model, and saves an
+        interactive two-panel plot.
 
         Args:
             std: If ``True``, print ximage stdout and stderr for debugging.
             show: If ``True``, display the plot interactively in the browser.
+
+        Raises:
+            NotImplementedError: If the subclass does not define
+                ``psf_modelfile`` and ``psf_fitradius``.
+            RuntimeError: If ximage fails to produce ``psf.qdp`` or
+                ``psf.mod``.
         """
 
-        psf_savepath = os.path.dirname(self.file) + '/psf'
+        if self.psf_modelfile is None or self.psf_fitradius is None:
+            raise NotImplementedError(
+                'PSF pile-up check requires psf_modelfile and psf_fitradius; '
+                'use an instrument-specific subclass.'
+            )
 
-        psf_savepath = os.path.abspath(psf_savepath)
+        psf_savepath = os.path.abspath(os.path.dirname(self.file) + '/psf')
+        os.makedirs(psf_savepath, exist_ok=True)
 
-        if not os.path.exists(psf_savepath):
-            os.makedirs(psf_savepath)
-
-        try:
-            imagefile = self.imagefile
-        except AttributeError:
-            imagefile = self.file
-
+        imagefile = getattr(self, 'imagefile', self.file)
         qdpfile = psf_savepath + '/psf.qdp'
-
-        if os.path.exists(qdpfile):
-            os.remove(qdpfile)
-
         modfile = psf_savepath + '/psf.mod'
-
-        if os.path.exists(modfile):
-            os.remove(modfile)
+        for path in (qdpfile, modfile):
+            if os.path.exists(path):
+                os.remove(path)
 
         commands = [
             f'read {imagefile}',
@@ -1282,109 +1472,37 @@ class Image:
             'exit',
         ]
 
-        work_path = os.getcwd()
-        os.chdir(docs_path + '/psf_model')
-        stdout, stderr = self._run_ximage(commands)
-        if os.path.exists(docs_path + '/psf_model/psf.qdp'):
-            os.remove(docs_path + '/psf_model/psf.qdp')
-        os.chdir(work_path)
+        model_src = os.path.join(self._PSF_MODEL_DIR, self.psf_modelfile)
+        if not os.path.isfile(model_src):
+            raise FileNotFoundError(f'PSF model file not found: {model_src}')
+
+        with tempfile.TemporaryDirectory(prefix='heapy_psf_') as tmpdir:
+            shutil.copy2(model_src, os.path.join(tmpdir, self.psf_modelfile))
+            stem = os.path.splitext(self.psf_modelfile)[0]
+            dat_src = os.path.join(self._PSF_MODEL_DIR, f'{stem}.dat')
+            if os.path.isfile(dat_src):
+                shutil.copy2(dat_src, os.path.join(tmpdir, f'{stem}.dat'))
+            stdout, stderr = self._run_ximage(commands, cwd=tmpdir)
 
         if std:
             print(stdout)
             print(stderr)
 
-        with open(qdpfile) as f:
-            qdp_lines = f.readlines()
+        if not (os.path.exists(qdpfile) and os.path.exists(modfile)):
+            detail = (stderr or stdout).strip()
+            raise RuntimeError(f'ximage did not produce PSF output files: {detail}')
 
-        qdp_data_lines = [
-            line
-            for line in qdp_lines
-            if line.strip()
-            and not line.strip().startswith('!')
-            and not line.strip().startswith('@')
-            and not line.strip().upper().startswith('READ')
-        ]
-        qdp_data = np.loadtxt(qdp_data_lines)
+        with open(qdpfile) as fh:
+            qdp_data = self._parse_qdp_data(fh.readlines())
 
-        with open(modfile) as f:
-            mod_lines = f.readlines()
+        with open(modfile) as fh:
+            mod_param = float(fh.readlines()[1].split()[0])
 
-        mod_param = float(mod_lines[1].split()[0])
+        finite_radii = qdp_data[:, 0][np.isfinite(qdp_data[:, 0]) & (qdp_data[:, 0] > 0)]
+        radius_arr = np.logspace(np.log10(finite_radii[0]), np.log10(finite_radii[-1]), 100)
+        psf_arr = self._eval_psf_model(radius_arr, mod_param)
 
-        radius_arr = np.logspace(np.log10(qdp_data[0, 0]), np.log10(qdp_data[-1, 0]), 100)
-        psf_arr = self._psf_model(radius_arr, mod_param)
-
-        fig = make_subplots(
-            rows=2,
-            cols=1,
-            row_heights=[0.5, 0.5],
-            shared_xaxes=True,
-            horizontal_spacing=0,
-            vertical_spacing=0.05,
-        )
-
-        eef = go.Scatter(
-            x=qdp_data[:, 0],
-            y=qdp_data[:, 4],
-            mode='markers',
-            name='Encircled energy fraction',
-            showlegend=True,
-            error_x=dict(type='data', array=qdp_data[:, 1], thickness=1.5, width=0),
-            error_y=dict(type='data', array=qdp_data[:, 5], thickness=1.5, width=0),
-            marker=dict(symbol='circle', size=3),
-        )
-        eef_nominal_model = go.Scatter(
-            x=np.append(qdp_data[:, 0] - qdp_data[:, 1], qdp_data[-1, 0] + qdp_data[-1, 1]),
-            y=np.append(qdp_data[:, 6], qdp_data[-1, 6]),
-            mode='lines',
-            name='EEF nominal model',
-            line_shape='hv',
-            showlegend=True,
-        )
-        psf = go.Scatter(
-            x=qdp_data[:, 0],
-            y=qdp_data[:, 7],
-            mode='markers',
-            name='Point spread function',
-            showlegend=True,
-            error_x=dict(type='data', array=qdp_data[:, 1], thickness=1.5, width=0),
-            error_y=dict(type='data', array=qdp_data[:, 8], thickness=1.5, width=0),
-            marker=dict(symbol='circle', size=3),
-        )
-        psf_nominal_model = go.Scatter(
-            x=np.append(qdp_data[:, 0] - qdp_data[:, 1], qdp_data[-1, 0] + qdp_data[-1, 1]),
-            y=np.append(qdp_data[:, 9], qdp_data[-1, 9]),
-            mode='lines',
-            name='PSF nominal model',
-            line_shape='hv',
-            showlegend=True,
-        )
-        psf_best_model = go.Scatter(
-            x=radius_arr,
-            y=psf_arr,
-            name='PSF best model',
-            showlegend=True,
-            mode='lines',
-            line=dict(width=2),
-        )
-
-        fig.add_trace(eef, row=1, col=1)
-        fig.add_trace(eef_nominal_model, row=1, col=1)
-        fig.add_trace(psf, row=2, col=1)
-        fig.add_trace(psf_nominal_model, row=2, col=1)
-        fig.add_trace(psf_best_model, row=2, col=1)
-
-        fig.update_xaxes(title_text='', row=1, col=1, type='log')
-        fig.update_xaxes(title_text='Radius (arcsec)', row=2, col=1, type='log')
-        fig.update_yaxes(title_text='Encircled energy fraction', row=1, col=1, type='log')
-        fig.update_yaxes(title_text='PSF (ct/sq.arcsec/s)', row=2, col=1, type='log')
-        fig.update_layout(template='plotly_white', height=700, width=700)
-        fig.update_layout(legend=dict(x=1, y=1, xanchor='right', yanchor='bottom'))
-
-        if show:
-            fig.show()
-        fig.write_html(psf_savepath + '/psf.html', include_plotlyjs='cdn')
-        # fig.write_image(psf_savepath + '/psf.pdf')
+        self._plot_psf_pileup(qdp_data, radius_arr, psf_arr, psf_savepath, show)
 
     @property
     def spec_slices(self):
@@ -1399,21 +1517,18 @@ class Image:
             return [self.time_filter]
 
     @spec_slices.setter
-    def spec_slices(self, new_spec_slice):
+    def spec_slices(self, new_spec_slices):
 
-        if isinstance(new_spec_slice, list):
-            if isinstance(new_spec_slice[0], list):
-                self._spec_slices = new_spec_slice
-            else:
-                raise ValueError('not expected spec_slices type')
-        else:
-            raise ValueError('not expected spec_slices type')
+        lslices, rslices = validate_spec_slices(new_spec_slices)
+        self._spec_slices = [
+            [float(left), float(right)] for left, right in zip(lslices, rslices, strict=True)
+        ]
 
     def extract_spectrum(self, savepath='./spectrum', std=False):
         """Extract source and background spectra for each spectral slice.
 
         Calls xselect for each slice in ``spec_slices`` to produce
-        time-filtered ``.src`` and ``.bkg`` spectrum files.  Also writes
+        time-filtered ``.src`` and ``.bkg`` spectrum files. Also writes
         ``timezero.json`` and ``spec_slices.json`` for downstream
         reference.
 
@@ -1427,36 +1542,29 @@ class Image:
         if not os.path.exists(savepath):
             os.makedirs(savepath)
 
+        lslices, rslices = validate_spec_slices(self.spec_slices)
+        slices = [[float(left), float(right)] for left, right in zip(lslices, rslices, strict=True)]
+        stems = format_slice_names(lslices, rslices)
+
         json_dump(self.timezero, savepath + '/timezero.json')
+        json_dump(slices, savepath + '/spec_slices.json')
 
-        json_dump(self.spec_slices, savepath + '/spec_slices.json')
-
-        lslices = np.array(self.spec_slices)[:, 0]
-        rslices = np.array(self.spec_slices)[:, 1]
-
-        for left, right in zip(lslices, rslices, strict=False):
+        for left, right, file_name in zip(lslices, rslices, stems, strict=True):
             scc_start = self.timezero + left
             scc_stop = self.timezero + right
-
-            new_left = f'{left:+.2f}'.replace('-', 'm').replace('.', 'd').replace('+', 'p')
-            new_right = f'{right:+.2f}'.replace('-', 'm').replace('.', 'd').replace('+', 'p')
-
-            file_name = '_'.join([new_left, new_right])
 
             src_specfile = savepath + f'/{file_name}.src'
             bkg_specfile = savepath + f'/{file_name}.bkg'
 
-            if os.path.exists(src_specfile):
-                os.remove(src_specfile)
-
-            if os.path.exists(bkg_specfile):
-                os.remove(bkg_specfile)
+            for spec_path in (src_specfile, bkg_specfile):
+                if os.path.exists(spec_path):
+                    os.remove(spec_path)
 
             commands = [
                 'xsel',
                 'read events',
                 os.path.dirname(self.file),
-                self.file.split('/')[-1],
+                os.path.basename(self.file),
                 'yes',
                 'filter time scc',
                 f'{scc_start}, {scc_stop}',
@@ -1476,15 +1584,25 @@ class Image:
                 print(stdout)
                 print(stderr)
 
+            if not (os.path.exists(src_specfile) and os.path.exists(bkg_specfile)):
+                detail = (stderr or stdout).strip()
+                raise RuntimeError(
+                    f'xselect did not create spectra for slice [{left}, {right}]: {detail}'
+                )
+
 
 class epImage(Image):
     """Read and process Einstein Probe (EP) WXT or FXT event FITS files.
 
     Extends ``Image`` with EP-specific time-system conversions, an ARM
     region for background exclusion in WXT data, and PSF pile-up
-    diagnostics using the FXT King+Gaussian PSF model.  RMF/ARF response
+    diagnostics using the FXT King+Gaussian PSF model. RMF/ARF response
     files are copied directly from the calibration database.
     """
+
+    # King+Gaussian PSF parameters (rc [arcsec], beta, sigma [arcsec], weight)
+    _PSF_PARAMS = (5.1964, 1.5792, 8.7997, 0.0844)
+    _DEFAULT_PSF_FITRADIUS = 30
 
     def __init__(
         self, file, regfile, bkregfile, armregfile=None, arm=False, rmffile=None, arffile=None
@@ -1505,6 +1623,8 @@ class epImage(Image):
                 ``None``.
         """
 
+        validate_required_paths(file=file, regfile=regfile, bkregfile=bkregfile)
+
         self._file = file
         self._regfile = regfile
         self._bkregfile = bkregfile
@@ -1515,7 +1635,7 @@ class epImage(Image):
 
         self.prefix = ''
 
-        self._ini_xselect()
+        self._init_xselect()
 
     @classmethod
     def from_wxtobs(cls, obsid, srcid, datapath=None):
@@ -1570,30 +1690,22 @@ class epImage(Image):
     def armregfile(self):
         """Return the absolute path to the ARM exclusion region file, or ``None``."""
 
-        if self._armregfile is None:
-            return None
-        else:
-            return os.path.abspath(self._armregfile)
+        return None if self._armregfile is None else os.path.abspath(self._armregfile)
 
     @armregfile.setter
     def armregfile(self, new_armregfile):
 
-        self._armregfile = new_armregfile
-
-        self._ini_xselect()
+        self._update_region_attr('_armregfile', new_armregfile)
 
     @property
     def arm(self):
-        """Return ``True`` if the ARM region is included in the background."""
 
         return self._arm
 
     @arm.setter
     def arm(self, new_arm):
 
-        self._arm = new_arm
-
-        self._ini_xselect()
+        self._update_region_attr('_arm', new_arm)
 
     @property
     def bkregfile(self):
@@ -1601,17 +1713,19 @@ class epImage(Image):
 
         if self.arm and self.armregfile:
             return f'"{os.path.abspath(self._bkregfile)} {self.armregfile}"'
-        else:
-            return f'{os.path.abspath(self._bkregfile)}'
+        return f'{os.path.abspath(self._bkregfile)}'
+
+    @bkregfile.setter
+    def bkregfile(self, new_bkregfile):
+
+        validate_required_paths(bkregfile=new_bkregfile)
+        self._update_region_attr('_bkregfile', new_bkregfile)
 
     @property
     def rmffile(self):
         """Return the absolute path to the RMF file, or ``None`` if not set."""
 
-        if self._rmffile is None:
-            return None
-        else:
-            return os.path.abspath(self._rmffile)
+        return None if self._rmffile is None else os.path.abspath(self._rmffile)
 
     @rmffile.setter
     def rmffile(self, new_rmffile):
@@ -1622,10 +1736,7 @@ class epImage(Image):
     def arffile(self):
         """Return the absolute path to the ARF file, or ``None`` if not set."""
 
-        if self._arffile is None:
-            return None
-        else:
-            return os.path.abspath(self._arffile)
+        return None if self._arffile is None else os.path.abspath(self._arffile)
 
     @arffile.setter
     def arffile(self, new_arffile):
@@ -1643,47 +1754,11 @@ class epImage(Image):
 
         return ep_utc_to_met(utc)
 
-    @staticmethod
-    def _psf_model(r, p):
-
-        rc = 5.1964
-        beta = 1.5792
-        sigma = 8.7997
-        w = 0.0844
-
-        king_part = (1 + (r / rc) ** 2) ** (-beta)
-        gauss_part = np.exp(-(r**2) / (2 * sigma**2))
-
-        psf = p * (king_part + w * gauss_part)
-        return psf
-
     @property
     def psf_modelfile(self):
         """Return the ximage PSF model filename for EP FXT (``'fxt_psf.cod'``)."""
 
         return 'fxt_psf.cod'
-
-    @property
-    def psf_fitradius(self):
-        """Return the PSF fit outer radius in arcseconds (default 30)."""
-
-        try:
-            _ = self._psf_fitradius
-        except AttributeError:
-            return 30
-        else:
-            if self._psf_fitradius is not None:
-                return self._psf_fitradius
-            else:
-                return 30
-
-    @psf_fitradius.setter
-    def psf_fitradius(self, new_psf_fitradius):
-
-        if isinstance(new_psf_fitradius, (int, type(None))):
-            self._psf_fitradius = new_psf_fitradius
-        else:
-            raise ValueError('psf_fitradius is extected to be int or None')
 
     def extract_response(self, savepath='./spectrum'):
         """Copy the RMF and ARF files to the spectrum output directory.
@@ -1692,23 +1767,21 @@ class epImage(Image):
             savepath: Directory where ``ep.rmf`` and ``ep.arf`` are written.
 
         Raises:
-            AssertionError: If ``rmffile`` has not been set.
-            AssertionError: If ``arffile`` has not been set.
+            ValueError: If ``rmffile`` or ``arffile`` has not been set.
         """
 
-        assert self.rmffile is not None, 'rmffile is not set, cannot extract response'
-        assert self.arffile is not None, 'arffile is not set, cannot extract response'
+        if self.rmffile is None:
+            raise ValueError('rmffile is not set, cannot extract response')
+        if self.arffile is None:
+            raise ValueError('arffile is not set, cannot extract response')
 
         savepath = os.path.abspath(savepath)
 
         if not os.path.exists(savepath):
             os.makedirs(savepath)
 
-        rsp_rmffile = savepath + '/ep.rmf'
-        rsp_arffile = savepath + '/ep.arf'
-
-        copy_file(self.rmffile, rsp_rmffile)
-        copy_file(self.arffile, rsp_arffile)
+        copy_file(self.rmffile, savepath + '/ep.rmf')
+        copy_file(self.arffile, savepath + '/ep.arf')
 
 
 class swiftImage(Image):
@@ -1720,6 +1793,12 @@ class swiftImage(Image):
     look-up via ``quzcif``.
     """
 
+    _ALLOWED_MODES = ('pc', 'wt')
+    _XRTVSUB_SWITCH_UTC = '2007-08-30T14:23:00'
+    # King+Gaussian PSF parameters (rc [arcsec], beta, sigma [arcsec], weight)
+    _PSF_PARAMS = (3.726, 1.305, 7.422, 0.0807)
+    _DEFAULT_PSF_FITRADIUS = 15
+
     def __init__(self, file, regfile, bkregfile, attfile, xhdfile, mode):
         """Initialize swiftImage and run xselect to separate source and background events.
 
@@ -1729,20 +1808,48 @@ class swiftImage(Image):
             bkregfile: Path to the background region file (DS9 format).
             attfile: Path to the Swift attitude file.
             xhdfile: Path to the Swift XRT housekeeping header file.
-            mode: Observation mode string (e.g. ``'pc'`` or ``'wt'``);
+            mode: Observation mode string (``'pc'`` or ``'wt'``);
                 used as a file-name prefix.
+
+        Raises:
+            ValueError: If any required file path is ``None`` or ``mode``
+                is not ``'pc'`` or ``'wt'``.
         """
+
+        validate_required_paths(
+            file=file,
+            regfile=regfile,
+            bkregfile=bkregfile,
+            attfile=attfile,
+            xhdfile=xhdfile,
+        )
+        if not isinstance(mode, str) or mode.lower() not in self._ALLOWED_MODES:
+            raise ValueError(f'mode must be one of {self._ALLOWED_MODES}, got {mode!r}')
 
         self._file = file
         self._regfile = regfile
         self._bkregfile = bkregfile
         self._attfile = attfile
         self._xhdfile = xhdfile
-        self._mode = mode
+        self._mode = mode.lower()
 
-        self.prefix = f'{mode}_'
+        self.prefix = f'{self._mode}_'
 
-        self._ini_xselect()
+        self._init_xselect()
+
+    def _clear_corr_products(self):
+
+        curve_savepath = os.path.dirname(self.file) + f'/{self.prefix}curve'
+        for name in ('src.corr', 'src_corr.lc', 'src_srawinstr.img'):
+            path = os.path.join(curve_savepath, name)
+            if os.path.exists(path):
+                os.remove(path)
+        clear_memoized_property(self)
+
+    def _init_xselect(self):
+
+        self._clear_corr_products()
+        super()._init_xselect()
 
     @classmethod
     def from_xrtobs(cls, obsid, mode, datapath=None):
@@ -1778,7 +1885,9 @@ class swiftImage(Image):
     @attfile.setter
     def attfile(self, new_attfile):
 
+        validate_required_paths(attfile=new_attfile)
         self._attfile = new_attfile
+        self._clear_corr_products()
 
     @property
     def xhdfile(self):
@@ -1789,11 +1898,12 @@ class swiftImage(Image):
     @xhdfile.setter
     def xhdfile(self, new_xhdfile):
 
+        validate_required_paths(xhdfile=new_xhdfile)
         self._xhdfile = new_xhdfile
+        self._clear_corr_products()
 
     @property
     def mode(self):
-        """Return the XRT observation mode string (e.g. ``'pc'`` or ``'wt'``)."""
 
         return self._mode
 
@@ -1801,11 +1911,8 @@ class swiftImage(Image):
     def utcf(self):
         """Return the UTCFINIT correction factor from the event file header."""
 
-        hdu = fits.open(self._file)
-        val = hdu['EVENTS'].header['UTCFINIT']
-        hdu.close()
-
-        return val
+        with fits.open(self.file) as hdu:
+            return float(hdu['EVENTS'].header['UTCFINIT'])
 
     @property
     def timezero_utc(self):
@@ -1818,55 +1925,20 @@ class swiftImage(Image):
 
         return swift_utc_to_met(utc, self.utcf)
 
-    @staticmethod
-    def _psf_model(r, p):
-
-        rc = 3.726
-        beta = 1.305
-        sigma = 7.422
-        w = 0.0807
-
-        king_part = (1 + (r / rc) ** 2) ** (-beta)
-        gauss_part = np.exp(-(r**2) / (2 * sigma**2))
-
-        psf = p * (king_part + w * gauss_part)
-        return psf
-
     @property
     def psf_modelfile(self):
         """Return the ximage PSF model filename for Swift/XRT (``'xrt_psf.cod'``)."""
 
         return 'xrt_psf.cod'
 
-    @property
-    def psf_fitradius(self):
-        """Return the PSF fit outer radius in arcseconds (default 15)."""
-
-        try:
-            _ = self._psf_fitradius
-        except AttributeError:
-            return 15
-        else:
-            if self._psf_fitradius is not None:
-                return self._psf_fitradius
-            else:
-                return 15
-
-    @psf_fitradius.setter
-    def psf_fitradius(self, new_psf_fitradius):
-
-        if isinstance(new_psf_fitradius, (int, type(None))):
-            self._psf_fitradius = new_psf_fitradius
-        else:
-            raise ValueError('psf_fitradius is extected to be int or None')
-
-    @cached_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self.lc_params)
     def lc_exps(self):
         """Return vignetting-corrected exposure per light curve bin in seconds.
 
         Runs ``xrtlccorr`` on first access to produce a correction factor
-        file and interpolates the 10-second cadence correction factors onto
-        the light curve bin centres.
+        file and aligns the 10-second cadence ``LCCORRFACT`` table onto the
+        light curve bin centres in absolute Swift MET using the forward-fill
+        interval convention ``[TIME[N], TIME[N+1])``.
         """
 
         curve_savepath = os.path.dirname(self.file) + f'/{self.prefix}curve'
@@ -1893,17 +1965,148 @@ class swiftImage(Image):
             stdout, stderr = self._run_commands(commands)
 
             if not os.path.exists(src_corrfile):
-                print(stdout)
-                print(stderr)
+                detail = (stderr or stdout).strip()
+                raise RuntimeError(f'xrtlccorr did not create {src_corrfile}: {detail}')
 
-        hdu = fits.open(src_corrfile)
-        time_10s = np.array(hdu['LCCORRFACT'].data['TIME'], dtype=float)
-        factor_10s = np.array(hdu['LCCORRFACT'].data['CORRFACT'], dtype=float)
+        with fits.open(src_corrfile) as hdu:
+            corr_hdu = hdu['LCCORRFACT']
+            corr_tzero = float(corr_hdu.header.get('TIMEZERO', 0.0))
+            time_10s = np.asarray(corr_hdu.data['TIME'], dtype=float) + corr_tzero
+            factor_10s = np.asarray(corr_hdu.data['CORRFACT'], dtype=float)
 
-        diff = np.abs(self.lc_time[:, None] - time_10s[None, :])
-        self.lc_factor = factor_10s[np.argmin(diff, axis=1)]
+        if time_10s.size == 0:
+            raise ValueError(f'empty LCCORRFACT table in {src_corrfile}')
 
-        return self.lc_binsize / self.lc_factor
+        order = np.argsort(time_10s)
+        time_10s = time_10s[order]
+        factor_10s = factor_10s[order]
+
+        lc_met = self.lc_time + self.timezero
+        idx = np.searchsorted(time_10s, lc_met, side='right') - 1
+        idx = np.clip(idx, 0, len(factor_10s) - 1)
+        self.lc_factor = factor_10s[idx]
+
+        if not (np.all(np.isfinite(self.lc_factor)) and np.all(self.lc_factor > 0)):
+            raise ValueError('non-positive or non-finite CORRFACT values in LCCORRFACT')
+
+        bin_widths = np.asarray(self.lc_bin_list[:, 1] - self.lc_bin_list[:, 0], dtype=float)
+
+        return bin_widths / self.lc_factor
+
+    def _resolve_xrtvsub(self, date_time):
+        """Resolve Swift/XRT substrate voltage (0 or 6) from FITS header or epoch."""
+
+        with fits.open(self.file) as hdu:
+            vsub = hdu['EVENTS'].header.get('XRTVSUB', hdu[0].header.get('XRTVSUB', None))
+
+        if vsub is not None:
+            return int(vsub)
+
+        return 0 if date_time < self._XRTVSUB_SWITCH_UTC else 6
+
+    def _extract_slice_events(self, scc_start, scc_stop, evtfile, std):
+        """Extract a time-filtered event file for one spectral slice via xselect."""
+
+        if os.path.exists(evtfile):
+            os.remove(evtfile)
+
+        commands = [
+            'xsel',
+            'read event',
+            os.path.dirname(self.file),
+            os.path.basename(self.file),
+            'yes',
+            'filter time scc',
+            f'{scc_start}, {scc_stop}',
+            'x',
+            'extract event copyall=yes',
+            f'save event {evtfile}',
+            'no',
+        ]
+        stdout, stderr = self._run_xselect(commands)
+        if std:
+            print(stdout)
+            print(stderr)
+        if not os.path.exists(evtfile):
+            detail = (stderr or stdout).strip()
+            raise RuntimeError(f'xselect did not create {evtfile}: {detail}')
+
+    def _build_slice_arf(self, evtfile, exposure_savepath, file_name, savepath, std):
+        """Build an exposure map via ``xrtexpomap`` and ARF via ``xrtmkarf``."""
+
+        expfile = exposure_savepath + f'/{file_name}_ex.img'
+        exp_commands = [
+            'xrtexpomap',
+            'clobber=yes',
+            f'infile={evtfile}',
+            f'attfile={self.attfile}',
+            f'hdfile={self.xhdfile}',
+            f'outdir={exposure_savepath}/',
+            f'stemout={file_name}',
+        ]
+        stdout, stderr = self._run_commands(exp_commands)
+        if std:
+            print(stdout)
+            print(stderr)
+        if not os.path.exists(expfile):
+            detail = (stderr or stdout).strip()
+            raise RuntimeError(f'xrtexpomap did not create {expfile}: {detail}')
+
+        src_specfile = savepath + f'/{file_name}.src'
+        rsp_arffile = savepath + f'/{file_name}.arf'
+        arf_commands = [
+            'xrtmkarf',
+            'clobber=yes',
+            f'expofile={expfile}',
+            f'phafile={src_specfile}',
+            'psfflag=yes',
+            f'outfile={rsp_arffile}',
+            'srcx=-1',
+            'srcy=-1',
+        ]
+        stdout, stderr = self._run_commands(arf_commands)
+        if std:
+            print(stdout)
+            print(stderr)
+        if not os.path.exists(rsp_arffile):
+            detail = (stderr or stdout).strip()
+            raise RuntimeError(f'xrtmkarf did not create {rsp_arffile}: {detail}')
+
+    def _fetch_slice_rmf(self, mid_met, rsp_rmffile, std):
+        """Look up the matching XRT RMF via ``quzcif`` and copy it to ``rsp_rmffile``."""
+
+        date_time = swift_met_to_utc(mid_met, self.utcf)
+        date, time = date_time.split('T')
+        xrtvsub = self._resolve_xrtvsub(date_time)
+
+        if self.mode == 'pc':
+            expr = f'datamode.eq.photon.and.grade.eq.G0:12.and.XRTVSUB.eq.{xrtvsub}'
+        else:
+            expr = f'datamode.eq.windowed.and.grade.eq.G0:2.and.XRTVSUB.eq.{xrtvsub}'
+
+        commands = [
+            'quzcif',
+            'mission=SWIFT',
+            'instrument=XRT',
+            'detector=-',
+            'filter=-',
+            'codename=matrix',
+            f'date={date}',
+            f'time={time}',
+            f'expr={expr}',
+        ]
+        stdout, stderr = self._run_commands(commands)
+        if std:
+            print(stdout)
+            print(stderr)
+
+        tokens = stdout.split()
+        rmf_src = tokens[0] if tokens else ''
+        if not rmf_src or not os.path.isfile(rmf_src):
+            detail = (stderr or stdout).strip()
+            raise RuntimeError(f'quzcif did not return a valid RMF file path: {detail}')
+
+        copy_file(rmf_src, rsp_rmffile)
 
     def extract_response(self, savepath='./spectrum', std=False):
         """Generate per-slice ARF and RMF response files for Swift/XRT.
@@ -1911,12 +2114,16 @@ class swiftImage(Image):
         For each spectral slice, extracts a time-filtered event file,
         computes an exposure map, generates an ARF with ``xrtmkarf``, and
         queries the calibration database (``quzcif``) for the appropriate
-        RMF.
+        PC- or WT-mode RMF.
 
         Args:
             savepath: Directory where response files are written.
             std: If ``True``, print command-line stdout and stderr for
                 debugging.
+
+        Raises:
+            RuntimeError: If any HEASOFT tool fails to produce its expected
+                output file or ``quzcif`` does not return a valid RMF path.
         """
 
         savepath = os.path.abspath(savepath)
@@ -1924,111 +2131,20 @@ class swiftImage(Image):
         if not os.path.exists(savepath):
             os.makedirs(savepath)
 
-        lslices = np.array(self.spec_slices)[:, 0]
-        rslices = np.array(self.spec_slices)[:, 1]
+        lslices, rslices = validate_spec_slices(self.spec_slices)
+        slice_names = format_slice_names(lslices, rslices)
 
-        for left, right in zip(lslices, rslices, strict=False):
+        if any(not os.path.exists(savepath + f'/{name}.src') for name in slice_names):
+            self.extract_spectrum(savepath=savepath, std=std)
+
+        exposure_savepath = savepath + '/exposure'
+        os.makedirs(exposure_savepath, exist_ok=True)
+
+        for left, right, file_name in zip(lslices, rslices, slice_names, strict=True):
             scc_start = self.timezero + left
             scc_stop = self.timezero + right
-
-            new_left = f'{left:+.2f}'.replace('-', 'm').replace('.', 'd').replace('+', 'p')
-            new_right = f'{right:+.2f}'.replace('-', 'm').replace('.', 'd').replace('+', 'p')
-
-            file_name = '_'.join([new_left, new_right])
-
-            exposure_savepath = savepath + '/exposure'
-
-            if not os.path.exists(exposure_savepath):
-                os.makedirs(exposure_savepath)
-
             evtfile = exposure_savepath + f'/{file_name}.evt'
 
-            if os.path.exists(evtfile):
-                os.remove(evtfile)
-
-            commands = [
-                'xsel',
-                'read event',
-                os.path.dirname(self.file),
-                self.file.split('/')[-1],
-                'yes',
-                'filter time scc',
-                f'{scc_start}, {scc_stop}',
-                'x',
-                'extract event copyall=yes',
-                f'save event {evtfile}',
-                'no',
-            ]
-
-            stdout, stderr = self._run_xselect(commands)
-
-            if std:
-                print(stdout)
-                print(stderr)
-
-            expfile = exposure_savepath + f'/{file_name}_ex.img'
-
-            commands = [
-                'xrtexpomap',
-                'clobber=yes',
-                f'infile={evtfile}',
-                f'attfile={self.attfile}',
-                f'hdfile={self.xhdfile}',
-                f'outdir={exposure_savepath}/',
-                f'stemout={file_name}',
-            ]
-
-            stdout, stderr = self._run_commands(commands)
-
-            if std:
-                print(stdout)
-                print(stderr)
-
-            src_specfile = savepath + f'/{file_name}.src'
-
-            if not os.path.exists(src_specfile):
-                self.extract_spectrum(savepath=savepath, std=std)
-
-            rsp_arffile = savepath + f'/{file_name}.arf'
-
-            commands = [
-                'xrtmkarf',
-                'clobber=yes',
-                f'expofile={expfile}',
-                f'phafile={src_specfile}',
-                'psfflag=yes',
-                f'outfile={rsp_arffile}',
-                'srcx=-1',
-                'srcy=-1',
-            ]
-
-            stdout, stderr = self._run_commands(commands)
-
-            if std:
-                print(stdout)
-                print(stderr)
-
-            rsp_rmffile = savepath + f'/{file_name}.rmf'
-            date_time = swift_met_to_utc((scc_start + scc_stop) / 2, self.utcf)
-            date = date_time.split('T')[0]
-            time = date_time.split('T')[1]
-
-            commands = [
-                'quzcif',
-                'mission=SWIFT',
-                'instrument=XRT',
-                'detector=-',
-                'filter=-',
-                'codename=matrix',
-                f'date={date}',
-                f'time={time}',
-                'expr=datamode.eq.windowed.and.grade.eq.G0:2.and.XRTVSUB.eq.6',
-            ]
-
-            stdout, stderr = self._run_commands(commands)
-
-            copy_file(stdout.split()[0], rsp_rmffile)
-
-            if std:
-                print(stdout)
-                print(stderr)
+            self._extract_slice_events(scc_start, scc_stop, evtfile, std)
+            self._build_slice_arf(evtfile, exposure_savepath, file_name, savepath, std)
+            self._fetch_slice_rmf((scc_start + scc_stop) / 2.0, savepath + f'/{file_name}.rmf', std)

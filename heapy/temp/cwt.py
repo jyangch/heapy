@@ -17,10 +17,11 @@ import os
 import numpy as np
 
 from ..auto.signal import ggSignal, pgSignal, ppSignal
-from ..util.tools import format_message, json_dump, plt_rc_context
-from .temp_utils import (
+from ..util.tools import format_message, json_dump, plt_rc_context, validate_scalar
+from .temp_util import (
     CwtPlotter,
-    calculate_cwt_spectrum,
+    calculate_cwt_spectrum_batch,
+    ensure_pg_background,
     estimate_cwt_tmv,
     generate_mc_sample,
     resolve_analysis_window,
@@ -72,7 +73,7 @@ class CWT:
             time: Optional bin-center times.
         """
 
-        self.cts = np.asarray(cts, dtype=float)
+        self.cts = np.array(cts, dtype=float, copy=True)
 
         if self.cts.ndim != 1:
             raise ValueError('cts must be one-dimensional')
@@ -200,33 +201,34 @@ class CWT:
         Args:
             twin: Optional ``[t1, t2]`` analysis window. ``None`` uses the
                 full light curve.
-            confidence: Null-envelope central containment probability.
+            confidence: Null-envelope central containment probability in
+                ``(0, 1)``.
             min_consecutive: Adjacent scales above the upper envelope
-                required for a detection.
+                required for a detection (positive integer).
             **kwargs: Forwarded to
-                :func:`~heapy.temp.temp_utils.calculate_cwt_spectrum`.
+                :func:`~heapy.temp.temp_util.calculate_cwt_spectrum_batch`
+                (e.g. ``mother``, ``param``, ``s0``, ``dj``,
+                ``max_time_scale`` -- which truncates the wavelet scale
+                ``s`` with ``period = scale * flambda`` -- ``correct_scale``,
+                ``require_power_of_two``).
 
         Returns:
             The result dict (also stored on ``self.tmv_res``).
         """
+
+        confidence = validate_scalar('confidence', confidence, float, gt=0.0, lt=1.0)
+        min_consecutive = validate_scalar('min_consecutive', min_consecutive, int, ge=1)
 
         analysis_index, analysis_window = resolve_analysis_window(self.time, twin)
 
         self.generate_mc_simulation(1000)
         mc_ncts = self.mc_ncts[:, analysis_index]
 
-        spectrum = None
-        null_spectrum_power = []
-        for i, ncts_i in enumerate(mc_ncts):
-            spectrum_i = calculate_cwt_spectrum(ncts_i, self.dt, **kwargs)
-            if i == 0:
-                spectrum = spectrum_i
-            else:
-                null_spectrum_power.append(np.asarray(spectrum_i['spectrum_power'], dtype=float))
+        spectrum, null_spectrum_power = calculate_cwt_spectrum_batch(mc_ncts, self.dt, **kwargs)
 
         spectrum_res = {
-            key: val
-            for key, val in spectrum.items()
+            key: value
+            for key, value in spectrum.items()
             if key not in ('wave', 'power', 'fft', 'fftfreqs', 'freqs', 'coi')
         }
 
@@ -237,12 +239,6 @@ class CWT:
             f'{"cwt":<10}{self.type:<8}{len(period):<10d}{self.dt:<12.6g}',
         ]
         print(format_message(msg))
-
-        confidence = float(confidence)
-        if not 0 < confidence < 1:
-            raise ValueError('confidence must be between 0 and 1')
-
-        null_spectrum_power = np.asarray(null_spectrum_power, dtype=float)
 
         alpha = 0.5 * (1.0 - confidence) * 100.0
         bg_lower, bg_median, bg_upper = np.percentile(
@@ -313,6 +309,7 @@ class pgCWT(CWT):
 
         self._signal = pgSignal(ts, bins, exp=exp, ignore=ignore)
         self.tmv_res = None
+        self._fit_params = None
 
     @classmethod
     def frombin(cls, cts, bins, exp=None, ignore=None, random_seed=450001):
@@ -321,6 +318,7 @@ class pgCWT(CWT):
         inst = cls.__new__(cls)
         inst._signal = pgSignal.frombin(cts, bins, exp=exp, ignore=ignore, random_seed=random_seed)
         inst.tmv_res = None
+        inst._fit_params = None
 
         return inst
 
@@ -331,6 +329,7 @@ class pgCWT(CWT):
         inst = cls.__new__(cls)
         inst._signal = pgSignal.from_components(obj_list)
         inst.tmv_res = None
+        inst._fit_params = None
         inst.find_background()
 
         return inst
@@ -339,8 +338,9 @@ class pgCWT(CWT):
         """Run the wrapped pgSignal background fit and complete CWT state."""
 
         sig = self._signal
-        if sig.poly_res is None:
-            sig.loop(p0=p0, sigma=sigma, deg=deg)
+        self._fit_params = ensure_pg_background(
+            sig, getattr(self, '_fit_params', None), p0=p0, sigma=sigma, deg=deg
+        )
 
         CWT.__init__(
             self,
@@ -356,6 +356,7 @@ class pgCWT(CWT):
 
         if not hasattr(self, 'cts'):
             self.find_background()
+
         return super().calculate(**kwargs)
 
 

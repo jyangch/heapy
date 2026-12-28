@@ -7,13 +7,14 @@ original event list.
 
 Example:
     flt = Filter.from_fits('events.fits')
-    flt.eval("(base['ENERGY'] > 15) & (base['ENERGY'] < 150)")
-    flt.eval("base['TIME'] > 12345.0")
+    flt.eval('(ENERGY > 15) & (ENERGY < 150)')
+    flt.eval('TIME > 12345.0')
     filtered_table = flt.evt
 """
 
 from astropy import table
 from astropy.io import fits
+import numpy as np
 
 
 class Filter:
@@ -30,7 +31,7 @@ class Filter:
 
     Example:
         >>> flt = Filter.from_fits('sw00012345678bevshsp_uf.evt')
-        >>> flt.eval("base['ENERGY'] > 50")
+        >>> flt.eval('ENERGY > 50')
         >>> len(flt.evt)
         4231
     """
@@ -43,13 +44,13 @@ class Filter:
                 taken internally so the original is never modified.
 
         Raises:
-            AssertionError: If ``event`` is not an ``astropy.table.Table``.
+            TypeError: If ``event`` is not an ``astropy.table.Table``.
         """
 
-        msg = 'evt is not the type of astropy.table.Table'
-        assert isinstance(event, table.Table), msg
+        if not isinstance(event, table.Table):
+            raise TypeError('event must be an astropy.table.Table')
 
-        self._evt = event
+        self._evt = event.copy()
         self.evt = self._evt.copy()
 
         self.exprs = []
@@ -74,18 +75,16 @@ class Filter:
                 in the file.
         """
 
-        hdu = fits.open(file)
+        with fits.open(file) as hdu:
+            if idx is not None:
+                evt = hdu[idx]
+            else:
+                try:
+                    evt = hdu['EVENTS']
+                except KeyError:
+                    raise KeyError('EVENTS extension not found!') from None
 
-        if idx is not None:
-            evt = hdu[idx]
-        else:
-            try:
-                evt = hdu['EVENTS']
-            except KeyError:
-                raise KeyError('EVENTS extension not found!') from None
-
-        evt = table.Table.read(evt)
-        hdu.close()
+            evt = table.Table.read(evt)
 
         return cls(evt)
 
@@ -124,14 +123,14 @@ class Filter:
             tag: Column name to describe.  Prints table-level info when ``None``.
 
         Raises:
-            AssertionError: If ``tag`` is not a recognised column name.
+            ValueError: If ``tag`` is not a recognised column name.
         """
 
         if tag is None:
             print(self.evt.info)
         else:
-            msg = f'{tag} is not one of tags'
-            assert tag in self.tags, msg
+            if tag not in self.tags:
+                raise ValueError(f'{tag} is not one of tags')
 
             print(self.evt[tag].info)
 
@@ -140,24 +139,43 @@ class Filter:
     def eval(self, expr):
         """Evaluate a boolean expression and apply it as a row filter.
 
-        The expression is evaluated with Python's built-in ``eval`` using
-        ``base`` as the local namespace, so column arrays are referenced as
-        ``base['COLNAME']``.  The resulting boolean mask is applied to ``evt``
+        The expression is evaluated with builtins disabled using
+        :attr:`base` as the local namespace, so column arrays are
+        referenced directly by column name (e.g. ``ENERGY``, ``TIME``).
+        The resulting boolean mask is validated and applied to ``evt``
         in place, and ``expr`` is appended to ``exprs``.  Passing ``None``
         is a no-op.
 
         Args:
-            expr: Python expression string that evaluates to a boolean array
-                with the same length as the current ``evt``.  ``None`` is
-                silently ignored.
+            expr: Python expression string that evaluates to a 1-D boolean
+                array with the same length as the current ``evt``.  ``None``
+                is silently ignored.
+
+        Raises:
+            ValueError: If ``expr`` does not evaluate to a 1-D boolean mask
+                matching ``len(self.evt)``.
 
         Example:
-            >>> flt.eval("(base['ENERGY'] > 15) & (base['ENERGY'] < 150)")
+            >>> flt.eval('(ENERGY > 15) & (ENERGY < 150)')
         """
 
         if expr is not None:
-            flt = eval(expr, {}, self.base)
-            self.evt = self.evt[flt]
+            flt = eval(expr, {'__builtins__': {}}, self.base)
+            if np.ma.isMaskedArray(flt):
+                if np.asarray(flt.data).dtype != bool:
+                    raise ValueError(
+                        f'filter expression must evaluate to a 1-D boolean array of length '
+                        f'{len(self.evt)}, got dtype {flt.dtype}'
+                    )
+                mask = np.asarray(np.ma.filled(flt, False), dtype=bool)
+            else:
+                mask = np.asarray(flt)
+            if mask.dtype != bool or mask.ndim != 1 or mask.shape[0] != len(self.evt):
+                raise ValueError(
+                    f'filter expression must evaluate to a 1-D boolean array of length '
+                    f'{len(self.evt)}, got shape {mask.shape} with dtype {mask.dtype}'
+                )
+            self.evt = self.evt[mask]
 
             self.exprs.append(expr)
 

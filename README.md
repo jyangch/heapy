@@ -42,8 +42,9 @@ reduction and response generation.
   Poisson + supplied background (`ppSignal`), and Gaussian (`ggSignal`).
 - **OGIP spectra.** Generate source and background `PHA`/`PHA2` spectra,
   and — for Fermi/GBM — response matrices via `gbm_drm_gen`.
-- **Timing analysis.** Duration measurements (`T90`/`Txx`) and
-  spectral-lag estimation.
+- **Timing analysis.** Duration measurements (`T90`/`Txx`), spectral-lag
+  estimation (`Lag`), and minimum variability timescale via Haar wavelet
+  (`MVT`) and continuous wavelet transform (`CWT`) backends.
 - **Localization & geometry.** Detector geometry, sky maps, and source
   localization.
 

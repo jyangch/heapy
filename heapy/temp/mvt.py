@@ -2,7 +2,7 @@
 
 This module intentionally contains one MVT algorithm. The scientific
 core (``haar_denoise``, ``calculate_haar_power_spectrum``,
-``calculate_haar_mvt``) lives in :mod:`~heapy.temp.temp_utils` -- it is a
+``calculate_haar_mvt``) lives in :mod:`~heapy.temp.temp_util` -- it is a
 faithful Python-3 port of the updated public code at
 https://github.com/nrbutler/mvt, shared by Nat Butler for reproducing
 Golkhou & Butler (2014) and Golkhou, Butler & Littlejohns (2015); do not
@@ -55,9 +55,10 @@ import numpy as np
 
 from ..auto.signal import ggSignal, pgSignal, ppSignal
 from ..util.tools import format_message, json_dump, plt_rc_context
-from .temp_utils import (
+from .temp_util import (
     MvtPlotter,
     calculate_haar_mvt,
+    ensure_pg_background,
     resolve_analysis_window,
     resolve_time_grid,
 )
@@ -102,8 +103,8 @@ class MVT:
                 scalar.
         """
 
-        self.rate = np.asarray(rate, dtype='float64')
-        self.rate_err = np.asarray(rate_err, dtype='float64')
+        self.rate = np.array(rate, dtype='float64', copy=True)
+        self.rate_err = np.array(rate_err, dtype='float64', copy=True)
 
         if self.rate.ndim != 1 or self.rate_err.ndim != 1:
             raise ValueError('rate and rate_err must be one-dimensional')
@@ -210,7 +211,7 @@ class MVT:
             twin: Optional ``[t1, t2]`` analysis window. ``None`` uses the
                 full light curve.
             **kwargs: Forwarded to
-                :func:`~heapy.temp.temp_utils.calculate_haar_mvt`
+                :func:`~heapy.temp.temp_util.calculate_haar_mvt`
                 (``tau_bg_max``, ``nrepl``, ``bin_fac``, ``afactor``,
                 ``snr``, ``verbose``, ``weight``, ``file``).
 
@@ -236,11 +237,12 @@ class MVT:
             'diag': diag,
         }
 
+        tsnr = diag.get('tsnr', 0.0)
+        tbeta = diag.get('tbeta', 0.0)
         msg = [
             f'{"mvt (s)":<15}{"mvt_le (s)":<15}{"mvt_he (s)":<15}',
             f'{mvt:<15.6g}{mvt_err_lo:<15.6g}{mvt_err_hi:<15.6g}',
-            f'T_snr={diag["tsnr"]:.6g} s, T_beta={diag["tbeta"]:.6g} s, '
-            f'is_upper_limit={is_upper_limit}',
+            f'T_snr={tsnr:.6g} s, T_beta={tbeta:.6g} s, is_upper_limit={is_upper_limit}',
         ]
         print(format_message(msg))
 
@@ -250,7 +252,7 @@ class MVT:
         """Save the MVT result and a diagnostic plot to disk.
 
         Serialises ``self.mvt_res`` as a JSON file and writes a two-panel
-        PDF via :class:`~heapy.temp.temp_utils.MvtPlotter`: the light
+        PDF via :class:`~heapy.temp.temp_util.MvtPlotter`: the light
         curve with the MVT marked, and the Haar scaleogram reproducing
         ``nrbutler/mvt``'s ``haar_power_mod`` ``doplot`` figure (see the
         upstream ``test_haar_mod.png``).
@@ -302,6 +304,7 @@ class pgMVT(MVT):
 
         self._signal = pgSignal(ts, bins, exp=exp, ignore=ignore)
         self.mvt_res = None
+        self._fit_params = None
 
     @classmethod
     def frombin(cls, cts, bins, exp=None, ignore=None, random_seed=450001):
@@ -310,6 +313,7 @@ class pgMVT(MVT):
         inst = cls.__new__(cls)
         inst._signal = pgSignal.frombin(cts, bins, exp=exp, ignore=ignore, random_seed=random_seed)
         inst.mvt_res = None
+        inst._fit_params = None
 
         return inst
 
@@ -320,16 +324,18 @@ class pgMVT(MVT):
         inst = cls.__new__(cls)
         inst._signal = pgSignal.from_components(obj_list)
         inst.mvt_res = None
+        inst._fit_params = None
         inst.find_background()
 
         return inst
 
     def find_background(self, p0=0.05, sigma=3, deg=None):
-        """Run the wrapped pgSignal's background fit if not already done.
+        """Run the wrapped pgSignal's background fit if needed or params changed.
 
         Runs the polynomial background fit (via ``loop``) if the wrapped
-        signal has no net rate yet, then (re)initializes this instance's
-        own :class:`MVT` state from ``signal.net``/``signal.net_err``.
+        signal has no ``poly_res`` yet or if ``(p0, sigma, deg)`` changed,
+        then (re)initializes this instance's own :class:`MVT` state from
+        ``signal.net``/``signal.net_err``.
 
         Args:
             p0: Bayesian-blocks prior probability for a new change point.
@@ -340,18 +346,19 @@ class pgMVT(MVT):
         """
 
         sig = self._signal
-        if not hasattr(sig, 'net'):
-            sig.loop(p0=p0, sigma=sigma, deg=deg)
+        self._fit_params = ensure_pg_background(
+            sig, getattr(self, '_fit_params', None), p0=p0, sigma=sigma, deg=deg
+        )
 
         MVT.__init__(self, sig.net, sig.net_err, bins=sig.bins)
 
-    def calculate(self, **kw):
+    def calculate(self, **kwargs):
         """Run the background fit (if needed), then compute the Haar MVT; see ``MVT.calculate``."""
 
         if not hasattr(self, 'rate'):
             self.find_background()
 
-        return super().calculate(**kw)
+        return super().calculate(**kwargs)
 
 
 class ppMVT(MVT):

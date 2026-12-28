@@ -6,6 +6,7 @@ detector in the spacecraft body frame.
 """
 
 from enum import Enum
+from numbers import Integral
 
 
 class gbmDetector(Enum):
@@ -67,13 +68,17 @@ class gbmDetector(Enum):
             The matching ``gbmDetector`` member.
 
         Raises:
+            TypeError: If ``name`` is not a string.
             ValueError: If ``name`` does not correspond to any known detector.
         """
+
+        if not isinstance(name, str):
+            raise TypeError(f'detector name must be str, got {type(name).__name__}')
 
         if name.upper() in cls.__members__:
             return cls[name.upper()]
 
-        raise ValueError(f'Unknown detector name: {name}')
+        raise ValueError(f'unknown detector name: {name}')
 
     @classmethod
     def from_index(cls, index):
@@ -86,14 +91,25 @@ class gbmDetector(Enum):
             The matching ``gbmDetector`` member.
 
         Raises:
+            TypeError: If ``index`` is not an integer (booleans rejected).
             ValueError: If ``index`` does not correspond to any known detector.
         """
 
-        for d in cls:
-            if d.number == index:
-                return d
+        if isinstance(index, bool) or not isinstance(index, Integral):
+            raise TypeError(f'detector index must be int, got {type(index).__name__}')
 
-        raise ValueError(f'Unknown detector index: {index}')
+        index_val = int(index)
+        for det in cls:
+            if det.number == index_val:
+                return det
+
+        raise ValueError(f'unknown detector index: {index}')
+
+    @classmethod
+    def get_all_names(cls):
+        """Return all 14 detector short names in lowercase."""
+
+        return tuple(det.name.lower() for det in cls)
 
     @classmethod
     def get_nai(cls):
@@ -104,7 +120,7 @@ class gbmDetector(Enum):
             (N0 through NB, 12 detectors in total).
         """
 
-        return [d for d in cls if d.name[0] == 'N']
+        return [det for det in cls if det.name[0] == 'N']
 
     @classmethod
     def get_bgo(cls):
@@ -115,7 +131,7 @@ class gbmDetector(Enum):
             (B0 and B1, 2 detectors in total).
         """
 
-        return [d for d in cls if d.name[0] == 'B']
+        return [det for det in cls if det.name[0] == 'B']
 
     def __repr__(self):
 

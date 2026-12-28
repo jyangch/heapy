@@ -31,15 +31,12 @@ setup(
     python_requires='>=3.10',
     install_requires=[
         'numpy>=1.20.4',
-        'pandas>=1.4.2',
         'scipy>=1.8.0',
         'astropy>=5.2.2',
-        'matplotlib>=3.2.1',
+        'matplotlib>=3.5.0',
         'tqdm>=4.64.1',
         'plotly>=5.22.0',
-        'kaleido>=0.2.1',
         'pybaselines>=1.1.0',
-        'pycwt>=0.3.0a22',
         'scikit-learn>=1.0',
         'healpy>=1.16',
         'cartopy>=0.21',
@@ -48,8 +45,9 @@ setup(
     include_package_data=True,
     package_data={
         'heapy': [
-            'docs/*',
-            'docs/**/*',
+            'refs/mcilwain_l/*.npy',
+            'refs/psf_model/*.cod',
+            'refs/psf_model/*.dat',
         ]
     },
     project_urls={'Source Code': 'https://github.com/jyangch/heapy'},

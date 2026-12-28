@@ -7,6 +7,7 @@ spacecraft body frame and the GCRS sky frame using quaternion attitude data.
 """
 
 import contextlib
+import functools
 import os
 import warnings
 
@@ -16,6 +17,8 @@ from astropy.time import Time
 from astropy.utils import iers
 import numpy as np
 from scipy.spatial.transform import Rotation
+
+_WGS84_EARTH_RADIUS_KM = 6378.137
 
 
 def transform_earth_frame(coords, target_frame):
@@ -51,13 +54,14 @@ def transform_earth_frame(coords, target_frame):
         stacklevel=2,
     )
 
-    # Reuse the table already loaded during the failed attempt (cached IERS-A
+    # reuse the table already loaded during the failed attempt (cached IERS-A
     # when available, else bundled IERS-A) so the retry makes no extra download
-    # attempts and never replaces cached data with bundled data.
+    # attempts and never replaces cached data with bundled data
     with contextlib.ExitStack() as stack:
         if iers.earth_orientation_table._value is None and iers.IERS_Auto.iers_table is not None:
             stack.enter_context(iers.earth_orientation_table.set(iers.IERS_Auto.iers_table))
         stack.enter_context(iers.conf.set_temp('auto_max_age', None))
+
         return coords.transform_to(target_frame)
 
 
@@ -98,8 +102,7 @@ def gcrs_to_itrs(scpos, utc, utc_format='isot'):
         batch = True
     else:
         raise ValueError(
-            'Invalid input shapes: scpos should be (3,) or (N, 3), \
-            utc should be scalar or (N,)'
+            'Invalid input shapes: scpos should be (3,) or (N, 3), utc should be scalar or (N,)'
         )
 
     scpos_arr = np.atleast_2d(scpos_arr)
@@ -108,17 +111,17 @@ def gcrs_to_itrs(scpos, utc, utc_format='isot'):
     if scpos_arr.shape[0] != utc_arr.shape[0]:
         raise ValueError('The number of coordinate positions must match the number of times')
 
-    t = Time(utc_arr, format=utc_format, scale='utc')
+    obs_time = Time(utc_arr, format=utc_format, scale='utc')
     cart_gcrs = CartesianRepresentation(
         x=scpos_arr[:, 0], y=scpos_arr[:, 1], z=scpos_arr[:, 2], unit=u.m
     )
 
-    coords_gcrs = GCRS(cart_gcrs, obstime=t)
-    coords_itrs = transform_earth_frame(coords_gcrs, ITRS(obstime=t))
+    coords_gcrs = GCRS(cart_gcrs, obstime=obs_time)
+    coords_itrs = transform_earth_frame(coords_gcrs, ITRS(obstime=obs_time))
 
-    location = coords_itrs.earth_location
+    earth_loc = coords_itrs.earth_location
 
-    lla = np.column_stack((location.lat.deg, location.lon.deg, location.height.to(u.km).value))
+    lla = np.column_stack((earth_loc.lat.deg, earth_loc.lon.deg, earth_loc.height.to(u.km).value))
 
     return lla[0] if not batch else lla
 
@@ -141,7 +144,7 @@ def itrs_to_gcrs(lla, utc, utc_format='isot'):
             Defaults to ``'isot'``.
 
     Returns:
-        Spacecraft position(s) in metres. Single position returned as a
+        Spacecraft position(s) in kilometres. Single position returned as a
         shape-(3,) array ``[x, y, z]``; batch returned as a shape-(N, 3)
         array ``[[x1, y1, z1], ...]``.
 
@@ -160,8 +163,7 @@ def itrs_to_gcrs(lla, utc, utc_format='isot'):
         batch = True
     else:
         raise ValueError(
-            'Invalid input shapes: lla should be (3,) or (N, 3), \
-            utc should be scalar or (N,)'
+            'Invalid input shapes: lla should be (3,) or (N, 3), utc should be scalar or (N,)'
         )
 
     lla_arr = np.atleast_2d(lla_arr)
@@ -170,20 +172,20 @@ def itrs_to_gcrs(lla, utc, utc_format='isot'):
     if lla_arr.shape[0] != utc_arr.shape[0]:
         raise ValueError('The number of coordinate positions must match the number of times')
 
-    t = Time(utc_arr, format=utc_format, scale='utc')
+    obs_time = Time(utc_arr, format=utc_format, scale='utc')
 
-    loc = EarthLocation(
+    earth_loc = EarthLocation(
         lat=lla_arr[:, 0] * u.deg, lon=lla_arr[:, 1] * u.deg, height=lla_arr[:, 2] * u.km
     )
 
-    itrs_coords = loc.get_itrs(obstime=t)
-    gcrs_coords = transform_earth_frame(itrs_coords, GCRS(obstime=t))
+    coords_itrs = earth_loc.get_itrs(obstime=obs_time)
+    coords_gcrs = transform_earth_frame(coords_itrs, GCRS(obstime=obs_time))
 
     xyz = np.column_stack(
         (
-            gcrs_coords.cartesian.x.value,
-            gcrs_coords.cartesian.y.value,
-            gcrs_coords.cartesian.z.value,
+            coords_gcrs.cartesian.x.value,
+            coords_gcrs.cartesian.y.value,
+            coords_gcrs.cartesian.z.value,
         )
     )
 
@@ -207,12 +209,10 @@ def calc_earth_angular_radius(alt, alt_unit=u.km):
         shape of ``alt``.
     """
 
-    R_EARTH = 6378.137
+    alt_km = (alt * alt_unit).to(u.km).value
+    alt_km = np.maximum(alt_km, 0.0)
 
-    h = (alt * alt_unit).to(u.km).value
-    h = np.maximum(h, 0.0)
-
-    sin_theta = R_EARTH / (R_EARTH + h)
+    sin_theta = _WGS84_EARTH_RADIUS_KM / (_WGS84_EARTH_RADIUS_KM + alt_km)
     half_angle_rad = np.arcsin(np.clip(sin_theta, -1.0, 1.0))
 
     return np.rad2deg(half_angle_rad)
@@ -262,6 +262,22 @@ def get_geocenter_radec(scpos):
     return geo[0] if not batch else geo
 
 
+@functools.lru_cache(maxsize=1)
+def load_mcilwain_coeffs():
+    """Load and cache the McIlwain L-shell polynomial coefficient table."""
+
+    coeffs_file = os.path.join(
+        os.path.dirname(os.path.dirname(__file__)),
+        'refs',
+        'mcilwain_l',
+        'mcilwain_l_coeffs.npy',
+    )
+    coeffs = np.load(coeffs_file)
+    coeffs.setflags(write=False)
+
+    return coeffs
+
+
 def calc_mcilwain_l(latitude, longitude):
     """Estimate the McIlwain L-shell parameter from geodetic coordinates.
 
@@ -294,27 +310,28 @@ def calc_mcilwain_l(latitude, longitude):
         batch = True
     else:
         raise ValueError(
-            'Invalid input shapes: \
-            latitude and longitude should be scalars or 1D arrays of the same length'
+            'Invalid input shapes: '
+            'latitude and longitude should be scalars or 1D arrays of the same length'
         )
 
-    lat = np.atleast_1d(lat)
-    lon = np.atleast_1d(lon) % 360.0
+    lat = np.atleast_1d(lat).astype(float, copy=False)
+    lon = np.atleast_1d(lon).astype(float, copy=False)
+
+    if not (np.all(np.isfinite(lat)) and np.all(np.isfinite(lon))):
+        raise ValueError('Latitude and longitude must be finite')
 
     if np.any((lat < -30) | (lat > 30)):
         raise ValueError('Latitude out of range [-30, 30]')
 
+    # wrap to [0, 360) and guard IEEE-754 (-1e-17) % 360.0 == 360.0
+    lon = np.mod(lon, 360.0)
+    lon = np.where(lon >= 360.0, 0.0, lon)
+
     idx1 = (lon / 10.0).astype(int)
     idx2 = (idx1 + 1) % 36
-    f = (lon / 10.0) - idx1
+    lon_frac = (lon / 10.0) - idx1
 
-    coeffs_file = os.path.join(
-        os.path.dirname(os.path.dirname(__file__)),
-        'docs',
-        'McIlwainL_coeffs',
-        'McIlwainL_Coeffs.npy',
-    )
-    poly_coeffs = np.load(coeffs_file)
+    poly_coeffs = load_mcilwain_coeffs()
 
     c1 = poly_coeffs[idx1]
     c2 = poly_coeffs[idx2]
@@ -324,9 +341,40 @@ def calc_mcilwain_l(latitude, longitude):
     l_left = np.sum(c1 * lat_powers, axis=1)
     l_right = np.sum(c2 * lat_powers, axis=1)
 
-    mc_l = (1.0 - f) * l_left + f * l_right
+    mc_l = (1.0 - lon_frac) * l_left + lon_frac * l_right
 
     return mc_l.reshape(np.shape(latitude)) if batch else mc_l[0]
+
+
+def _rotate_frame_vectors(vec_arr, dcm):
+    """Rotate 3-D unit vectors by direction-cosine matrices under 1:N, N:1, or N:N broadcast."""
+
+    num_pos = vec_arr.shape[0]
+    num_quat = dcm.shape[0]
+
+    if num_pos == 1 and num_quat > 1:
+        return np.einsum('nij,j->ni', dcm, vec_arr[0])
+    if num_pos > 1 and num_quat == 1:
+        return np.einsum('ij,nj->ni', dcm[0], vec_arr)
+    if num_pos == num_quat:
+        return np.einsum('nij,nj->ni', dcm, vec_arr)
+
+    raise ValueError(
+        f'dimension mismatch: number of positions ({num_pos}) and quaternions ({num_quat}) '
+        'must be 1:N, N:1, or N:N'
+    )
+
+
+def _wrap_azimuth(angle_rad, deg):
+    """Wrap an azimuth/RA angle to [0, 2*pi) or [0, 360) guarding IEEE-754 boundary rounding."""
+
+    wrapped = angle_rad % (2.0 * np.pi)
+    wrapped = np.where(wrapped >= 2.0 * np.pi, 0.0, wrapped)
+    if deg:
+        wrapped = np.rad2deg(wrapped)
+        wrapped = np.where(wrapped >= 360.0, 0.0, wrapped)
+
+    return wrapped
 
 
 def spacecraft_to_radec(az, zen, quat, deg=True):
@@ -366,12 +414,13 @@ def spacecraft_to_radec(az, zen, quat, deg=True):
     quat_arr = np.asarray(quat)
 
     if az_arr.shape != zen_arr.shape:
-        raise ValueError('Azimuth and zenith arrays must have the same shape')
+        raise ValueError('azimuth and zenith arrays must have the same shape')
 
-    if (quat_arr.ndim == 1 and quat_arr.shape[0] != 4) or (
-        quat_arr.ndim == 2 and quat_arr.shape[1] != 4
+    if not (
+        (quat_arr.ndim == 1 and quat_arr.shape[0] == 4)
+        or (quat_arr.ndim == 2 and quat_arr.shape[1] == 4)
     ):
-        raise ValueError('Quaternion array must have shape (4,) or (N, 4)')
+        raise ValueError('quaternion array must have shape (4,) or (N, 4)')
 
     batch = not (az_arr.ndim == 0 and zen_arr.ndim == 0 and quat_arr.ndim == 1)
 
@@ -390,38 +439,14 @@ def spacecraft_to_radec(az, zen, quat, deg=True):
         [sin_zen * np.cos(az_rad), sin_zen * np.sin(az_rad), np.cos(zen_rad)]
     )
 
-    rot = Rotation.from_quat(quat_arr)
-    dcm = rot.as_matrix()
-
-    num_pos = pos_body.shape[0]
-    num_quat = dcm.shape[0]
-
-    if num_pos == 1 and num_quat > 1:
-        # modele 1: 1 position + N quaternions (track a single source over time)
-        # Matrix (N, 3, 3) multiplied by vector (1, 3) -> (N, 3)
-        cart_pos = np.einsum('nij,j->ni', dcm, pos_body[0])
-    elif num_pos > 1 and num_quat == 1:
-        # modele 2: N positions + 1 quaternion (same time multiple sources)
-        # Matrix (1, 3, 3) multiplied by vector (N, 3) -> (N, 3)
-        cart_pos = np.einsum('ij,nj->ni', dcm[0], pos_body)
-    elif num_pos == num_quat:
-        # modele 3: N positions + N quaternions (standard pipeline)
-        # Matrix (N, 3, 3) multiplied by vector (N, 3) -> (N, 3)
-        cart_pos = np.einsum('nij,nj->ni', dcm, pos_body)
-    else:
-        raise ValueError(
-            f'Dimension mismatch: Number of \
-            positions ({num_pos}) and quaternions ({num_quat}) must be 1:N, N:1, or N:N'
-        )
+    dcm = Rotation.from_quat(quat_arr).as_matrix()
+    cart_pos = _rotate_frame_vectors(pos_body, dcm)
 
     x, y, z = cart_pos[:, 0], cart_pos[:, 1], cart_pos[:, 2]
-    z = np.clip(z, -1.0, 1.0)
-
-    dec = np.arcsin(z)
-    ra = np.arctan2(y, x) % (2 * np.pi)
-
+    dec = np.arcsin(np.clip(z, -1.0, 1.0))
     if deg:
-        ra, dec = np.rad2deg(ra), np.rad2deg(dec)
+        dec = np.rad2deg(dec)
+    ra = _wrap_azimuth(np.arctan2(y, x), deg)
 
     if not batch:
         return ra[0], dec[0]
@@ -470,10 +495,11 @@ def radec_to_spacecraft(ra, dec, quat, deg=True):
     if ra_arr.shape != dec_arr.shape:
         raise ValueError('RA and Dec arrays must have the same shape')
 
-    if (quat_arr.ndim == 1 and quat_arr.shape[0] != 4) or (
-        quat_arr.ndim == 2 and quat_arr.shape[1] != 4
+    if not (
+        (quat_arr.ndim == 1 and quat_arr.shape[0] == 4)
+        or (quat_arr.ndim == 2 and quat_arr.shape[1] == 4)
     ):
-        raise ValueError('Quaternion array must have shape (4,) or (N, 4)')
+        raise ValueError('quaternion array must have shape (4,) or (N, 4)')
 
     batch = not (ra_arr.ndim == 0 and dec_arr.ndim == 0 and quat_arr.ndim == 1)
 
@@ -490,38 +516,14 @@ def radec_to_spacecraft(ra, dec, quat, deg=True):
     cos_dec = np.cos(dec_rad)
     pos_sky = np.column_stack([cos_dec * np.cos(ra_rad), cos_dec * np.sin(ra_rad), np.sin(dec_rad)])
 
-    rot = Rotation.from_quat(quat_arr)
-    dcm_inv = rot.inv().as_matrix()
-
-    num_pos = pos_sky.shape[0]
-    num_quat = dcm_inv.shape[0]
-
-    if num_pos == 1 and num_quat > 1:
-        # modele 1: 1 position + N quaternions (track a single source over time)
-        # Matrix (N, 3, 3) multiplied by vector (1, 3) -> (N, 3)
-        cart_pos_body = np.einsum('nij,j->ni', dcm_inv, pos_sky[0])
-    elif num_pos > 1 and num_quat == 1:
-        # modele 2: N positions + 1 quaternion (same time multiple sources)
-        # Matrix (1, 3, 3) multiplied by vector (N, 3) -> (N, 3)
-        cart_pos_body = np.einsum('ij,nj->ni', dcm_inv[0], pos_sky)
-    elif num_pos == num_quat:
-        # modele 3: N positions + N quaternions (standard pipeline)
-        # Matrix (N, 3, 3) multiplied by vector (N, 3) -> (N, 3)
-        cart_pos_body = np.einsum('nij,nj->ni', dcm_inv, pos_sky)
-    else:
-        raise ValueError(
-            f'Dimension mismatch: Number of \
-            positions ({num_pos}) and quaternions ({num_quat}) must be 1:N, N:1, or N:N'
-        )
+    dcm_inv = Rotation.from_quat(quat_arr).inv().as_matrix()
+    cart_pos_body = _rotate_frame_vectors(pos_sky, dcm_inv)
 
     x, y, z = cart_pos_body[:, 0], cart_pos_body[:, 1], cart_pos_body[:, 2]
-
     zen = np.arccos(np.clip(z, -1.0, 1.0))
-
-    az = np.arctan2(y, x) % (2 * np.pi)
-
     if deg:
-        az, zen = np.rad2deg(az), np.rad2deg(zen)
+        zen = np.rad2deg(zen)
+    az = _wrap_azimuth(np.arctan2(y, x), deg)
 
     if not batch:
         return az[0], zen[0]

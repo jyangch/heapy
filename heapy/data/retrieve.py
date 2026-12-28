@@ -12,15 +12,113 @@ Example:
     tte_file = rtv.rtv_res['tte']['n0']
 """
 
+from datetime import datetime, timedelta
 import gzip
 import os
+import re
 import shutil
+import tempfile
 import warnings
 
 from astropy.time import Time, TimeDelta
-import pandas as pd
+import numpy as np
 
+from ..util.tools import validate_scalar
 from .filefinder import FileFinder
+
+
+def _resolve_default_datapath(*subparts):
+    """Resolve the default local data directory under ``HEAPY_DATA_DIR`` or ``~/Data``."""
+
+    root = os.environ.get('HEAPY_DATA_DIR')
+    base = os.path.expanduser(root) if root else os.path.expanduser('~/Data')
+
+    return os.path.join(base, *subparts)
+
+
+def _extract_burst_yymm(burstid):
+    """Extract ``(year, month)`` strings from a burst ID containing ``YYYYMMDD`` or ``YYMMDD``."""
+
+    if not isinstance(burstid, str):
+        raise TypeError(f'burstid must be str, got {type(burstid).__name__}')
+
+    match4 = re.search(
+        r'(?<!\d)((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)', burstid
+    )
+    if match4 is not None:
+        return match4.group(1), match4.group(2)
+
+    match2 = re.search(r'(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])', burstid)
+    if match2 is not None:
+        return '20' + match2.group(1), match2.group(2)
+
+    raise ValueError(f'cannot extract YYMMDD date from burstid: {burstid!r}')
+
+
+def _resolve_utc_window(utc, t1, t2):
+    """Validate finite numeric offsets ``t1 <= t2`` and compute UTC window bounds."""
+
+    t1_sec = validate_scalar('t1', t1, float)
+    t2_sec = validate_scalar('t2', t2, float)
+    if t2_sec < t1_sec:
+        raise ValueError('t1 must be less than or equal to t2')
+
+    utc_time = utc if isinstance(utc, Time) else Time(utc, format='isot', scale='utc')
+    dt1 = TimeDelta(t1_sec, format='sec')
+    dt2 = TimeDelta(t2_sec, format='sec')
+
+    return utc_time, dt1, dt2, utc_time + dt1, utc_time + dt2
+
+
+def _build_utc_range(tstart, tstop, freq):
+    """Return inclusive hourly (``'h'``) or daily (``'D'``) UTC datetimes covering ``[tstart, tstop]``."""
+
+    if not (np.isfinite(tstart.jd) and np.isfinite(tstop.jd)):
+        raise ValueError('t1 and t2 must produce finite UTC times')
+    if tstop < tstart:
+        raise ValueError('t1 must be less than or equal to t2')
+
+    start_ymdh = tuple(int(part) for part in list(tstart.ymdhms)[:4])
+    stop_ymdh = tuple(int(part) for part in list(tstop.ymdhms)[:4])
+
+    if freq == 'h':
+        cur = datetime(*start_ymdh)
+        end = datetime(*stop_ymdh)
+        delta = timedelta(hours=1)
+    elif freq == 'D':
+        cur = datetime(*start_ymdh[:3])
+        end = datetime(*stop_ymdh[:3])
+        delta = timedelta(days=1)
+    else:
+        raise ValueError(f"unsupported freq {freq!r}; expected 'h' or 'D'")
+
+    dates = []
+    while cur <= end:
+        dates.append(cur)
+        cur += delta
+
+    return dates
+
+
+def _decompress_gz_atomic(gz_path, out_path):
+    """Decompress ``gz_path`` to ``out_path`` atomically if ``out_path`` does not exist."""
+
+    if os.path.exists(out_path):
+        return
+
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    temp_path = None
+    try:
+        with (
+            gzip.open(gz_path, 'rb') as src_file,
+            tempfile.NamedTemporaryFile(dir=out_dir, suffix='.tmp', delete=False) as dst_file,
+        ):
+            temp_path = dst_file.name
+            shutil.copyfileobj(src_file, dst_file)
+        os.replace(temp_path, out_path)
+    finally:
+        if temp_path is not None and os.path.exists(temp_path):
+            os.remove(temp_path)
 
 
 class Retrieve:
@@ -44,6 +142,14 @@ class Retrieve:
 
         self.rtv_res = rtv_res
 
+    @staticmethod
+    def _find_latest(finder, feature):
+        """Return the last sorted match from ``finder.find(feature)``, or ``None``."""
+
+        matches = finder.find(feature)
+
+        return matches[-1] if matches else None
+
 
 class gbmRetrieve(Retrieve):
     """Retrieve Fermi GBM data files for a burst or a UTC time window.
@@ -53,14 +159,26 @@ class gbmRetrieve(Retrieve):
     URLs are configured; ``FileFinder`` tries HTTPS before falling back to FTP.
     """
 
-    def __init__(self, rtv_res):
-        """Initialize gbmRetrieve with a retrieval result dictionary.
-
-        Args:
-            rtv_res: Dictionary of retrieved file paths and metadata.
-        """
-
-        super().__init__(rtv_res)
+    _ALL_DETS = (
+        'n0',
+        'n1',
+        'n2',
+        'n3',
+        'n4',
+        'n5',
+        'n6',
+        'n7',
+        'n8',
+        'n9',
+        'na',
+        'nb',
+        'b0',
+        'b1',
+    )
+    _BURSTS_FTP_URL = 'ftp://129.164.179.23/fermi/data/gbm/bursts'
+    _BURSTS_HTTPS_URL = 'https://heasarc.gsfc.nasa.gov/FTP/fermi/data/gbm/bursts'
+    _DAILY_FTP_URL = 'ftp://129.164.179.23/fermi/data/gbm/daily'
+    _DAILY_HTTPS_URL = 'https://heasarc.gsfc.nasa.gov/FTP/fermi/data/gbm/daily'
 
     @classmethod
     def from_burst(cls, burstid, datapath=None, skip_tte=False, skip_healpix=False):
@@ -73,7 +191,8 @@ class gbmRetrieve(Retrieve):
         Args:
             burstid: GBM burst identifier string (e.g. ``'bn180703949'``).
             datapath: Root directory of the local GBM burst data cache.
-                Defaults to ``'/Users/junyang/Data/fermi/data/gbm/bursts'``.
+                Defaults to ``$HEAPY_DATA_DIR/fermi/data/gbm/bursts`` or
+                ``~/Data/fermi/data/gbm/bursts``.
             skip_tte: When ``True``, skip retrieval of TTE files.
             skip_healpix: When ``True``, skip retrieval of the HEALPix
                 localisation file.
@@ -85,46 +204,32 @@ class gbmRetrieve(Retrieve):
         """
 
         if datapath is None:
-            datapath = '/Users/junyang/Data/fermi/data/gbm/bursts'
+            datapath = _resolve_default_datapath('fermi', 'data', 'gbm', 'bursts')
 
-        ftp_dataurl = 'ftp://129.164.179.23/fermi/data/gbm/bursts'
-        https_dataurl = 'https://heasarc.gsfc.nasa.gov/FTP/fermi/data/gbm/bursts'
-
-        year = '20' + burstid[2:4]
+        year, _ = _extract_burst_yymm(burstid)
 
         local_dir = datapath + '/' + year + '/' + burstid + '/current'
         if not os.path.isdir(local_dir):
             os.makedirs(local_dir)
 
-        ftp_url = ftp_dataurl + '/' + year + '/' + burstid + '/current'
-        https_url = https_dataurl + '/' + year + '/' + burstid + '/current'
+        ftp_url = cls._BURSTS_FTP_URL + '/' + year + '/' + burstid + '/current'
+        https_url = cls._BURSTS_HTTPS_URL + '/' + year + '/' + burstid + '/current'
 
         ff = FileFinder(local_dir=local_dir, ftp_url=ftp_url, https_url=https_url)
 
-        dets = ['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7', 'n8', 'n9', 'na', 'nb', 'b0', 'b1']
         tte_dict = {}
-
         if not skip_tte:
-            for det in dets:
-                tte_feature = 'glg_tte_' + det + '_' + burstid + '_v*fit'
-                tte_file = ff.find(tte_feature)
-                tte_dict[det] = tte_file[-1] if tte_file else None
+            for det in cls._ALL_DETS:
+                tte_dict[det] = cls._find_latest(ff, f'glg_tte_{det}_{burstid}_v*fit')
 
-        if not skip_healpix:
-            healpix_feature = 'glg_healpix_all_' + burstid + '_v*fit'
-            healpix_file = ff.find(healpix_feature)
-            healpix = healpix_file[-1] if healpix_file else None
-        else:
-            healpix = None
+        healpix = None if skip_healpix else cls._find_latest(ff, f'glg_healpix_all_{burstid}_v*fit')
 
         rtv_res = {'burstid': burstid, 'datapath': datapath, 'tte': tte_dict, 'healpix': healpix}
 
-        rtv = cls(rtv_res)
-
-        return rtv
+        return cls(rtv_res)
 
     @classmethod
-    def from_utc(cls, utc, t1, t2, datapath=None, skip_tte=False, skip_poshist=False):
+    def from_utc(cls, utc, t1, t2, datapath=None, skip_tte=False, skip_poshist=False, dets=None):
         """Retrieve GBM daily data files covering a UTC time window.
 
         Determines the hourly and daily date ranges spanned by
@@ -138,10 +243,14 @@ class gbmRetrieve(Retrieve):
             t1: Start offset relative to ``utc`` in seconds.
             t2: Stop offset relative to ``utc`` in seconds.
             datapath: Root directory of the local GBM daily data cache.
-                Defaults to ``'/Users/junyang/Data/fermi/data/gbm/daily'``.
+                Defaults to ``$HEAPY_DATA_DIR/fermi/data/gbm/daily`` or
+                ``~/Data/fermi/data/gbm/daily``.
             skip_tte: When ``True``, skip retrieval of TTE files.
             skip_poshist: When ``True``, skip retrieval of position-history
                 files.
+            dets: Optional detector name (e.g. ``'n0'``) or sequence of
+                detector names to retrieve; defaults to all 14 GBM detectors.
+                Names are normalized to lowercase and validated.
 
         Returns:
             A ``gbmRetrieve`` instance whose ``rtv_res`` dictionary contains
@@ -155,96 +264,75 @@ class gbmRetrieve(Retrieve):
         """
 
         if datapath is None:
-            datapath = '/Users/junyang/Data/fermi/data/gbm/daily'
+            datapath = _resolve_default_datapath('fermi', 'data', 'gbm', 'daily')
 
-        ftp_dataurl = 'ftp://129.164.179.23/fermi/data/gbm/daily'
-        https_dataurl = 'https://heasarc.gsfc.nasa.gov/FTP/fermi/data/gbm/daily'
+        ff = FileFinder(
+            local_dir=datapath, ftp_url=cls._DAILY_FTP_URL, https_url=cls._DAILY_HTTPS_URL
+        )
 
-        ff = FileFinder(local_dir=datapath, ftp_url=ftp_dataurl, https_url=https_dataurl)
+        utc_time, dt1, dt2, tstart, tstop = _resolve_utc_window(utc, t1, t2)
 
-        if not isinstance(utc, Time):
-            utc = Time(utc, format='isot', scale='utc')
+        hourly_dates = _build_utc_range(tstart, tstop, freq='h')
+        daily_dates = _build_utc_range(tstart, tstop, freq='D')
 
-        t1 = TimeDelta(t1, format='sec')
-        t2 = TimeDelta(t2, format='sec')
+        if len(hourly_dates) > 2:
+            warnings.warn('the time range is too long', UserWarning, stacklevel=2)
 
-        tstart = utc + t1
-        tstop = utc + t2
+        if dets is None:
+            selected_dets = list(cls._ALL_DETS)
+        else:
+            raw_dets = [dets] if isinstance(dets, str) else list(dets)
+            selected_dets = []
+            for det_name in raw_dets:
+                if not isinstance(det_name, str) or det_name.lower() not in cls._ALL_DETS:
+                    raise ValueError(f'invalid GBM detector: {det_name!r}')
+                selected_dets.append(det_name.lower())
 
-        year_start, month_start, day_start, hour_start = list(tstart.ymdhms)[:4]
-        year_stop, month_stop, day_stop, hour_stop = list(tstop.ymdhms)[:4]
-
-        start = f'{year_start:01d}-{month_start:02d}-{day_start:02d} {hour_start:02d}:00:00'
-        stop = f'{year_stop:01d}-{month_stop:02d}-{day_stop:02d} {hour_stop:02d}:00:00'
-        dates_perH = pd.date_range(start, stop, freq='h')
-        dates_perD = pd.date_range(start[:10], stop[:10], freq='D')
-
-        if len(dates_perH) > 2:
-            msg = 'the time range is too long'
-            warnings.warn(msg, UserWarning, stacklevel=2)
-
+        tte_dict = {det: [] for det in selected_dets}
         poshist_list = []
-        dets = ['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7', 'n8', 'n9', 'na', 'nb', 'b0', 'b1']
-        tte_dict = {det: [] for det in dets}
 
         if not skip_tte:
-            for date in dates_perH:
-                year = f'{date.year:d}'
-                month = f'{date.month:02d}'
-                day = f'{date.day:02d}'
-                hour = f'{date.hour:02d}'
-
-                local_dir = datapath + '/' + year + '/' + month + '/' + day + '/current'
-                if not os.path.isdir(local_dir):
-                    os.makedirs(local_dir)
-
-                ftp_url = ftp_dataurl + '/' + year + '/' + month + '/' + day + '/current'
-                https_url = https_dataurl + '/' + year + '/' + month + '/' + day + '/current'
-
+            for date in hourly_dates:
+                year, month, day, hour = (
+                    f'{date.year:d}',
+                    f'{date.month:02d}',
+                    f'{date.day:02d}',
+                    f'{date.hour:02d}',
+                )
+                rel_dir = f'/{year}/{month}/{day}/current'
+                local_dir = datapath + rel_dir
+                os.makedirs(local_dir, exist_ok=True)
                 ff.local_dir = local_dir
-                ff.ftp_url = ftp_url
-                ff.https_url = https_url
+                ff.ftp_url = cls._DAILY_FTP_URL + rel_dir
+                ff.https_url = cls._DAILY_HTTPS_URL + rel_dir
 
-                for det in dets:
-                    tte_feature = (
-                        'glg_tte_' + det + '_' + year[-2:] + month + day + '_' + hour + 'z_v*fit.gz'
-                    )
-                    tte_file = ff.find(tte_feature)
-                    tte_dict[det].append(tte_file[-1] if tte_file else None)
+                for det in selected_dets:
+                    feature = f'glg_tte_{det}_{year[-2:]}{month}{day}_{hour}z_v*fit.gz'
+                    tte_dict[det].append(cls._find_latest(ff, feature))
 
         if not skip_poshist:
-            for date in dates_perD:
-                year = f'{date.year:d}'
-                month = f'{date.month:02d}'
-                day = f'{date.day:02d}'
-
-                local_dir = datapath + '/' + year + '/' + month + '/' + day + '/current'
-                if not os.path.isdir(local_dir):
-                    os.makedirs(local_dir)
-
-                ftp_url = ftp_dataurl + '/' + year + '/' + month + '/' + day + '/current'
-                https_url = https_dataurl + '/' + year + '/' + month + '/' + day + '/current'
-
+            for date in daily_dates:
+                year, month, day = f'{date.year:d}', f'{date.month:02d}', f'{date.day:02d}'
+                rel_dir = f'/{year}/{month}/{day}/current'
+                local_dir = datapath + rel_dir
+                os.makedirs(local_dir, exist_ok=True)
                 ff.local_dir = local_dir
-                ff.ftp_url = ftp_url
-                ff.https_url = https_url
+                ff.ftp_url = cls._DAILY_FTP_URL + rel_dir
+                ff.https_url = cls._DAILY_HTTPS_URL + rel_dir
 
-                poshist_feature = 'glg_poshist_all_' + year[-2:] + month + day + '_v*fit'
-                poshist_file = ff.find(poshist_feature)
-                poshist_list.append(poshist_file[-1] if poshist_file else None)
+                feature = f'glg_poshist_all_{year[-2:]}{month}{day}_v*fit'
+                poshist_list.append(cls._find_latest(ff, feature))
 
         rtv_res = {
-            'utc': utc.value,
-            't1': t1.value,
-            't2': t2.value,
+            'utc': utc_time.value,
+            't1': dt1.value,
+            't2': dt2.value,
             'datapath': datapath,
             'tte': tte_dict,
             'poshist': poshist_list,
         }
 
-        rtv = cls(rtv_res)
-
-        return rtv
+        return cls(rtv_res)
 
 
 class gecamRetrieve(Retrieve):
@@ -253,15 +341,6 @@ class gecamRetrieve(Retrieve):
     Wraps ``FileFinder`` to locate GECAM GRD event, background spectrum,
     background time, and position/attitude files from the local data cache.
     """
-
-    def __init__(self, rtv_res):
-        """Initialize gecamRetrieve with a retrieval result dictionary.
-
-        Args:
-            rtv_res: Dictionary of retrieved file paths and metadata.
-        """
-
-        super().__init__(rtv_res)
 
     @classmethod
     def from_burst(cls, burstid, datapath=None):
@@ -274,7 +353,8 @@ class gecamRetrieve(Retrieve):
             burstid: GECAM burst identifier string
                 (e.g. ``'GRB240101A'``).
             datapath: Root directory of the local GECAM burst data cache.
-                Defaults to ``'/Users/junyang/Data/gecam/bursts'``.
+                Defaults to ``$HEAPY_DATA_DIR/gecam/bursts`` or
+                ``~/Data/gecam/bursts``.
 
         Returns:
             A ``gecamRetrieve`` instance whose ``rtv_res`` dictionary
@@ -284,43 +364,21 @@ class gecamRetrieve(Retrieve):
         """
 
         if datapath is None:
-            datapath = '/Users/junyang/Data/gecam/bursts'
+            datapath = _resolve_default_datapath('gecam', 'bursts')
 
-        year = '20' + burstid[2:4]
-        month = burstid[4:6]
-
-        local_dir = datapath + '/' + year + '/' + month + '/' + burstid
-
-        ff = FileFinder(local_dir=local_dir)
-
-        grd_evt_feature = '*g_evt_' + burstid + '*'
-        grd_evt_file = ff.find(grd_evt_feature)
-        grd_evt = grd_evt_file[-1] if grd_evt_file else None
-
-        grd_bspec_feature = '*g_bspec_' + burstid + '*'
-        grd_bspec_file = ff.find(grd_bspec_feature)
-        grd_bspec = grd_bspec_file[-1] if grd_bspec_file else None
-
-        grd_btime_feature = '*g_btime_' + burstid + '*'
-        grd_btime_file = ff.find(grd_btime_feature)
-        grd_btime = grd_btime_file[-1] if grd_btime_file else None
-
-        posatt_feature = '*_posatt_' + burstid + '*'
-        posatt_file = ff.find(posatt_feature)
-        posatt = posatt_file[-1] if posatt_file else None
+        year, month = _extract_burst_yymm(burstid)
+        ff = FileFinder(local_dir=f'{datapath}/{year}/{month}/{burstid}')
 
         rtv_res = {
             'burstid': burstid,
             'datapath': datapath,
-            'grd_evt': grd_evt,
-            'grd_bspec': grd_bspec,
-            'grd_btime': grd_btime,
-            'posatt': posatt,
+            'grd_evt': cls._find_latest(ff, f'*g_evt_{burstid}*'),
+            'grd_bspec': cls._find_latest(ff, f'*g_bspec_{burstid}*'),
+            'grd_btime': cls._find_latest(ff, f'*g_btime_{burstid}*'),
+            'posatt': cls._find_latest(ff, f'*_posatt_{burstid}*'),
         }
 
-        rtv = cls(rtv_res)
-
-        return rtv
+        return cls(rtv_res)
 
     @classmethod
     def from_utc(cls, utc, t1, t2, datapath=None):
@@ -336,7 +394,8 @@ class gecamRetrieve(Retrieve):
             t1: Start offset relative to ``utc`` in seconds.
             t2: Stop offset relative to ``utc`` in seconds.
             datapath: Root directory of the local GECAM daily data cache.
-                Defaults to ``'/Users/junyang/Data/gecam/daily'``.
+                Defaults to ``$HEAPY_DATA_DIR/gecam/daily`` or
+                ``~/Data/gecam/daily``.
 
         Returns:
             A ``gecamRetrieve`` instance whose ``rtv_res`` dictionary
@@ -350,73 +409,46 @@ class gecamRetrieve(Retrieve):
         """
 
         if datapath is None:
-            datapath = '/Users/junyang/Data/gecam/daily'
+            datapath = _resolve_default_datapath('gecam', 'daily')
 
         ff = FileFinder(local_dir=datapath)
+        utc_time, dt1, dt2, tstart, tstop = _resolve_utc_window(utc, t1, t2)
+        hourly_dates = _build_utc_range(tstart, tstop, freq='h')
 
-        if not isinstance(utc, Time):
-            utc = Time(utc, format='isot', scale='utc')
-
-        t1 = TimeDelta(t1, format='sec')
-        t2 = TimeDelta(t2, format='sec')
-
-        tstart = utc + t1
-        tstop = utc + t2
-
-        year_start, month_start, day_start, hour_start = list(tstart.ymdhms)[:4]
-        year_stop, month_stop, day_stop, hour_stop = list(tstop.ymdhms)[:4]
-
-        start = f'{year_start:d}-{month_start:02d}-{day_start:02d} {hour_start:02d}:00:00'
-        stop = f'{year_stop:d}-{month_stop:02d}-{day_stop:02d} {hour_stop:02d}:00:00'
-        dates_perH = pd.date_range(start, stop, freq='h')
-
-        if len(dates_perH) > 2:
-            msg = 'the time range is too long'
-            warnings.warn(msg, UserWarning, stacklevel=2)
+        if len(hourly_dates) > 2:
+            warnings.warn('the time range is too long', UserWarning, stacklevel=2)
 
         grd_evt_list = []
         grd_bspec_list = []
         grd_btime_list = []
         posatt_list = []
 
-        for date in dates_perH:
-            year = f'{date.year:d}'
-            month = f'{date.month:02d}'
-            day = f'{date.day:02d}'
-            hour = f'{date.hour:02d}'
-
-            grd_evt_local_dir = datapath + '/' + year + '/' + month + '/' + day + '/GECAM_B/GRD_evt'
-            ff.local_dir = grd_evt_local_dir
-            grd_evt_feature = '*g_evt_' + year[-2:] + month + day + '_' + hour + '*'
-            grd_evt_file = ff.find(grd_evt_feature)
-            grd_evt_list.append(grd_evt_file[-1] if grd_evt_file else None)
-
-            grd_bspec_local_dir = (
-                datapath + '/' + year + '/' + month + '/' + day + '/GECAM_B/GRD_bspec'
+        for date in hourly_dates:
+            year, month, day, hour = (
+                f'{date.year:d}',
+                f'{date.month:02d}',
+                f'{date.day:02d}',
+                f'{date.hour:02d}',
             )
-            ff.local_dir = grd_bspec_local_dir
-            grd_bspec_feature = '*g_bspec_' + year[-2:] + month + day + '_' + hour + '*'
-            grd_bspec_file = ff.find(grd_bspec_feature)
-            grd_bspec_list.append(grd_bspec_file[-1] if grd_bspec_file else None)
+            day_base = f'{datapath}/{year}/{month}/{day}/GECAM_B'
+            stamp = f'{year[-2:]}{month}{day}_{hour}'
 
-            grd_btime_local_dir = (
-                datapath + '/' + year + '/' + month + '/' + day + '/GECAM_B/GRD_btime'
-            )
-            ff.local_dir = grd_btime_local_dir
-            grd_btime_feature = '*g_btime_' + year[-2:] + month + day + '_' + hour + '*'
-            grd_btime_file = ff.find(grd_btime_feature)
-            grd_btime_list.append(grd_btime_file[-1] if grd_btime_file else None)
+            ff.local_dir = f'{day_base}/GRD_evt'
+            grd_evt_list.append(cls._find_latest(ff, f'*g_evt_{stamp}*'))
 
-            posatt_local_dir = datapath + '/' + year + '/' + month + '/' + day + '/GECAM_B/posatt'
-            ff.local_dir = posatt_local_dir
-            posatt_feature = '*_posatt_' + year[-2:] + month + day + '_' + hour + '*'
-            posatt_file = ff.find(posatt_feature)
-            posatt_list.append(posatt_file[-1] if posatt_file else None)
+            ff.local_dir = f'{day_base}/GRD_bspec'
+            grd_bspec_list.append(cls._find_latest(ff, f'*g_bspec_{stamp}*'))
+
+            ff.local_dir = f'{day_base}/GRD_btime'
+            grd_btime_list.append(cls._find_latest(ff, f'*g_btime_{stamp}*'))
+
+            ff.local_dir = f'{day_base}/posatt'
+            posatt_list.append(cls._find_latest(ff, f'*_posatt_{stamp}*'))
 
         rtv_res = {
-            'utc': utc.value,
-            't1': t1.value,
-            't2': t2.value,
+            'utc': utc_time.value,
+            't1': dt1.value,
+            't2': dt2.value,
             'datapath': datapath,
             'grd_evt': grd_evt_list,
             'grd_bspec': grd_bspec_list,
@@ -424,9 +456,7 @@ class gecamRetrieve(Retrieve):
             'posatt': posatt_list,
         }
 
-        rtv = cls(rtv_res)
-
-        return rtv
+        return cls(rtv_res)
 
 
 class gridRetrieve(Retrieve):
@@ -436,14 +466,7 @@ class gridRetrieve(Retrieve):
     files from the local data cache.
     """
 
-    def __init__(self, rtv_res):
-        """Initialize gridRetrieve with a retrieval result dictionary.
-
-        Args:
-            rtv_res: Dictionary of retrieved file paths and metadata.
-        """
-
-        super().__init__(rtv_res)
+    _VALID_DETS = ('0', '1', '2', '3')
 
     @classmethod
     def from_utc(cls, utc, t1, t2, det, datapath=None):
@@ -460,7 +483,8 @@ class gridRetrieve(Retrieve):
             det: Detector index as a string; must be one of
                 ``'0'``, ``'1'``, ``'2'``, or ``'3'``.
             datapath: Root directory of the local GRID data cache.
-                Defaults to ``'/Users/junyang/Data/grid/G05'``.
+                Defaults to ``$HEAPY_DATA_DIR/grid/G05`` or
+                ``~/Data/grid/G05``.
 
         Returns:
             A ``gridRetrieve`` instance whose ``rtv_res`` dictionary contains
@@ -468,7 +492,8 @@ class gridRetrieve(Retrieve):
             ``'tte'``, and ``'rsp'`` (each a list of daily paths).
 
         Raises:
-            AssertionError: If ``det`` is not in ``['0', '1', '2', '3']``.
+            ValueError: If ``det`` is not in ``['0', '1', '2', '3']`` or
+                ``t1 > t2``.
 
         Note:
             A ``UserWarning`` is emitted when the requested time range spans
@@ -476,65 +501,38 @@ class gridRetrieve(Retrieve):
         """
 
         if datapath is None:
-            datapath = '/Users/junyang/Data/grid/G05'
+            datapath = _resolve_default_datapath('grid', 'G05')
 
         ff = FileFinder(local_dir=datapath)
+        utc_time, dt1, dt2, tstart, tstop = _resolve_utc_window(utc, t1, t2)
+        daily_dates = _build_utc_range(tstart, tstop, freq='D')
 
-        if not isinstance(utc, Time):
-            utc = Time(utc, format='isot', scale='utc')
+        if len(daily_dates) > 2:
+            warnings.warn('the time range is too long', UserWarning, stacklevel=2)
 
-        t1 = TimeDelta(t1, format='sec')
-        t2 = TimeDelta(t2, format='sec')
+        if det not in cls._VALID_DETS:
+            raise ValueError(f'invalid detector: {det}')
 
-        tstart = utc + t1
-        tstop = utc + t2
-
-        year_start, month_start, day_start, hour_start = list(tstart.ymdhms)[:4]
-        year_stop, month_stop, day_stop, hour_stop = list(tstop.ymdhms)[:4]
-
-        start = f'{year_start:d}-{month_start:02d}-{day_start:02d} {hour_start:02d}:00:00'
-        stop = f'{year_stop:d}-{month_stop:02d}-{day_stop:02d} {hour_stop:02d}:00:00'
-        dates_perD = pd.date_range(start, stop, freq='D')
-
-        if len(dates_perD) > 2:
-            msg = 'the time range is too long'
-            warnings.warn(msg, UserWarning, stacklevel=2)
-
-        dets = [f'{i:d}' for i in range(0, 4)]
-        assert det in dets, f'invalid detector: {det}'
         tte_list = []
         rsp_list = []
 
-        for date in dates_perD:
-            year = f'{date.year:d}'
-            month = f'{date.month:02d}'
-            day = f'{date.day:02d}'
-
-            tte_local_dir = datapath + '/' + year + '/' + month + '/' + day
-            ff.local_dir = tte_local_dir
-            tte_feature = '*_tte_' + year[-2:] + month + day + '*'
-            tte_file = ff.find(tte_feature)
-            tte_list.append(tte_file[-1] if tte_file else None)
-
-            rsp_local_dir = datapath + '/' + year + '/' + month + '/' + day
-            ff.local_dir = rsp_local_dir
-            rsp_feature = '*_det' + det + '_*.rsp'
-            rsp_file = ff.find(rsp_feature)
-            rsp_list.append(rsp_file[-1] if rsp_file else None)
+        for date in daily_dates:
+            year, month, day = f'{date.year:d}', f'{date.month:02d}', f'{date.day:02d}'
+            ff.local_dir = f'{datapath}/{year}/{month}/{day}'
+            tte_list.append(cls._find_latest(ff, f'*_tte_{year[-2:]}{month}{day}*'))
+            rsp_list.append(cls._find_latest(ff, f'*_det{det}_*.rsp'))
 
         rtv_res = {
-            'utc': utc.value,
-            't1': t1.value,
-            't2': t2.value,
+            'utc': utc_time.value,
+            't1': dt1.value,
+            't2': dt2.value,
             'det': det,
             'datapath': datapath,
             'tte': tte_list,
             'rsp': rsp_list,
         }
 
-        rtv = cls(rtv_res)
-
-        return rtv
+        return cls(rtv_res)
 
 
 class epRetrieve(Retrieve):
@@ -545,14 +543,74 @@ class epRetrieve(Retrieve):
     cache for both WXT and FXT instruments.
     """
 
-    def __init__(self, rtv_res):
-        """Initialize epRetrieve with a retrieval result dictionary.
+    _DS9_PIXEL_SYSTEMS = frozenset({'image', 'physical', 'detector'})
+    _DS9_CENTER_SHAPES = frozenset({'circle', 'annulus', 'panda', 'ellipse', 'box'})
+    _DS9_COORD_SYSTEMS = frozenset(
+        {
+            'image',
+            'physical',
+            'fk5',
+            'fk4',
+            'icrs',
+            'galactic',
+            'wcs',
+            'linear',
+            'detector',
+            'amplifier',
+        }
+    )
+    _WXT_SRC_RADIUS_PX = 67
 
-        Args:
-            rtv_res: Dictionary of retrieved file paths and metadata.
+    @classmethod
+    def _write_wxt_src_region(cls, bkreg_path, reg_path):
+        """Synthesize a 67-pixel circular WXT source region from a DS9 background region file.
+
+        Strips inline ``#`` comments, splits semicolon-separated clauses, skips
+        exclusion clauses (leading ``-`` or ``exclude``), extracts the center of the
+        first positive center-based shape (``circle``, ``annulus``, ``panda``,
+        ``ellipse``, ``box``), and rejects non-pixel coordinate systems so a
+        dimensionless 67-pixel radius is never written in celestial degrees.
         """
 
-        super().__init__(rtv_res)
+        coord_sys = None
+        center = None
+        with open(bkreg_path) as reg_file:
+            for raw_line in reg_file:
+                line = raw_line.split('#', 1)[0].strip()
+                if not line or line.lower().startswith('global'):
+                    continue
+                for raw_clause in line.split(';'):
+                    clause = raw_clause.strip()
+                    if not clause or clause.lower().startswith('global'):
+                        continue
+                    clause_lower = clause.lower()
+                    if clause_lower in cls._DS9_COORD_SYSTEMS:
+                        coord_sys = clause
+                        continue
+                    if clause.startswith('-') or clause_lower.startswith('exclude'):
+                        continue
+                    match = re.match(
+                        r'^(?:\+|include\s+)?([a-zA-Z]+)\s*\(\s*([^,\s]+)\s*,\s*([^,\s)]+)',
+                        clause,
+                        flags=re.IGNORECASE,
+                    )
+                    if match is not None and match.group(1).lower() in cls._DS9_CENTER_SHAPES:
+                        center = (match.group(2), match.group(3))
+                        break
+                if center is not None:
+                    break
+
+        if center is None:
+            raise ValueError(f'could not parse region center coordinates from {bkreg_path}')
+        if coord_sys is not None and coord_sys.lower() not in cls._DS9_PIXEL_SYSTEMS:
+            raise ValueError(
+                f'WXT source region synthesis requires pixel coordinates, got {coord_sys!r} '
+                f'in {bkreg_path}'
+            )
+
+        prefix = f'{coord_sys}\n' if coord_sys else ''
+        with open(reg_path, 'w') as reg_file:
+            reg_file.write(f'{prefix}circle({center[0]},{center[1]},{cls._WXT_SRC_RADIUS_PX})\n')
 
     @classmethod
     def from_wxtobs(cls, obsid, srcid, datapath=None):
@@ -567,57 +625,32 @@ class epRetrieve(Retrieve):
             obsid: WXT observation ID string.
             srcid: Source identifier string used in file name patterns.
             datapath: Root directory of the local EP WXT data cache.
-                Defaults to ``'/Users/junyang/Data/ep/WXT'``.
+                Defaults to ``$HEAPY_DATA_DIR/ep/WXT`` or ``~/Data/ep/WXT``.
 
         Returns:
             An ``epRetrieve`` instance whose ``rtv_res`` dictionary contains
-            ``'satelite'`` (``'WXT'``), ``'obsid'``, ``'srcid'``, ``'evt'``,
-            ``'rmf'``, ``'arf'``, ``'armreg'``, ``'reg'``, and ``'bkreg'``
-            (each a file path or ``None``).
+            ``'obsid'``, ``'srcid'``, ``'evt'``, ``'rmf'``, ``'arf'``,
+            ``'armreg'``, ``'reg'``, and ``'bkreg'`` (each a file path or
+            ``None``).
         """
 
         if datapath is None:
-            datapath = '/Users/junyang/Data/ep/WXT'
+            datapath = _resolve_default_datapath('ep', 'WXT')
 
-        local_dir = datapath + '/' + obsid
+        ff = FileFinder(local_dir=f'{datapath}/{obsid}')
 
-        ff = FileFinder(local_dir=local_dir)
+        evt = cls._find_latest(ff, 'ep*_cl.evt')
+        rmf = cls._find_latest(ff, 'ep*.rmf')
+        arf = cls._find_latest(ff, f'ep*{srcid}.arf')
+        armreg = cls._find_latest(ff, 'ep*arm.reg')
+        bkreg = cls._find_latest(ff, f'ep*{srcid}bk.reg')
+        reg = cls._find_latest(ff, f'ep*{srcid}.reg')
 
-        evt_feature = 'ep*_cl.evt'
-        evt_file = ff.find(evt_feature)
-        evt = evt_file[-1] if evt_file else None
-
-        rmf_feature = 'ep*.rmf'
-        rmf_file = ff.find(rmf_feature)
-        rmf = rmf_file[-1] if rmf_file else None
-
-        arf_feature = 'ep*' + srcid + '.arf'
-        arf_file = ff.find(arf_feature)
-        arf = arf_file[-1] if arf_file else None
-
-        armreg_feature = 'ep*arm.reg'
-        armreg_file = ff.find(armreg_feature)
-        armreg = armreg_file[-1] if armreg_file else None
-
-        bkreg_feature = 'ep*' + srcid + 'bk.reg'
-        bkreg_file = ff.find(bkreg_feature)
-        bkreg = bkreg_file[-1] if bkreg_file else None
-
-        reg_feature = 'ep*' + srcid + '.reg'
-        reg_file = ff.find(reg_feature)
-        reg = reg_file[-1] if reg_file else None
-
-        if reg is None:
+        if reg is None and bkreg is not None:
             reg = bkreg[:-6] + '.reg'
-
-            with open(bkreg) as f_obj:
-                items = f_obj.readlines()[0].split()
-
-            with open(reg, 'w') as f_obj:
-                f_obj.write('circle ' + items[1] + ' 67)')
+            cls._write_wxt_src_region(bkreg, reg)
 
         rtv_res = {
-            'satelite': 'WXT',
             'obsid': obsid,
             'srcid': srcid,
             'evt': evt,
@@ -628,9 +661,7 @@ class epRetrieve(Retrieve):
             'bkreg': bkreg,
         }
 
-        rtv = cls(rtv_res)
-
-        return rtv
+        return cls(rtv_res)
 
     @classmethod
     def from_fxtobs(cls, obsid, module, datapath=None):
@@ -643,58 +674,30 @@ class epRetrieve(Retrieve):
             obsid: FXT observation ID string.
             module: FXT module identifier (e.g. ``'A'`` or ``'B'``).
             datapath: Root directory of the local EP FXT data cache.
-                Defaults to ``'/Users/junyang/Data/ep/FXT'``.
+                Defaults to ``$HEAPY_DATA_DIR/ep/FXT`` or ``~/Data/ep/FXT``.
 
         Returns:
             An ``epRetrieve`` instance whose ``rtv_res`` dictionary contains
-            ``'satelite'`` (``'FXT'``), ``'obsid'``, ``'module'``, ``'evt'``,
-            ``'rmf'``, ``'arf'``, ``'reg'``, and ``'bkreg'`` (each a file
-            path or ``None``).
+            ``'obsid'``, ``'module'``, ``'evt'``, ``'rmf'``, ``'arf'``,
+            ``'reg'``, and ``'bkreg'`` (each a file path or ``None``).
         """
 
         if datapath is None:
-            datapath = '/Users/junyang/Data/ep/FXT'
+            datapath = _resolve_default_datapath('ep', 'FXT')
 
-        local_dir = datapath + '/' + obsid
+        ff = FileFinder(local_dir=f'{datapath}/{obsid}')
 
-        ff = FileFinder(local_dir=local_dir)
-
-        evt_feature = f'fxt_{module}_*_cl*.fits'
-        evt_file = ff.find(evt_feature)
-        evt = evt_file[-1] if evt_file else None
-
-        src_rmf_feature = f'fxt_{module}_*_src*.rmf'
-        src_rmf_file = ff.find(src_rmf_feature)
-        src_rmf = src_rmf_file[-1] if src_rmf_file else None
-
-        if src_rmf is not None:
-            rmf = src_rmf
-        else:
-            rmf_feature = f'fxt_{module}_*.rmf'
-            rmf_file = ff.find(rmf_feature)
-            rmf = rmf_file[-1] if rmf_file else None
-
-        src_arf_feature = f'fxt_{module}_*_src*.arf'
-        src_arf_file = ff.find(src_arf_feature)
-        src_arf = src_arf_file[-1] if src_arf_file else None
-
-        if src_arf is not None:
-            arf = src_arf
-        else:
-            arf_feature = f'fxt_{module}_*.arf'
-            arf_file = ff.find(arf_feature)
-            arf = arf_file[-1] if arf_file else None
-
-        reg_feature = f'fxt_{module}_*_src*.reg'
-        reg_file = ff.find(reg_feature)
-        reg = reg_file[-1] if reg_file else None
-
-        bkreg_feature = f'fxt_{module}_*_bkg*.reg'
-        bkreg_file = ff.find(bkreg_feature)
-        bkreg = bkreg_file[-1] if bkreg_file else None
+        evt = cls._find_latest(ff, f'fxt_{module}_*_cl*.fits')
+        rmf = cls._find_latest(ff, f'fxt_{module}_*_src*.rmf') or cls._find_latest(
+            ff, f'fxt_{module}_*.rmf'
+        )
+        arf = cls._find_latest(ff, f'fxt_{module}_*_src*.arf') or cls._find_latest(
+            ff, f'fxt_{module}_*.arf'
+        )
+        reg = cls._find_latest(ff, f'fxt_{module}_*_src*.reg')
+        bkreg = cls._find_latest(ff, f'fxt_{module}_*_bkg*.reg')
 
         rtv_res = {
-            'satelite': 'FXT',
             'obsid': obsid,
             'module': module,
             'evt': evt,
@@ -704,9 +707,7 @@ class epRetrieve(Retrieve):
             'bkreg': bkreg,
         }
 
-        rtv = cls(rtv_res)
-
-        return rtv
+        return cls(rtv_res)
 
     @classmethod
     def from_fxtsrc(cls, obsid, module, datapath=None):
@@ -719,61 +720,32 @@ class epRetrieve(Retrieve):
             obsid: FXT observation ID string.
             module: FXT module identifier (e.g. ``'A'`` or ``'B'``).
             datapath: Root directory of the local EP FXT data cache.
-                Defaults to ``'/Users/junyang/Data/ep/FXT'``.
+                Defaults to ``$HEAPY_DATA_DIR/ep/FXT`` or ``~/Data/ep/FXT``.
 
         Returns:
             An ``epRetrieve`` instance whose ``rtv_res`` dictionary contains
-            ``'satelite'`` (``'FXT'``), ``'obsid'``, ``'module'``,
-            ``'src_evt'``, ``'bkg_evt'``, ``'src_spec'``, ``'bkg_spec'``,
-            ``'rmf'``, and ``'arf'`` (each a file path or ``None``).
+            ``'obsid'``, ``'module'``, ``'src_evt'``, ``'bkg_evt'``,
+            ``'src_spec'``, ``'bkg_spec'``, ``'rmf'``, and ``'arf'`` (each a
+            file path or ``None``).
         """
 
         if datapath is None:
-            datapath = '/Users/junyang/Data/ep/FXT'
+            datapath = _resolve_default_datapath('ep', 'FXT')
 
-        local_dir = datapath + '/' + obsid
-
-        ff = FileFinder(local_dir=local_dir)
-
-        src_evt_feature = f'fxt_{module}_*_cl_src_*.fits'
-        src_evt_file = ff.find(src_evt_feature)
-        src_evt = src_evt_file[-1] if src_evt_file else None
-
-        bkg_evt_feature = f'fxt_{module}_*_cl_bkg_*.fits'
-        bkg_evt_file = ff.find(bkg_evt_feature)
-        bkg_evt = bkg_evt_file[-1] if bkg_evt_file else None
-
-        src_spec_feature = f'fxt_{module}_*_src_*.pha'
-        src_spec_file = ff.find(src_spec_feature)
-        src_spec = src_spec_file[-1] if src_spec_file else None
-
-        bkg_spec_feature = f'fxt_{module}_*_bkg_*.pha'
-        bkg_spec_file = ff.find(bkg_spec_feature)
-        bkg_spec = bkg_spec_file[-1] if bkg_spec_file else None
-
-        rmf_feature = f'fxt_{module}_*_src_*.rmf'
-        rmf_file = ff.find(rmf_feature)
-        rmf = rmf_file[-1] if rmf_file else None
-
-        arf_feature = f'fxt_{module}_*_src_*.arf'
-        arf_file = ff.find(arf_feature)
-        arf = arf_file[-1] if arf_file else None
+        ff = FileFinder(local_dir=f'{datapath}/{obsid}')
 
         rtv_res = {
-            'satelite': 'FXT',
             'obsid': obsid,
             'module': module,
-            'src_evt': src_evt,
-            'bkg_evt': bkg_evt,
-            'src_spec': src_spec,
-            'bkg_spec': bkg_spec,
-            'rmf': rmf,
-            'arf': arf,
+            'src_evt': cls._find_latest(ff, f'fxt_{module}_*_cl_src_*.fits'),
+            'bkg_evt': cls._find_latest(ff, f'fxt_{module}_*_cl_bkg_*.fits'),
+            'src_spec': cls._find_latest(ff, f'fxt_{module}_*_src_*.pha'),
+            'bkg_spec': cls._find_latest(ff, f'fxt_{module}_*_bkg_*.pha'),
+            'rmf': cls._find_latest(ff, f'fxt_{module}_*_src_*.rmf'),
+            'arf': cls._find_latest(ff, f'fxt_{module}_*_src_*.arf'),
         }
 
-        rtv = cls(rtv_res)
-
-        return rtv
+        return cls(rtv_res)
 
 
 class swiftRetrieve(Retrieve):
@@ -784,14 +756,7 @@ class swiftRetrieve(Retrieve):
     from the local data cache.
     """
 
-    def __init__(self, rtv_res):
-        """Initialize swiftRetrieve with a retrieval result dictionary.
-
-        Args:
-            rtv_res: Dictionary of retrieved file paths and metadata.
-        """
-
-        super().__init__(rtv_res)
+    _XRT_MODES = ('wt', 'pc')
 
     @classmethod
     def from_xrtobs(cls, obsid, mode, datapath=None):
@@ -806,56 +771,44 @@ class swiftRetrieve(Retrieve):
             mode: XRT readout mode; must be ``'wt'`` (Windowed Timing) or
                 ``'pc'`` (Photon Counting).
             datapath: Root directory of the local Swift data cache.
-                Defaults to ``'/Users/junyang/Data/swift'``.
+                Defaults to ``$HEAPY_DATA_DIR/swift`` or ``~/Data/swift``.
 
         Returns:
             A ``swiftRetrieve`` instance whose ``rtv_res`` dictionary
-            contains ``'satelite'`` (``'XRT'``), ``'obsid'``, ``'mode'``,
-            ``'evt'``, ``'reg'``, ``'bkreg'``, ``'xhd'``, and ``'att'``
-            (each a file path or ``None``).
+            contains ``'obsid'``, ``'mode'``, ``'evt'``, ``'reg'``,
+            ``'bkreg'``, ``'xhd'``, and ``'att'`` (each a file path or
+            ``None``).
 
         Raises:
-            AssertionError: If ``mode`` is not ``'wt'`` or ``'pc'``.
+            ValueError: If ``mode`` is not ``'wt'`` or ``'pc'``.
         """
 
-        assert mode in ['wt', 'pc'], 'xrt mode only allowed to be wt or pc'
+        if mode not in cls._XRT_MODES:
+            raise ValueError("xrt mode only allowed to be 'wt' or 'pc'")
 
         if datapath is None:
-            datapath = '/Users/junyang/Data/swift'
+            datapath = _resolve_default_datapath('swift')
 
         local_dir = datapath + '/' + obsid
 
         ff = FileFinder(local_dir=local_dir + '/xrt/event')
+        evtgz = cls._find_latest(ff, f'sw{obsid}x{mode}*po_cl.evt.gz')
+        if evtgz is not None:
+            evt = evtgz[:-3]
+            _decompress_gz_atomic(evtgz, evt)
+        else:
+            evt = None
 
-        evtgz_feature = f'sw{obsid}x{mode}*po_cl.evt.gz'
-        evtgz_file = ff.find(evtgz_feature)
-        evtgz = evtgz_file[-1] if evtgz_file else None
-        evt = evtgz[:-3]
+        bkreg = cls._find_latest(ff, f'sw{obsid}x{mode}*pobk.reg')
+        reg = cls._find_latest(ff, f'sw{obsid}x{mode}*po.reg')
 
-        if not os.path.exists(evt):
-            with gzip.open(evtgz, 'rb') as f_in, open(evt, 'wb') as f_out:
-                shutil.copyfileobj(f_in, f_out)
+        ff.local_dir = local_dir + '/xrt/hk'
+        xhd = cls._find_latest(ff, 'sw*xhd.hk.gz')
 
-        bkreg_feature = f'sw{obsid}x{mode}*pobk.reg'
-        bkreg_file = ff.find(bkreg_feature)
-        bkreg = bkreg_file[-1] if bkreg_file else None
-
-        reg_feature = f'sw{obsid}x{mode}*po.reg'
-        reg_file = ff.find(reg_feature)
-        reg = reg_file[-1] if reg_file else None
-
-        ff = FileFinder(local_dir=local_dir + '/xrt/hk')
-        xhd_feature = 'sw*xhd.hk.gz'
-        xhd_file = ff.find(xhd_feature)
-        xhd = xhd_file[-1] if xhd_file else None
-
-        ff = FileFinder(local_dir=local_dir + '/auxil')
-        att_feature = 'sw*pat.fits.gz'
-        att_file = ff.find(att_feature)
-        att = att_file[-1] if att_file else None
+        ff.local_dir = local_dir + '/auxil'
+        att = cls._find_latest(ff, 'sw*pat.fits.gz')
 
         rtv_res = {
-            'satelite': 'XRT',
             'obsid': obsid,
             'mode': mode,
             'evt': evt,
@@ -865,9 +818,7 @@ class swiftRetrieve(Retrieve):
             'att': att,
         }
 
-        rtv = cls(rtv_res)
-
-        return rtv
+        return cls(rtv_res)
 
     @classmethod
     def from_batobs(cls, obsid, datapath=None):
@@ -880,52 +831,36 @@ class swiftRetrieve(Retrieve):
         Args:
             obsid: Swift observation ID string.
             datapath: Root directory of the local Swift data cache.
-                Defaults to ``'/Users/junyang/Data/swift'``.
+                Defaults to ``$HEAPY_DATA_DIR/swift`` or ``~/Data/swift``.
 
         Returns:
             A ``swiftRetrieve`` instance whose ``rtv_res`` dictionary
-            contains ``'satelite'`` (``'BAT'``), ``'obsid'``, ``'ufevt'``,
-            ``'caldb'``, ``'detmask'``, ``'att'``, and ``'aux'`` (each a
-            file path or ``None``).
+            contains ``'obsid'``, ``'ufevt'``, ``'caldb'``, ``'detmask'``,
+            ``'att'``, and ``'aux'`` (each a file path or ``None``).
         """
 
         if datapath is None:
-            datapath = '/Users/junyang/Data/swift'
+            datapath = _resolve_default_datapath('swift')
 
         local_dir = datapath + '/' + obsid
 
         ff = FileFinder(local_dir=local_dir + '/bat/event')
-        ufevtgz_feature = 'sw*bevshsp_uf.evt.gz'
-        ufevtgz_file = ff.find(ufevtgz_feature)
-        ufevtgz = ufevtgz_file[-1] if ufevtgz_file else None
-        ufevt = ufevtgz[:-3]
+        ufevtgz = cls._find_latest(ff, 'sw*bevshsp_uf.evt.gz')
+        if ufevtgz is not None:
+            ufevt = ufevtgz[:-3]
+            _decompress_gz_atomic(ufevtgz, ufevt)
+        else:
+            ufevt = None
+        aux = cls._find_latest(ff, 'sw*bevtr.fits.gz')
 
-        if not os.path.exists(ufevt):
-            with gzip.open(ufevtgz, 'rb') as f_in, open(ufevt, 'wb') as f_out:
-                shutil.copyfileobj(f_in, f_out)
+        ff.local_dir = local_dir + '/bat/hk'
+        caldb = cls._find_latest(ff, 'sw*bgocb.hk.gz')
+        detmask = cls._find_latest(ff, 'sw*bdecb.hk.gz')
 
-        ff = FileFinder(local_dir=local_dir + '/bat/hk')
-        caldb_feature = 'sw*bgocb.hk.gz'
-        caldb_file = ff.find(caldb_feature)
-        caldb = caldb_file[-1] if caldb_file else None
-
-        ff = FileFinder(local_dir=local_dir + '/bat/hk')
-        detmask_feature = 'sw*bdecb.hk.gz'
-        detmask_file = ff.find(detmask_feature)
-        detmask = detmask_file[-1] if detmask_file else None
-
-        ff = FileFinder(local_dir=local_dir + '/auxil')
-        att_feature = 'sw*sat.fits.gz'
-        att_file = ff.find(att_feature)
-        att = att_file[-1] if att_file else None
-
-        ff = FileFinder(local_dir=local_dir + '/bat/event')
-        aux_feature = 'sw*bevtr.fits.gz'
-        aux_file = ff.find(aux_feature)
-        aux = aux_file[-1] if aux_file else None
+        ff.local_dir = local_dir + '/auxil'
+        att = cls._find_latest(ff, 'sw*sat.fits.gz')
 
         rtv_res = {
-            'satelite': 'BAT',
             'obsid': obsid,
             'ufevt': ufevt,
             'caldb': caldb,
@@ -934,6 +869,4 @@ class swiftRetrieve(Retrieve):
             'aux': aux,
         }
 
-        rtv = cls(rtv_res)
-
-        return rtv
+        return cls(rtv_res)

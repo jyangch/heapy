@@ -1,7 +1,7 @@
 """Bayesian-block signal-classification pipelines for three data regimes.
 
 Exposes three sibling classes that share the
-``bblock`` → ``calsnr`` → ``sorting`` → ``save`` lifecycle but differ in
+``bblock`` -> ``calsnr`` -> ``sorting`` -> ``save`` lifecycle but differ in
 their statistical assumptions:
 
 - :class:`pgSignal` -- Poisson source with a polynomial-modelled Gaussian
@@ -11,8 +11,8 @@ their statistical assumptions:
 - :class:`ggSignal` -- Gaussian-measured net light curve (background
   already subtracted upstream).
 
-All three reuse the helpers and the :class:`~.signal_utils.SignalPlotter`
-diagnostic figure from :mod:`heapy.auto.signal_utils`.
+All three reuse the helpers and the :class:`~.signal_util.SignalPlotter`
+diagnostic figure from :mod:`heapy.auto.signal_util`.
 
 Example:
     from heapy.auto.signal import pgSignal
@@ -22,28 +22,192 @@ Example:
 """
 
 import os
+import warnings
 
 from astropy.stats import bayesian_blocks
 import numpy as np
 
-from ..util.data import union
-from ..util.tools import json_dump
+from ..util.data import indices_in_intervals, parse_bin_grid, union
+from ..util.tools import json_dump, plt_rc_context, validate_scalar
 from .baseline import Baseline
 from .polynomial import CompositePolynomial, Polynomial
-from .signal_utils import (
+from .signal_util import (
     SignalPlotter,
+    calc_block_exposure,
+    calc_gauss_snr,
+    calc_pg_snr,
+    calc_pp_snr,
     classify_bins,
     detect_pulses_by_snr,
     filter_block_edges,
-    gauss_snr,
-    indices_in_intervals,
-    intervals_equal,
-    pg_snr,
+    is_same_intervals,
     plot_tau_diagnostic,
-    plt_rc_context,
-    pp_snr,
     time_rescaling_bblock,
 )
+
+_MAX_UNBINNED_EVENTS = 10_000
+_EDGE_MERGE_DIVISOR = 1.8
+_MAX_LOOP_ITERS = 10
+
+
+def _extract_gap_intervals(bins, nan_mask):
+    """Merge NaN-flagged bins into unioned ``[low, high]`` gap intervals, or ``None``."""
+
+    if not nan_mask.any():
+        return None
+    raw_nan = [[float(bins[i]), float(bins[i + 1])] for i in np.where(nan_mask)[0]]
+
+    return union(raw_nan)
+
+
+def _synthesize_bin_events(lbins, rbins, cts, nan_mask, rng):
+    """Draw uniform synthetic photon arrival times inside each non-gap bin."""
+
+    chunks = []
+    for t1, t2, bin_cts, is_gap in zip(lbins, rbins, cts, nan_mask, strict=False):
+        if is_gap:
+            continue
+        chunks.append(rng.random(size=int(bin_cts)) * (t2 - t1) + t1)
+
+    return np.concatenate(chunks) if chunks else np.array([], dtype=float)
+
+
+def _run_event_bblock(ts, time, cts, lbins, rbins, lowest, highest, p0, bkg_integral=None):
+    """Run unbinned or binned event Bayesian blocks with safe non-monotonic fallback."""
+
+    def invoke_bblock(t_grid, bin_cts, t_bounds):
+
+        try:
+            return time_rescaling_bblock(
+                t_grid, cts=bin_cts, p0=p0, bkg_integral=bkg_integral, t_bounds=t_bounds
+            )
+        except ValueError:
+            warnings.warn(
+                'background integral is not strictly increasing; '
+                'falling back to unrescaled Bayesian blocks',
+                UserWarning,
+                stacklevel=3,
+            )
+
+            return time_rescaling_bblock(
+                t_grid, cts=bin_cts, p0=p0, bkg_integral=None, t_bounds=t_bounds
+            )
+
+    if len(ts) <= _MAX_UNBINNED_EVENTS:
+        if np.unique(ts).size < 2:
+            return np.array([lowest, highest], dtype=float), 'edges'
+        return invoke_bblock(ts, None, None), 'edges'
+
+    # frombin keeps cts as float when NaN gap bins are present; pos_idx > 0
+    # excludes NaN so surviving counts are integer-valued and safe to cast
+    pos_idx = np.where(cts > 0)[0]
+    if pos_idx.size < 2:
+        return np.array([lowest, highest], dtype=float), 'full'
+
+    # use finite (non-gap) outer bounds so observed leading/trailing zero-count
+    # bins stay inside the outer cell while NaN gaps remain excluded
+    valid = np.flatnonzero(np.isfinite(cts))
+    t_bounds = (float(lbins[valid[0]]), float(rbins[valid[-1]]))
+    edges = invoke_bblock(time[pos_idx], cts[pos_idx].astype(int), t_bounds)
+
+    return edges, 'full'
+
+
+def _finalize_block_edges(edges, lowest, highest, binsize, gap_int, mode='full'):
+    """Clamp, deduplicate, and merge undersized Bayesian-block edges."""
+
+    clipped = np.clip(edges, lowest, highest)
+    unique_edges = np.unique(np.concatenate([[lowest], clipped, [highest]]))
+    gap_edges = np.unique([edge for pair in gap_int for edge in pair]) if gap_int else None
+    filtered = filter_block_edges(
+        unique_edges, np.min(binsize) / _EDGE_MERGE_DIVISOR, protected=gap_edges, mode=mode
+    )
+
+    return filtered, len(filtered) - 1, filtered[1:] - filtered[:-1]
+
+
+def _mask_gap_block_snr(re_snr, edges, gap_int):
+    """Set per-block SNR to ``NaN`` on blocks overlapping missing-data intervals."""
+
+    if gap_int:
+        gap_blocks = indices_in_intervals(edges[:-1], edges[1:], gap_int)
+        re_snr[gap_blocks] = np.nan
+
+
+def _apply_sorting(inst, sigma, mp, include_ignore=False):
+    """Classify blocks and raw bins by SNR, detect pulses, and store ``sort_res``."""
+
+    inst.sigma = sigma
+    block_cls = classify_bins(inst.re_snr, inst.edges[:-1], inst.edges[1:], sigma)
+    inst.re_sig_idx, inst.re_bkg_idx, inst.re_bad_idx = (
+        block_cls['sig_idx'],
+        block_cls['bkg_idx'],
+        block_cls['bad_idx'],
+    )
+    inst.re_sig_int, inst.re_bkg_int, inst.re_bad_int = (
+        block_cls['sig_int'],
+        block_cls['bkg_int'],
+        block_cls['bad_int'],
+    )
+
+    bin_cls = classify_bins(inst.snr, inst.lbins, inst.rbins, sigma)
+    inst.sig_idx, inst.bkg_idx, inst.bad_idx = (
+        bin_cls['sig_idx'],
+        bin_cls['bkg_idx'],
+        bin_cls['bad_idx'],
+    )
+    inst.sig_int, inst.bkg_int, inst.bad_int = (
+        bin_cls['sig_int'],
+        bin_cls['bkg_int'],
+        bin_cls['bad_int'],
+    )
+
+    inst.re_bad_index = indices_in_intervals(inst.lbins, inst.rbins, inst.re_bad_int)
+    inst.re_sig_index = indices_in_intervals(inst.lbins, inst.rbins, inst.re_sig_int)
+
+    inst.pstart, inst.pstop = detect_pulses_by_snr(inst.re_snr, inst.edges, sigma, mp=mp)
+    inst.pulse = [[p1, p2] for p1, p2 in zip(inst.pstart, inst.pstop, strict=False)]
+
+    sort_res = {'sigma': inst.sigma}
+    if include_ignore:
+        inst.ignore_int = union(inst.re_bad_int + inst.re_sig_int)
+        sort_res['ignore'] = inst.ignore_int
+    sort_res.update(
+        {
+            're_bkg': (inst.re_bkg_int, inst.re_bkg_idx),
+            're_sig': (inst.re_sig_int, inst.re_sig_idx, inst.re_sig_index),
+            're_bad': (inst.re_bad_int, inst.re_bad_idx, inst.re_bad_index),
+            'pulse': inst.pulse,
+        }
+    )
+    inst.sort_res = sort_res
+
+
+def _save_signal_plot(
+    savepath,
+    time,
+    rate,
+    net,
+    edges,
+    re_rate,
+    re_net,
+    re_snr,
+    sigma,
+    bins,
+    gap_int=None,
+    bak=None,
+    bak_err=None,
+):
+    """Render and write ``signal.pdf`` via :class:`SignalPlotter`."""
+
+    with plt_rc_context():
+        plotter = SignalPlotter()
+        if gap_int:
+            plotter.set_gaps(gap_int, bins)
+        plotter.plot_curve(time, rate, net, bak=bak, bak_err=bak_err)
+        plotter.plot_block(edges, re_rate, re_net)
+        plotter.plot_snr(edges, re_snr, sigma)
+        plotter.save(savepath + '/signal.pdf')
 
 
 class pgSignal:
@@ -51,7 +215,7 @@ class pgSignal:
 
     Two construction paths are supported. The default :meth:`__init__`
     starts from raw event time-stamps and runs two passes of
-    :meth:`bblock` → :meth:`calsnr` → :meth:`sorting` →
+    :meth:`bblock` -> :meth:`calsnr` -> :meth:`sorting` ->
     :meth:`polyfit` (wrapped in :meth:`loop`); pass 1 seeds the
     background from a drpls :meth:`basefit` so the first :meth:`bblock`
     already accounts for non-stationary background via time rescaling,
@@ -59,7 +223,7 @@ class pgSignal:
     :meth:`from_components` instead stacks pre-polyfit'd component
     instances that share the same binning, producing a composite-poly
     pipeline that runs only the second pass --
-    :meth:`bblock` → :meth:`calsnr` → :meth:`sorting` -- since the
+    :meth:`bblock` -> :meth:`calsnr` -> :meth:`sorting` -- since the
     background is already fixed.
 
     Attributes:
@@ -119,27 +283,59 @@ class pgSignal:
                 exceeds its bin width.
         """
 
-        self.ts = np.array(ts).astype(float)
-        self.bins = np.array(bins).astype(float)
+        ts_arr = np.array(ts, dtype=float, copy=True)
+        bins_arr, lbins, rbins, binsize, exp_arr = parse_bin_grid(bins, exp=exp)
+        cts, _ = np.histogram(ts_arr, bins=bins_arr)
+        self._init_grid_state(
+            ts_arr,
+            bins_arr,
+            lbins,
+            rbins,
+            binsize,
+            exp_arr,
+            np.array(cts).astype(int),
+            ignore=ignore,
+            gap_int=None,
+        )
 
-        if self.bins.ndim != 1 or self.bins.size < 2:
-            raise TypeError('expected bins to be one-dimensional bin edges')
+    @staticmethod
+    def _normalize_ignore(ignore):
+        """Coerce a user-supplied ``ignore`` argument into the nested form.
 
-        cts, _ = np.histogram(self.ts, bins=self.bins)
-        self.cts = np.array(cts).astype(int)
+        Accepts either a bare numeric pair ``[low, high]`` (wrapped to
+        ``[[low, high]]``) or an iterable of such pairs. Each pair is
+        cast to a list of Python floats so downstream code can iterate
+        uniformly. ``None`` passes through.
 
-        self.lbins = self.bins[:-1]
-        self.rbins = self.bins[1:]
-        self.binsize = self.bins[1:] - self.bins[:-1]
-        self.exp = self.binsize if exp is None else np.asarray(exp, dtype=float)
+        Args:
+            ignore: ``None``, ``[low, high]``, or ``[[low, high], ...]``.
 
-        if (self.exp.size + 1) != self.bins.size:
-            raise TypeError('expected size(exp) + 1 = size(bins)')
-        if not (self.exp <= self.binsize).all():
-            raise TypeError('expected exp <= binsize')
+        Returns:
+            ``None`` or a list ``[[low, high], ...]``.
+        """
 
+        if ignore is None:
+            return None
+
+        seq = list(ignore)
+
+        if len(seq) == 2 and np.isscalar(seq[0]) and np.isscalar(seq[1]):
+            return [[float(seq[0]), float(seq[1])]]
+        return [[float(low), float(upp)] for low, upp in seq]
+
+    def _init_grid_state(
+        self, ts, bins, lbins, rbins, binsize, exp, cts, ignore=None, gap_int=None, bkg_fixed=False
+    ):
+        """Populate core bin geometry, initial rates, and empty stage caches."""
+
+        self.ts = ts
+        self.bins = bins
+        self.lbins = lbins
+        self.rbins = rbins
+        self.binsize = binsize
+        self.exp = exp
+        self.cts = cts
         self.ignore = self._normalize_ignore(ignore)
-
         self.time = (self.lbins + self.rbins) / 2
         self.rate = self.cts / self.exp
 
@@ -159,8 +355,8 @@ class pgSignal:
         self.poly_res = None
 
         self.obj_list = None
-        self.gap_int = None
-        self.bkg_fixed = False
+        self.gap_int = gap_int
+        self.bkg_fixed = bkg_fixed
 
     @classmethod
     def frombin(cls, cts, bins, exp=None, ignore=None, random_seed=450001):
@@ -209,66 +405,27 @@ class pgSignal:
                 exposure exceeds its bin width.
         """
 
-        cts = np.asarray(cts, dtype=float)
-        bins = np.asarray(bins, dtype=float)
-
-        if bins.ndim != 1 or bins.size != (cts.size + 1):
-            raise TypeError('expected size(bins) = size(cts)+1')
+        cts = np.array(cts, dtype=float, copy=True)
+        bins, lbins, rbins, binsize, exp_arr = parse_bin_grid(bins, exp=exp, n_counts=cts.size)
 
         nan_mask = np.isnan(cts)
-        gap_int = None
-        if nan_mask.any():
-            raw_nan = [[float(bins[i]), float(bins[i + 1])] for i in np.where(nan_mask)[0]]
-            gap_int = union(raw_nan)
-
+        gap_int = _extract_gap_intervals(bins, nan_mask)
         rng = np.random.default_rng(random_seed)
-        # No synthetic events for NaN bins; for everything else fall back to int(n).
-        chunks = []
-        for t1, t2, n, is_gap in zip(bins[:-1], bins[1:], cts, nan_mask, strict=False):
-            if is_gap:
-                continue
-            chunks.append(rng.random(size=int(n)) * (t2 - t1) + t1)
-        ts = np.concatenate(chunks) if chunks else np.array([])
+        ts = _synthesize_bin_events(lbins, rbins, cts, nan_mask, rng)
 
-        # Build the instance directly so the NaN placeholders survive; the raw
-        # __init__ path would re-derive cts from ts via np.histogram and lose
-        # them (histogram outputs int and zeros NaN-bins by construction).
+        # build directly so NaN placeholders survive without re-histogramming
         inst = cls.__new__(cls)
-        inst.ts = ts.astype(float)
-        inst.bins = bins
-        inst.lbins = bins[:-1]
-        inst.rbins = bins[1:]
-        inst.binsize = inst.rbins - inst.lbins
-        inst.exp = inst.binsize if exp is None else np.asarray(exp, dtype=float)
-
-        if (inst.exp.size + 1) != inst.bins.size:
-            raise TypeError('expected size(exp) + 1 = size(bins)')
-        if not (inst.exp <= inst.binsize).all():
-            raise TypeError('expected exp <= binsize')
-
-        inst.cts = cts if nan_mask.any() else cts.astype(int)
-        inst.ignore = cls._normalize_ignore(ignore)
-        inst.time = (inst.lbins + inst.rbins) / 2
-        inst.rate = inst.cts / inst.exp  # NaN at gap bins propagates from here
-
-        inst.ini_res = {
-            'time': inst.time,
-            'cts': inst.cts,
-            'rate': inst.rate,
-            'exp': inst.exp,
-            'bins': inst.bins,
-            'ignore': inst.ignore,
-        }
-
-        inst.base_res = None
-        inst.block_res = None
-        inst.snr_res = None
-        inst.sort_res = None
-        inst.poly_res = None
-
-        inst.obj_list = None
-        inst.gap_int = gap_int
-        inst.bkg_fixed = False
+        inst._init_grid_state(
+            ts.astype(float),
+            bins,
+            lbins,
+            rbins,
+            binsize,
+            exp_arr,
+            cts if nan_mask.any() else cts.astype(int),
+            ignore=ignore,
+            gap_int=gap_int,
+        )
 
         return inst
 
@@ -281,8 +438,8 @@ class pgSignal:
         ``bcts_err``, ``bak``, ``bak_err``, ``net``, ``net_err``,
         ``ncts``, ``ncts_err``). The returned instance carries summed
         per-bin arrays, a :class:`~.polynomial.CompositePolynomial`
-        background model, and is ready for :meth:`bblock` →
-        :meth:`calsnr` → :meth:`sorting` -- :meth:`polyfit` /
+        background model, and is ready for :meth:`bblock` ->
+        :meth:`calsnr` -> :meth:`sorting` -- :meth:`polyfit` /
         :meth:`basefit` are not applicable.
 
         Args:
@@ -301,92 +458,79 @@ class pgSignal:
             ValueError: If bin edges differ across entries.
         """
 
+        comp_list = list(obj_list)
+        if len(comp_list) == 0:
+            raise ValueError('obj_list cannot be empty')
+
         required = ('bcts', 'bcts_err', 'bak', 'bak_err', 'net', 'net_err', 'ncts', 'ncts_err')
-        for obj in obj_list:
-            if not isinstance(obj, pgSignal):
+        for comp in comp_list:
+            if not isinstance(comp, pgSignal):
                 raise TypeError('expected obj_list contains pgSignal objects')
-            missing = [a for a in required if not hasattr(obj, a)]
+            missing = [attr for attr in required if not hasattr(comp, attr)]
             if missing:
                 raise RuntimeError(
                     'each pgSignal in obj_list must have run polyfit() first; '
                     f'missing attributes: {missing}'
                 )
 
-        base_bins = obj_list[0].bins
-        for obj in obj_list[1:]:
-            if not np.array_equal(obj.bins, base_bins):
+        base_bins = comp_list[0].bins
+        base_exp = comp_list[0].exp
+        for comp in comp_list[1:]:
+            if not np.array_equal(comp.bins, base_bins):
                 raise ValueError('all pgSignal objects in obj_list must share the same bins')
+            if not np.allclose(comp.exp, base_exp):
+                raise ValueError('all pgSignal objects in obj_list must share the same exp')
 
         inst = cls.__new__(cls)
-        inst.obj_list = list(obj_list)
+        inst.obj_list = comp_list
 
-        inst.ts = np.concatenate([obj.ts for obj in obj_list])
-        inst.bins = obj_list[0].bins
+        gap_pool = [pair for comp in comp_list if comp.gap_int for pair in comp.gap_int]
+        inst.gap_int = union(gap_pool) if gap_pool else None
 
-        inst.lbins = obj_list[0].lbins
-        inst.rbins = obj_list[0].rbins
-        inst.binsize = obj_list[0].binsize
-        inst.exp = obj_list[0].exp
+        ts_concat = np.concatenate([comp.ts for comp in comp_list])
+        if inst.gap_int and ts_concat.size > 0:
+            in_gap = np.zeros(ts_concat.size, dtype=bool)
+            for low, upp in inst.gap_int:
+                in_gap |= (ts_concat >= low) & (ts_concat < upp)
+            ts_concat = ts_concat[~in_gap]
+        inst.ts = ts_concat
+        inst.bins = comp_list[0].bins
+        inst.lbins = comp_list[0].lbins
+        inst.rbins = comp_list[0].rbins
+        inst.binsize = comp_list[0].binsize
+        inst.exp = comp_list[0].exp
+        inst.time = comp_list[0].time
 
-        inst.time = obj_list[0].time
-        inst.cts = np.sum([obj.cts for obj in obj_list], axis=0)
-        inst.rate = np.sum([obj.rate for obj in obj_list], axis=0)
+        inst.cts = np.sum([comp.cts for comp in comp_list], axis=0)
+        inst.rate = np.sum([comp.rate for comp in comp_list], axis=0)
 
-        inst.bcts = np.sum([obj.bcts for obj in obj_list], axis=0)
-        inst.bcts_err = np.sqrt(np.sum([obj.bcts_err**2 for obj in obj_list], axis=0))
-        inst.bak = np.sum([obj.bak for obj in obj_list], axis=0)
-        inst.bak_err = np.sqrt(np.sum([obj.bak_err**2 for obj in obj_list], axis=0))
+        inst.bcts = np.sum([comp.bcts for comp in comp_list], axis=0)
+        inst.bcts_err = np.sqrt(np.sum([comp.bcts_err**2 for comp in comp_list], axis=0))
+        inst.bak = np.sum([comp.bak for comp in comp_list], axis=0)
+        inst.bak_err = np.sqrt(np.sum([comp.bak_err**2 for comp in comp_list], axis=0))
 
-        inst.net = np.sum([obj.net for obj in obj_list], axis=0)
-        inst.net_err = np.sqrt(np.sum([obj.net_err**2 for obj in obj_list], axis=0))
-
-        inst.ncts = np.sum([obj.ncts for obj in obj_list], axis=0)
-        inst.ncts_err = np.sqrt(np.sum([obj.ncts_err**2 for obj in obj_list], axis=0))
+        inst.net = np.sum([comp.net for comp in comp_list], axis=0)
+        inst.net_err = np.sqrt(np.sum([comp.net_err**2 for comp in comp_list], axis=0))
+        inst.ncts = np.sum([comp.ncts for comp in comp_list], axis=0)
+        inst.ncts_err = np.sqrt(np.sum([comp.ncts_err**2 for comp in comp_list], axis=0))
 
         inst.ignore = None
-
         inst.ini_res = None
         inst.base_res = None
         inst.block_res = None
         inst.snr_res = None
         inst.sort_res = None
 
-        inst.poly = CompositePolynomial([obj.poly for obj in obj_list])
+        inst.poly = CompositePolynomial([comp.poly for comp in comp_list])
         inst.poly_res = {
             'bcts': inst.bcts,
             'bcts_err': inst.bcts_err,
             'bak': inst.bak,
             'bak_err': inst.bak_err,
         }
-
-        gap_pool = [pair for obj in obj_list if obj.gap_int for pair in obj.gap_int]
-        inst.gap_int = union(gap_pool) if gap_pool else None
         inst.bkg_fixed = True
 
         return inst
-
-    @staticmethod
-    def _normalize_ignore(ignore):
-        """Coerce a user-supplied ``ignore`` argument into the nested form.
-
-        Accepts either a bare numeric pair ``[low, high]`` (wrapped to
-        ``[[low, high]]``) or an iterable of such pairs. Each pair is
-        cast to a list of Python floats so downstream code can iterate
-        uniformly. ``None`` passes through.
-
-        Args:
-            ignore: ``None``, ``[low, high]``, or ``[[low, high], ...]``.
-
-        Returns:
-            ``None`` or a list ``[[low, high], ...]``.
-        """
-
-        if ignore is None:
-            return None
-        seq = list(ignore)
-        if len(seq) == 2 and np.isscalar(seq[0]) and np.isscalar(seq[1]):
-            return [[float(seq[0]), float(seq[1])]]
-        return [[float(low), float(upp)] for low, upp in seq]
 
     def get_effective_ignore(self):
         """Resolve which intervals to drop from background fits at the current state.
@@ -410,6 +554,7 @@ class pgSignal:
         """
 
         gap = list(self.gap_int) if self.gap_int else []
+
         if self.ignore is not None:
             return union(list(self.ignore) + gap)
         if self.sort_res is None:
@@ -433,45 +578,35 @@ class pgSignal:
             p0: False-alarm probability passed to ``bayesian_blocks``.
         """
 
-        if self.poly_res is not None:
-
-            def bkg_integral(t):
-                return self.poly.integral(t)[0]
-
-        elif self.base_res is not None:
-            bkg_integral = self.bl.integral
-
-        else:
-            bkg_integral = None
-
-        if len(self.ts) <= 1e4:
-            edges = time_rescaling_bblock(self.ts, p0=p0, bkg_integral=bkg_integral)
-            mode = 'edges'
-        else:
-            # frombin keeps cts as float when NaN gap bins are present so the
-            # missing-data semantic stays distinguishable from a measured zero.
-            # astropy.bayesian_blocks(fitness='events') rejects non-integer
-            # input; ``pos`` already filters NaN via ``> 0`` so the surviving
-            # counts are integer-valued and safe to cast for this call.
-            pos = np.where(self.cts > 0)[0]
-            edges = time_rescaling_bblock(
-                self.time[pos], cts=self.cts[pos].astype(int), p0=p0, bkg_integral=bkg_integral
-            )
-            mode = 'full'
-
         lowest = self.time[0] - self.binsize[0] / 2
         highest = self.time[-1] + self.binsize[-1] / 2
-        edges = np.clip(edges, lowest, highest)
-        edges = np.unique(np.concatenate([[lowest], edges, [highest]]))
 
-        gap_eps = np.unique([e for pair in self.gap_int for e in pair]) if self.gap_int else None
-        self.edges = filter_block_edges(
-            edges, np.min(self.binsize) / 1.8, protected=gap_eps, mode=mode
+        if self.poly_res is not None:
+
+            def eval_bkg_integral(t_grid):
+
+                return self.poly.integral(t_grid)[0]
+
+        elif self.base_res is not None:
+            eval_bkg_integral = self.bl.integral
+
+        else:
+            eval_bkg_integral = None
+
+        edges, mode = _run_event_bblock(
+            self.ts,
+            self.time,
+            self.cts,
+            self.lbins,
+            self.rbins,
+            lowest,
+            highest,
+            p0,
+            bkg_integral=eval_bkg_integral,
         )
-
-        self.nblock = len(self.edges) - 1
-        self.re_binsize = self.edges[1:] - self.edges[:-1]
-
+        self.edges, self.nblock, self.re_binsize = _finalize_block_edges(
+            edges, lowest, highest, self.binsize, self.gap_int, mode=mode
+        )
         self.re_cts, _ = np.histogram(self.ts, bins=self.edges)
 
         self.block_res = {'edges': self.edges, 'nblock': self.nblock, 're_binsize': self.re_binsize}
@@ -479,8 +614,7 @@ class pgSignal:
     def basefit(self, weight=None):
         """Fit a smooth baseline via ``drpls`` to seed the first background.
 
-        Runs :meth:`bblock` first when block results are missing. Zero
-        weight is applied to bins inside :meth:`get_effective_ignore`
+        Zero weight is applied to bins inside :meth:`get_effective_ignore`
         (i.e. user-supplied :attr:`ignore` unioned with
         :attr:`gap_int`; :attr:`sort_res` is ``None`` at this stage so
         it does not contribute), and bins with zero counts are excluded
@@ -508,13 +642,25 @@ class pgSignal:
             ignore_idx = indices_in_intervals(self.lbins, self.rbins, exclude)
             weight[ignore_idx] = 0
 
-        pos = np.where(self.cts > 0)[0]
+        pos_idx = np.where(self.cts > 0)[0]
         self.bl = Baseline.set_method('drpls')
-        self.bl.fit(self.time[pos], self.rate[pos], w=weight[pos], lam=None, nk=None)
+        if pos_idx.size >= 2:
+            self.bl.fit(
+                self.time[pos_idx], self.rate[pos_idx], w=weight[pos_idx], lam=None, nk=None
+            )
+        else:
+            warnings.warn(
+                'fewer than 2 positive-count bins for basefit; using constant baseline',
+                UserWarning,
+                stacklevel=2,
+            )
+            fill_val = float(self.rate[pos_idx[0]]) if pos_idx.size == 1 else 0.0
+            self.bl.fit(self.time, np.full_like(self.time, fill_val))
         self.bak = self.bl.val(self.time)
         self.bcts = self.bak * self.exp
+        self.bcts_err = None
 
-        self.base_res = {'bcts': self.bcts + 0, 'bak': self.bak + 0}
+        self.base_res = {'bcts': self.bcts.copy(), 'bak': self.bak.copy()}
 
     def calsnr(self):
         """Integrate the background over each block and compute Poisson-Gauss SNR.
@@ -522,9 +668,12 @@ class pgSignal:
         Runs :meth:`basefit` first when baseline results are missing
         (raw-events path only). When :attr:`poly_res` is populated --
         either by :meth:`polyfit` or by :meth:`from_components` --
-        ``self.poly.val(x)`` provides the background model with error
-        propagation; otherwise the baseline is integrated. Populates
-        :attr:`snr`, :attr:`re_snr`, and :attr:`snr_res`.
+        ``self.poly.block_integral`` provides the background integral with
+        error propagation; otherwise the cached baseline antiderivative is
+        evaluated analytically. Block background counts and errors are
+        scaled by the block live-time fraction ``re_exp / re_binsize``.
+        Populates :attr:`re_exp`, :attr:`snr`, :attr:`re_snr`, and
+        :attr:`snr_res`.
         """
 
         if self.block_res is None:
@@ -533,29 +682,29 @@ class pgSignal:
         if self.base_res is None and self.poly_res is None:
             self.basefit()
 
+        self.re_exp = calc_block_exposure(self.edges, self.bins, self.exp)
+        live_frac = self.re_exp / self.re_binsize
+
         if self.poly_res is not None:
             self.re_bcts = np.zeros(self.nblock, dtype=float)
             self.re_bcts_err = np.zeros(self.nblock, dtype=float)
             for i, (left, right) in enumerate(zip(self.edges[:-1], self.edges[1:], strict=False)):
-                self.re_bcts[i], self.re_bcts_err[i] = self.poly.block_integral(left, right)
+                b_int, b_err = self.poly.block_integral(left, right)
+                self.re_bcts[i] = b_int * live_frac[i]
+                self.re_bcts_err[i] = b_err * live_frac[i]
+            bcts_err = getattr(self, 'bcts_err', None)
+            re_bcts_err = self.re_bcts_err
         else:
-            self.re_bcts = np.zeros(self.nblock, dtype=float)
-            for i, (left, right) in enumerate(zip(self.edges[:-1], self.edges[1:], strict=False)):
-                x = np.linspace(left, right, 100)
-                y = self.bl.val(x)
-                self.re_bcts[i] = np.trapezoid(y, x)
+            raw_bcts = self.bl.integral(self.edges[1:]) - self.bl.integral(self.edges[:-1])
+            self.re_bcts = np.asarray(raw_bcts, dtype=float) * live_frac
+            self.bcts_err = None
+            self.re_bcts_err = None
+            bcts_err = None
+            re_bcts_err = None
 
-        bcts_err = getattr(self, 'bcts_err', None)
-        self.snr = np.zeros_like(self.binsize)
-        for i in range(len(self.binsize)):
-            err_i = None if bcts_err is None else bcts_err[i]
-            self.snr[i] = pg_snr(self.cts[i], self.bcts[i], err_i)
-
-        re_bcts_err = getattr(self, 're_bcts_err', None)
-        self.re_snr = np.zeros_like(self.re_binsize)
-        for i in range(len(self.re_binsize)):
-            err_i = None if re_bcts_err is None else re_bcts_err[i]
-            self.re_snr[i] = pg_snr(self.re_cts[i], self.re_bcts[i], err_i)
+        self.snr = calc_pg_snr(self.cts, self.bcts, bcts_err)
+        self.re_snr = calc_pg_snr(self.re_cts, self.re_bcts, re_bcts_err)
+        _mask_gap_block_snr(self.re_snr, self.edges, self.gap_int)
 
         self.snr_res = {
             'snr': self.snr,
@@ -574,53 +723,20 @@ class pgSignal:
         :meth:`polyfit` can exclude them from the background fit.
         Populates ``*_idx``/``*_int`` attributes plus :attr:`sort_res`.
         Also walks the per-block SNR to detect contiguous pulse intervals
-        (see :func:`~.signal_utils.detect_pulses_by_snr`), populating
+        (see :func:`~.signal_util.detect_pulses_by_snr`), populating
         :attr:`pstart`, :attr:`pstop`, :attr:`pulse`, and
         ``sort_res['pulse']``.
 
         Args:
             sigma: Detection threshold in units of SNR.
             mp: When ``True``, keep multiple separate pulse intervals.
-                When ``False``, merge all intervals into one and emit a
-                warning if more than one interval is found.
+                When ``False``, collapse all intervals into one span.
         """
 
         if self.snr_res is None:
             self.calsnr()
 
-        self.sigma = sigma
-        re = classify_bins(self.re_snr, self.edges[:-1], self.edges[1:], sigma)
-        self.re_sig_idx, self.re_bkg_idx, self.re_bad_idx = (
-            re['sig_idx'],
-            re['bkg_idx'],
-            re['bad_idx'],
-        )
-        self.re_sig_int, self.re_bkg_int, self.re_bad_int = (
-            re['sig_int'],
-            re['bkg_int'],
-            re['bad_int'],
-        )
-
-        bn = classify_bins(self.snr, self.lbins, self.rbins, sigma)
-        self.sig_idx, self.bkg_idx, self.bad_idx = bn['sig_idx'], bn['bkg_idx'], bn['bad_idx']
-        self.sig_int, self.bkg_int, self.bad_int = bn['sig_int'], bn['bkg_int'], bn['bad_int']
-
-        self.re_bad_index = indices_in_intervals(self.lbins, self.rbins, self.re_bad_int)
-        self.re_sig_index = indices_in_intervals(self.lbins, self.rbins, self.re_sig_int)
-
-        self.ignore_int = union(self.re_bad_int + self.re_sig_int)
-
-        self.pstart, self.pstop = detect_pulses_by_snr(self.re_snr, self.edges, sigma, mp=mp)
-        self.pulse = [[p1, p2] for p1, p2 in zip(self.pstart, self.pstop, strict=False)]
-
-        self.sort_res = {
-            'sigma': self.sigma,
-            'ignore': self.ignore_int,
-            're_bkg': (self.re_bkg_int, self.re_bkg_idx),
-            're_sig': (self.re_sig_int, self.re_sig_idx, self.re_sig_index),
-            're_bad': (self.re_bad_int, self.re_bad_idx, self.re_bad_index),
-            'pulse': self.pulse,
-        }
+        _apply_sorting(self, sigma, mp, include_ignore=True)
 
     def polyfit(self, deg=None):
         """Refit the background as a polynomial over non-signal bins.
@@ -657,15 +773,40 @@ class pgSignal:
         if self.sort_res is None and self.ignore is None:
             self.sorting()
 
-        ignore = self.get_effective_ignore()
-        ignore_idx = indices_in_intervals(self.lbins, self.rbins, ignore)
+        eff_ignore = self.get_effective_ignore()
+        ignore_idx = indices_in_intervals(self.lbins, self.rbins, eff_ignore)
 
         notice_time = np.delete(self.time, ignore_idx)
         notice_rate = np.delete(self.rate, ignore_idx)
         notice_exp = np.delete(self.exp, ignore_idx)
 
+        fit_deg = deg
+        if notice_time.size == 0:
+            finite_mask = np.isfinite(self.rate)
+            if np.any(finite_mask):
+                warnings.warn(
+                    'no unignored bins available for polyfit; falling back to all finite bins',
+                    UserWarning,
+                    stacklevel=2,
+                )
+                notice_time = self.time[finite_mask]
+                notice_rate = self.rate[finite_mask]
+                notice_exp = self.exp[finite_mask]
+            else:
+                warnings.warn(
+                    'no finite bins available for polyfit; falling back to zero background',
+                    UserWarning,
+                    stacklevel=2,
+                )
+                notice_time = self.time
+                notice_rate = np.zeros_like(self.time)
+                notice_exp = self.exp
+                fit_deg = 0
+        if notice_time.size == 1 and fit_deg is None:
+            fit_deg = 0
+
         self.poly = Polynomial.set_method('2pass')
-        self.poly.fit(notice_time, notice_rate, deg=deg, dx=notice_exp)
+        self.poly.fit(notice_time, notice_rate, deg=fit_deg, dx=notice_exp)
         self.bak, self.bak_err = self.poly.val(self.time)
 
         self.bcts = self.bak * self.exp
@@ -723,38 +864,28 @@ class pgSignal:
         if self.poly_res is None:
             raise RuntimeError('rebin requires polyfit() (or from_components()) to have run')
 
-        inst = type(self).__new__(type(self))
-
-        inst.ts = self.ts
-
-        bins = np.asarray(bins, dtype=float)
-        inst.bins = bins
-
-        inst.lbins = bins[:-1]
-        inst.rbins = bins[1:]
-        inst.binsize = inst.rbins - inst.lbins
-        inst.exp = inst.binsize if exp is None else np.asarray(exp, dtype=float)
-
-        if (inst.exp.size + 1) != inst.bins.size:
-            raise TypeError('expected size(exp) + 1 = size(bins)')
-        if not (inst.exp <= inst.binsize).all():
-            raise TypeError('expected exp <= binsize')
-
-        cts, _ = np.histogram(inst.ts, bins=bins)
-        # frombin marks missing-data bins with NaN and synthesizes no events
-        # there; re-histogramming ts alone would resurrect them as 0. Re-flag
-        # fine bins inside the gap intervals as NaN so the missing-data
-        # semantic survives and rate/net/ncts propagate NaN. Gap-free sources
-        # keep integer counts, matching __init__/frombin.
-        inst.gap_int = self.gap_int
-        if inst.gap_int:
+        bins_arr, lbins, rbins, binsize, exp_arr = parse_bin_grid(bins, exp=exp)
+        cts, _ = np.histogram(self.ts, bins=bins_arr)
+        # re-flag fine bins inside gap intervals as NaN so missing-data
+        # semantics survive re-histogramming
+        if self.gap_int:
             cts = cts.astype(float)
-            gap_idx = indices_in_intervals(inst.lbins, inst.rbins, inst.gap_int)
+            gap_idx = indices_in_intervals(lbins, rbins, self.gap_int)
             cts[gap_idx] = np.nan
 
-        inst.time = (inst.lbins + inst.rbins) / 2
-        inst.cts = cts
-        inst.rate = inst.cts / inst.exp
+        inst = type(self).__new__(type(self))
+        inst._init_grid_state(
+            self.ts,
+            bins_arr,
+            lbins,
+            rbins,
+            binsize,
+            exp_arr,
+            cts,
+            ignore=self.ignore,
+            gap_int=self.gap_int,
+            bkg_fixed=True,
+        )
 
         inst.poly = self.poly
         inst.bak, inst.bak_err = self.poly.val(inst.time)
@@ -766,22 +897,6 @@ class pgSignal:
         inst.ncts = inst.net * inst.exp
         inst.ncts_err = inst.net_err * inst.exp
 
-        inst.ignore = self.ignore
-
-        inst.ini_res = {
-            'time': inst.time,
-            'cts': inst.cts,
-            'rate': inst.rate,
-            'exp': inst.exp,
-            'bins': inst.bins,
-            'ignore': inst.ignore,
-        }
-
-        inst.base_res = None
-        inst.block_res = None
-        inst.snr_res = None
-        inst.sort_res = None
-
         inst.poly_res = dict(self.poly_res)
         inst.poly_res.update(
             {
@@ -792,33 +907,32 @@ class pgSignal:
             }
         )
 
-        inst.obj_list = None
-        inst.bkg_fixed = True
-
         return inst
 
     def loop(self, p0=0.05, sigma=3, deg=None, iter=False, mp=True):
         """Run the full two-pass pipeline.
 
-        Raw-events instances run two passes of ``bblock → calsnr →
-        sorting → polyfit``: pass 1 seeds the background from a drpls
-        baseline (so the very first :meth:`bblock` already accounts for
-        non-stationary background via time rescaling); pass 2 refines
-        with the polynomial obtained in pass 1. With ``iter_polyfit``
-        enabled, pass 2's ``calsnr → sorting → polyfit`` triple is
-        repeated (without a fresh :meth:`bblock`) until the auto-derived
-        ignore intervals stabilize, capped at 10 iterations to bound
-        runtime against pathological oscillation. Composite instances
-        skip pass 1 entirely and never call :meth:`polyfit` since the
-        background is fixed at :meth:`from_components` time.
+        Raw-events instances reset prior auto-derived stage results on
+        entry (preserving user ``ignore`` and ``gap_int``) and run two
+        passes of ``bblock -> calsnr -> sorting -> polyfit``: pass 1 seeds
+        the background from a drpls baseline (so the very first
+        :meth:`bblock` already accounts for non-stationary background via
+        time rescaling); pass 2 refines with the polynomial obtained in
+        pass 1 and refreshes :meth:`calsnr` / :meth:`sorting` after the
+        final :meth:`polyfit` so all stage dictionaries stay consistent. With ``iter=True``,
+        the ``bblock -> calsnr -> sorting -> polyfit`` cycle repeats up to
+        10 times until the auto-derived ignore intervals stabilize.
+        Composite instances skip pass 1 entirely and never call
+        :meth:`polyfit` since the background is fixed at
+        :meth:`from_components` time.
 
         Args:
             p0: False-alarm probability for Bayesian blocks.
             sigma: Detection threshold for bin classification.
             deg: Polynomial degree for the background refit (``None``
                 enables BIC selection); ignored on composite instances.
-            iter: When ``True``, repeat the full ``bblock →
-                calsnr → sorting → polyfit`` pass after pass 2 until
+            iter: When ``True``, repeat the full ``bblock ->
+                calsnr -> sorting -> polyfit`` pass after pass 2 until
                 the ignore intervals stabilize. Each iteration re-runs
                 :meth:`bblock` with the latest polynomial so the edges
                 stay consistent with the background estimate. Ignored
@@ -830,14 +944,25 @@ class pgSignal:
         bkg_is_fixed = getattr(self, 'bkg_fixed', False)
 
         if not bkg_is_fixed:
-            # Pass 1: drpls baseline as background seed.
+            # reset auto-derived state so repeated loop() calls match a fresh instance
+            self.base_res = None
+            self.block_res = None
+            self.snr_res = None
+            self.sort_res = None
+            self.poly_res = None
+            self.bl = None
+            self.poly = None
+            self.bcts_err = None
+            self.re_bcts_err = None
+
+            # pass 1: drpls baseline as background seed
             self.basefit()
             self.bblock(p0)
             self.calsnr()
             self.sorting(sigma, mp=mp)
             self.polyfit(deg)
 
-        # Pass 2: polynomial as background. Composite instances enter here directly.
+        # pass 2: polynomial as background (composite instances enter here directly)
         self.bblock(p0)
         self.calsnr()
         self.sorting(sigma, mp=mp)
@@ -848,21 +973,25 @@ class pgSignal:
         self.polyfit(deg)
 
         if iter:
-            for _ in range(10):
+            for _ in range(_MAX_LOOP_ITERS):
                 prev_ignore = list(self.sort_res['ignore'])
                 self.bblock(p0)
                 self.calsnr()
                 self.sorting(sigma, mp=mp)
                 self.polyfit(deg)
-                if intervals_equal(prev_ignore, self.sort_res['ignore']):
+                if is_same_intervals(prev_ignore, self.sort_res['ignore']):
                     break
+
+        # refresh SNR and classification to match the final polyfit background
+        self.calsnr()
+        self.sorting(sigma, mp=mp)
 
     def save_tau_diagnostic(self, savepath):
         """Save a 2-panel time-rescaling diagnostic PDF for debugging.
 
         Thin wrapper that checks the precondition (polynomial background
         must exist) and delegates rendering to
-        :func:`~.signal_utils.plot_tau_diagnostic`. See that function
+        :func:`~.signal_util.plot_tau_diagnostic`. See that function
         for the panel layout and interpretation.
 
         Args:
@@ -889,7 +1018,7 @@ class pgSignal:
         are only written when populated (i.e. on the raw-events path);
         ``block_res`` / ``snr_res`` / ``sort_res`` / ``poly_res`` are
         always written. The PDF (``signal.pdf``) is a two-panel figure
-        rendered through :class:`~.signal_utils.SignalPlotter`: total
+        rendered through :class:`~.signal_util.SignalPlotter`: total
         rate + Bayesian blocks on top, net rate + class-colored block
         SNR on the bottom.
 
@@ -912,17 +1041,25 @@ class pgSignal:
         json_dump(self.sort_res, savepath + '/sort_res.json')
         json_dump(self.poly_res, savepath + '/poly_res.json')
 
-        re_rate = self.re_cts / self.re_binsize
-        re_net = (self.re_cts - self.re_bcts) / self.re_binsize
+        re_exp = getattr(self, 're_exp', self.re_binsize)
+        re_rate = self.re_cts / re_exp
+        re_net = (self.re_cts - self.re_bcts) / re_exp
 
-        with plt_rc_context():
-            fig = SignalPlotter()
-            if self.gap_int:
-                fig.set_gaps(self.gap_int, self.bins)
-            fig.plot_curve(self.time, self.rate, self.net, bak=self.bak, bak_err=self.bak_err)
-            fig.plot_block(self.edges, re_rate, re_net)
-            fig.plot_snr(self.edges, self.re_snr, self.sigma)
-            fig.save(savepath + '/signal.pdf')
+        _save_signal_plot(
+            savepath,
+            self.time,
+            self.rate,
+            self.net,
+            self.edges,
+            re_rate,
+            re_net,
+            self.re_snr,
+            self.sigma,
+            self.bins,
+            gap_int=self.gap_int,
+            bak=self.bak,
+            bak_err=self.bak_err,
+        )
 
 
 class ppSignal:
@@ -969,34 +1106,45 @@ class ppSignal:
                 exceeds its bin width.
         """
 
-        self.ts = np.array(ts).astype(float)
-        self.bts = np.array(bts).astype(float)
-        self.bins = np.array(bins).astype(float)
+        ts_arr = np.array(ts, dtype=float, copy=True)
+        bts_arr = np.array(bts, dtype=float, copy=True)
+        backscale = validate_scalar('backscale', backscale, float, gt=0.0)
+
+        bins_arr, lbins, rbins, binsize, exp_arr = parse_bin_grid(bins, exp=exp)
+        cts, _ = np.histogram(ts_arr, bins=bins_arr)
+        bcts, _ = np.histogram(bts_arr, bins=bins_arr)
+        self._init_grid_state(
+            ts_arr,
+            bts_arr,
+            bins_arr,
+            lbins,
+            rbins,
+            binsize,
+            exp_arr,
+            np.array(cts).astype(int),
+            np.array(bcts).astype(int),
+            float(backscale),
+            gap_int=None,
+        )
+
+    def _init_grid_state(
+        self, ts, bts, bins, lbins, rbins, binsize, exp, cts, bcts, backscale, gap_int=None
+    ):
+        """Populate core bin geometry, Poisson rates/errors, and empty stage caches."""
+
+        self.ts = ts
+        self.bts = bts
+        self.bins = bins
         self.backscale = backscale
+        self.lbins = lbins
+        self.rbins = rbins
+        self.binsize = binsize
+        self.exp = exp
 
-        if self.bins.ndim != 1 or self.bins.size < 2:
-            raise TypeError('expected bins to be one-dimensional bin edges')
-
-        cts, _ = np.histogram(self.ts, bins=self.bins)
-        self.cts = np.array(cts).astype(int)
+        self.cts = cts
         self.cts_err = np.sqrt(self.cts)
-
-        bcts, _ = np.histogram(self.bts, bins=self.bins)
-        self.bcts = np.array(bcts).astype(int)
+        self.bcts = bcts
         self.bcts_err = np.sqrt(self.bcts)
-
-        self.lbins = self.bins[:-1]
-        self.rbins = self.bins[1:]
-        self.binsize = self.bins[1:] - self.bins[:-1]
-        if exp is None:
-            self.exp = self.binsize
-        else:
-            self.exp = np.array(exp).astype(float)
-
-        if (self.exp.size + 1) != self.bins.size:
-            raise TypeError('expected size(exp) + 1 = size(bins)')
-        if not (self.exp <= self.binsize).all():
-            raise TypeError('expected exp <= binsize')
 
         self.time = (self.lbins + self.rbins) / 2
         self.rate = self.cts / self.exp
@@ -1025,8 +1173,7 @@ class ppSignal:
         self.block_res = None
         self.snr_res = None
         self.sort_res = None
-
-        self.gap_int = None
+        self.gap_int = gap_int
 
     @classmethod
     def frombin(cls, cts, bcts, bins, backscale=1, exp=None, random_seed=450001):
@@ -1064,89 +1211,35 @@ class ppSignal:
                 exposure exceeds its bin width.
         """
 
-        cts = np.asarray(cts, dtype=float)
-        bcts = np.asarray(bcts, dtype=float)
-        bins = np.asarray(bins, dtype=float)
+        cts = np.array(cts, dtype=float, copy=True)
+        bcts = np.array(bcts, dtype=float, copy=True)
+        if bcts.shape != cts.shape:
+            raise ValueError('expected bcts and cts to have the same shape')
+        backscale = validate_scalar('backscale', backscale, float, gt=0.0)
 
-        if bins.ndim != 1 or bins.size != (cts.size + 1):
-            raise TypeError('expected size(bins) = size(cts)+1')
+        bins, lbins, rbins, binsize, exp_arr = parse_bin_grid(bins, exp=exp, n_counts=cts.size)
 
         nan_mask = np.isnan(cts) | np.isnan(bcts)
-        gap_int = None
-        if nan_mask.any():
-            raw_nan = [[float(bins[i]), float(bins[i + 1])] for i in np.where(nan_mask)[0]]
-            gap_int = union(raw_nan)
-
+        gap_int = _extract_gap_intervals(bins, nan_mask)
         rng = np.random.default_rng(random_seed)
-        # No synthetic events for gap bins; for everything else fall back to int(n).
-        ts_chunks = []
-        for t1, t2, n, is_gap in zip(bins[:-1], bins[1:], cts, nan_mask, strict=False):
-            if is_gap:
-                continue
-            ts_chunks.append(rng.random(size=int(n)) * (t2 - t1) + t1)
-        ts = np.concatenate(ts_chunks) if ts_chunks else np.array([])
+        ts = _synthesize_bin_events(lbins, rbins, cts, nan_mask, rng)
+        bts = _synthesize_bin_events(lbins, rbins, bcts, nan_mask, rng)
 
-        bts_chunks = []
-        for t1, t2, n, is_gap in zip(bins[:-1], bins[1:], bcts, nan_mask, strict=False):
-            if is_gap:
-                continue
-            bts_chunks.append(rng.random(size=int(n)) * (t2 - t1) + t1)
-        bts = np.concatenate(bts_chunks) if bts_chunks else np.array([])
-
-        # Build the instance directly so the NaN placeholders survive; the raw
-        # __init__ path would re-derive cts/bcts from ts/bts via np.histogram
-        # and lose them (histogram outputs int and zeros gap bins by construction).
+        # build directly so NaN placeholders survive without re-histogramming
         inst = cls.__new__(cls)
-        inst.ts = ts.astype(float)
-        inst.bts = bts.astype(float)
-        inst.bins = bins
-        inst.backscale = backscale
-
-        inst.cts = cts if nan_mask.any() else cts.astype(int)
-        inst.cts_err = np.sqrt(inst.cts)
-
-        inst.bcts = bcts if nan_mask.any() else bcts.astype(int)
-        inst.bcts_err = np.sqrt(inst.bcts)
-
-        inst.lbins = bins[:-1]
-        inst.rbins = bins[1:]
-        inst.binsize = inst.rbins - inst.lbins
-        inst.exp = inst.binsize if exp is None else np.asarray(exp, dtype=float)
-
-        if (inst.exp.size + 1) != inst.bins.size:
-            raise TypeError('expected size(exp) + 1 = size(bins)')
-        if not (inst.exp <= inst.binsize).all():
-            raise TypeError('expected exp <= binsize')
-
-        inst.time = (inst.lbins + inst.rbins) / 2
-        inst.rate = inst.cts / inst.exp  # NaN at gap bins propagates from here
-        inst.rate_err = inst.cts_err / inst.exp
-
-        inst.bak = inst.bcts * inst.backscale / inst.exp
-        inst.bak_err = inst.bcts_err * inst.backscale / inst.exp
-
-        inst.net = inst.rate - inst.bak
-        inst.net_err = np.sqrt(inst.rate_err**2 + inst.bak_err**2)
-
-        inst.ncts = inst.net * inst.exp
-        inst.ncts_err = inst.net_err * inst.exp
-
-        inst.ini_res = {
-            'cts': inst.cts,
-            'bcts': inst.bcts,
-            'time': inst.time,
-            'rate': inst.rate,
-            'bak': inst.bak,
-            'exp': inst.exp,
-            'backscale': inst.backscale,
-            'bins': inst.bins,
-        }
-
-        inst.block_res = None
-        inst.snr_res = None
-        inst.sort_res = None
-
-        inst.gap_int = gap_int
+        inst._init_grid_state(
+            ts.astype(float),
+            bts.astype(float),
+            bins,
+            lbins,
+            rbins,
+            binsize,
+            exp_arr,
+            cts if nan_mask.any() else cts.astype(int),
+            bcts if nan_mask.any() else bcts.astype(int),
+            float(backscale),
+            gap_int=gap_int,
+        )
 
         return inst
 
@@ -1163,56 +1256,35 @@ class ppSignal:
             p0: False-alarm probability passed to ``bayesian_blocks``.
         """
 
-        if len(self.ts) <= 1e4:
-            edges = bayesian_blocks(self.ts, fitness='events', p0=p0)
-            mode = 'edges'
-        else:
-            # frombin keeps cts as float when NaN gap bins are present so the
-            # missing-data semantic stays distinguishable from a measured zero.
-            # astropy.bayesian_blocks(fitness='events') rejects non-integer
-            # input; ``pos`` already filters NaN via ``> 0`` so the surviving
-            # counts are integer-valued and safe to cast for this call.
-            pos = np.where(self.cts > 0)[0]
-            edges = bayesian_blocks(
-                self.time[pos], self.cts[pos].astype(int), fitness='events', p0=p0
-            )
-            mode = 'full'
-
         lowest = self.time[0] - self.binsize[0] / 2
         highest = self.time[-1] + self.binsize[-1] / 2
-        edges = np.clip(edges, lowest, highest)
-        edges = np.unique(np.concatenate([[lowest], edges, [highest]]))
 
-        gap_eps = np.unique([e for pair in self.gap_int for e in pair]) if self.gap_int else None
-        self.edges = filter_block_edges(
-            edges, np.min(self.binsize) / 1.8, protected=gap_eps, mode=mode
+        edges, mode = _run_event_bblock(
+            self.ts, self.time, self.cts, self.lbins, self.rbins, lowest, highest, p0
         )
-        self.nblock = len(self.edges) - 1
-        self.re_binsize = self.edges[1:] - self.edges[:-1]
-
+        self.edges, self.nblock, self.re_binsize = _finalize_block_edges(
+            edges, lowest, highest, self.binsize, self.gap_int, mode=mode
+        )
         self.block_res = {'edges': self.edges, 'nblock': self.nblock, 're_binsize': self.re_binsize}
 
     def calsnr(self):
         """Compute Poisson-Poisson SNR on raw bins and Bayesian blocks.
 
         Runs :meth:`bblock` first when block results are missing.
-        Populates :attr:`re_cts`, :attr:`re_bcts`, :attr:`snr`,
-        :attr:`re_snr`, and :attr:`snr_res`.
+        Populates :attr:`re_exp`, :attr:`re_cts`, :attr:`re_bcts`,
+        :attr:`snr`, :attr:`re_snr`, and :attr:`snr_res`.
         """
 
         if self.block_res is None:
             self.bblock()
 
+        self.re_exp = calc_block_exposure(self.edges, self.bins, self.exp)
         self.re_cts, _ = np.histogram(self.ts, bins=self.edges)
         self.re_bcts, _ = np.histogram(self.bts, bins=self.edges)
 
-        self.snr = np.zeros_like(self.binsize)
-        for i in range(len(self.binsize)):
-            self.snr[i] = pp_snr(self.cts[i], self.bcts[i], self.backscale)
-
-        self.re_snr = np.zeros_like(self.re_binsize)
-        for i in range(len(self.re_binsize)):
-            self.re_snr[i] = pp_snr(self.re_cts[i], self.re_bcts[i], self.backscale)
+        self.snr = calc_pp_snr(self.cts, self.bcts, self.backscale)
+        self.re_snr = calc_pp_snr(self.re_cts, self.re_bcts, self.backscale)
+        _mask_gap_block_snr(self.re_snr, self.edges, self.gap_int)
 
         self.snr_res = {
             'snr': self.snr,
@@ -1229,50 +1301,20 @@ class ppSignal:
         Runs :meth:`calsnr` first when SNR results are missing. Populates
         ``*_idx``/``*_int`` attributes plus :attr:`sort_res`. Also walks
         the per-block SNR to detect contiguous pulse intervals (see
-        :func:`~.signal_utils.detect_pulses_by_snr`), populating
+        :func:`~.signal_util.detect_pulses_by_snr`), populating
         :attr:`pstart`, :attr:`pstop`, :attr:`pulse`, and
         ``sort_res['pulse']``.
 
         Args:
             sigma: Detection threshold in units of SNR.
             mp: When ``True``, keep multiple separate pulse intervals.
-                When ``False``, merge all intervals into one and emit a
-                warning if more than one interval is found.
+                When ``False``, collapse all intervals into one span.
         """
 
         if self.snr_res is None:
             self.calsnr()
 
-        self.sigma = sigma
-        re = classify_bins(self.re_snr, self.edges[:-1], self.edges[1:], sigma)
-        self.re_sig_idx, self.re_bkg_idx, self.re_bad_idx = (
-            re['sig_idx'],
-            re['bkg_idx'],
-            re['bad_idx'],
-        )
-        self.re_sig_int, self.re_bkg_int, self.re_bad_int = (
-            re['sig_int'],
-            re['bkg_int'],
-            re['bad_int'],
-        )
-
-        bn = classify_bins(self.snr, self.lbins, self.rbins, sigma)
-        self.sig_idx, self.bkg_idx, self.bad_idx = bn['sig_idx'], bn['bkg_idx'], bn['bad_idx']
-        self.sig_int, self.bkg_int, self.bad_int = bn['sig_int'], bn['bkg_int'], bn['bad_int']
-
-        self.re_bad_index = indices_in_intervals(self.lbins, self.rbins, self.re_bad_int)
-        self.re_sig_index = indices_in_intervals(self.lbins, self.rbins, self.re_sig_int)
-
-        self.pstart, self.pstop = detect_pulses_by_snr(self.re_snr, self.edges, sigma, mp=mp)
-        self.pulse = [[p1, p2] for p1, p2 in zip(self.pstart, self.pstop, strict=False)]
-
-        self.sort_res = {
-            'sigma': self.sigma,
-            're_bkg': (self.re_bkg_int, self.re_bkg_idx),
-            're_sig': (self.re_sig_int, self.re_sig_idx, self.re_sig_index),
-            're_bad': (self.re_bad_int, self.re_bad_idx, self.re_bad_index),
-            'pulse': self.pulse,
-        }
+        _apply_sorting(self, sigma, mp, include_ignore=False)
 
     def loop(self, p0=0.05, sigma=3, mp=True):
         """Run :meth:`bblock`, :meth:`calsnr`, and :meth:`sorting` in order.
@@ -1294,7 +1336,7 @@ class ppSignal:
         Creates ``savepath`` if missing. Writes ``ini_res``,
         ``block_res``, ``snr_res``, ``sort_res`` JSON files plus
         ``signal.pdf``, a two-panel figure rendered through
-        :class:`~.signal_utils.SignalPlotter` (total rate + Bayesian
+        :class:`~.signal_util.SignalPlotter` (total rate + Bayesian
         blocks on top, net rate + class-colored block SNR on the
         bottom).
 
@@ -1310,16 +1352,23 @@ class ppSignal:
         json_dump(self.snr_res, savepath + '/snr_res.json')
         json_dump(self.sort_res, savepath + '/sort_res.json')
 
-        re_rate = self.re_cts / self.re_binsize
-        re_net = (self.re_cts - self.re_bcts) / self.re_binsize
-        with plt_rc_context():
-            fig = SignalPlotter()
-            if self.gap_int:
-                fig.set_gaps(self.gap_int, self.bins)
-            fig.plot_curve(self.time, self.rate, self.net, bak=self.bak)
-            fig.plot_block(self.edges, re_rate, re_net)
-            fig.plot_snr(self.edges, self.re_snr, self.sigma)
-            fig.save(savepath + '/signal.pdf')
+        re_exp = getattr(self, 're_exp', self.re_binsize)
+        re_rate = self.re_cts / re_exp
+        re_net = (self.re_cts - self.re_bcts * self.backscale) / re_exp
+        _save_signal_plot(
+            savepath,
+            self.time,
+            self.rate,
+            self.net,
+            self.edges,
+            re_rate,
+            re_net,
+            self.re_snr,
+            self.sigma,
+            self.bins,
+            gap_int=self.gap_int,
+            bak=self.bak,
+        )
 
 
 class ggSignal:
@@ -1377,37 +1426,24 @@ class ggSignal:
                 exposure exceeds its bin width.
         """
 
-        self.ncts = np.asarray(ncts, dtype=float)
-        self.ncts_err = np.asarray(ncts_err, dtype=float)
-        self.bins = np.array(bins).astype(float)
+        self.ncts = np.array(ncts, dtype=float, copy=True)
+        self.ncts_err = np.array(ncts_err, dtype=float, copy=True)
+        if self.ncts_err.shape != self.ncts.shape:
+            raise ValueError('expected ncts_err and ncts to have the same shape')
+        if np.any(np.isinf(self.ncts)) or np.any(np.isinf(self.ncts_err)):
+            raise ValueError('ncts and ncts_err must not contain inf')
 
-        if self.bins.ndim != 1 or self.bins.size != self.ncts.size + 1:
-            raise TypeError('expected size(bins) = size(ncts)+1')
-
-        self.lbins = self.bins[:-1]
-        self.rbins = self.bins[1:]
-        self.binsize = self.bins[1:] - self.bins[:-1]
-        if exp is None:
-            self.exp = self.binsize
-        else:
-            self.exp = np.array(exp).astype(float)
-
-        if (self.exp.size + 1) != self.bins.size:
-            raise TypeError('expected size(exp) + 1 = size(bins)')
-        if not (self.exp <= self.binsize).all():
-            raise TypeError('expected exp <= binsize')
+        self.bins, self.lbins, self.rbins, self.binsize, self.exp = parse_bin_grid(
+            bins, exp=exp, n_counts=self.ncts.size
+        )
 
         self.time = (self.lbins + self.rbins) / 2
-        self.net = self.ncts / self.exp  # NaN at gap bins propagates from here
+        # NaN at gap bins propagates from here
+        self.net = self.ncts / self.exp
         self.net_err = self.ncts_err / self.exp
 
         nan_mask = np.isnan(self.ncts) | np.isnan(self.ncts_err)
-        self.gap_int = None
-        if nan_mask.any():
-            raw_nan = [
-                [float(self.bins[i]), float(self.bins[i + 1])] for i in np.where(nan_mask)[0]
-            ]
-            self.gap_int = union(raw_nan)
+        self.gap_int = _extract_gap_intervals(self.bins, nan_mask)
 
         self.ini_res = {
             'ncts': self.ncts,
@@ -1435,50 +1471,68 @@ class ggSignal:
             p0: False-alarm probability passed to ``bayesian_blocks``.
         """
 
-        pos = np.where(~(np.isnan(self.net) | np.isnan(self.net_err)))[0]
-        edges = bayesian_blocks(
-            self.time[pos], self.net[pos], self.net_err[pos], fitness='measures', p0=p0
-        )
-
         lowest = self.time[0] - self.binsize[0] / 2
         highest = self.time[-1] + self.binsize[-1] / 2
-        edges = np.clip(edges, lowest, highest)
-        edges = np.unique(np.concatenate([[lowest], edges, [highest]]))
 
-        gap_eps = np.unique([e for pair in self.gap_int for e in pair]) if self.gap_int else None
-        self.edges = filter_block_edges(edges, np.min(self.binsize) / 1.8, protected=gap_eps)
-        self.nblock = len(self.edges) - 1
-        self.re_binsize = self.edges[1:] - self.edges[:-1]
+        valid_idx = np.where(
+            np.isfinite(self.net) & np.isfinite(self.net_err) & (self.net_err > 0.0)
+        )[0]
+        if valid_idx.size < 2:
+            edges = np.array([lowest, highest], dtype=float)
+        else:
+            edges = bayesian_blocks(
+                self.time[valid_idx],
+                self.net[valid_idx],
+                self.net_err[valid_idx],
+                fitness='measures',
+                p0=p0,
+            )
 
+        self.edges, self.nblock, self.re_binsize = _finalize_block_edges(
+            edges, lowest, highest, self.binsize, self.gap_int, mode='full'
+        )
         self.block_res = {'edges': self.edges, 'nblock': self.nblock, 're_binsize': self.re_binsize}
 
     def calsnr(self):
         """Compute Gaussian SNR on both raw bins and Bayesian blocks.
 
-        Runs :meth:`bblock` first when block results are missing.
-        Populates :attr:`re_ncts`, :attr:`re_ncts_err`, :attr:`snr`,
-        :attr:`re_snr`, and :attr:`snr_res`.
+        Runs :meth:`bblock` first when block results are missing. Bins
+        with ``ncts_err <= 0`` are excluded from block counts, variance,
+        and exposure; blocks overlapping ``NaN`` gaps propagate ``NaN``
+        to counts, errors, and SNR with zero valid exposure. Populates
+        :attr:`re_exp`, :attr:`re_ncts`, :attr:`re_ncts_err`,
+        :attr:`snr`, :attr:`re_snr`, and :attr:`snr_res`.
         """
 
         if self.block_res is None:
             self.bblock()
 
-        self.re_ncts, self.re_ncts_err = [], []
-        for t1, t2 in zip(self.edges[:-1], self.edges[1:], strict=False):
-            self.re_ncts.append(np.sum(self.ncts[(self.time >= t1) & (self.time < t2)]))
-            self.re_ncts_err.append(
-                np.sqrt(np.sum(self.ncts_err[(self.time >= t1) & (self.time < t2)] ** 2))
-            )
-        self.re_ncts = np.array(self.re_ncts)
-        self.re_ncts_err = np.array(self.re_ncts_err)
+        nan_bin = np.isnan(self.ncts) | np.isnan(self.ncts_err)
+        valid_bin = np.isfinite(self.ncts) & np.isfinite(self.ncts_err) & (self.ncts_err > 0.0)
+        eff_exp = np.where(valid_bin, self.exp, 0.0)
+        self.re_exp = calc_block_exposure(self.edges, self.bins, eff_exp)
 
-        self.snr = np.zeros_like(self.binsize)
-        for i in range(len(self.binsize)):
-            self.snr[i] = gauss_snr(self.ncts[i], self.ncts_err[i])
+        # vectorized block aggregation excluding non-positive-error bins and propagating NaN gaps
+        idx = np.searchsorted(self.time, self.edges, side='left')
+        l_idx, r_idx = idx[:-1], idx[1:]
 
-        self.re_snr = np.zeros_like(self.re_binsize)
-        for i in range(len(self.re_binsize)):
-            self.re_snr[i] = gauss_snr(self.re_ncts[i], self.re_ncts_err[i])
+        cum_ncts = np.concatenate(([0.0], np.cumsum(np.where(valid_bin, self.ncts, 0.0))))
+        cum_var = np.concatenate(([0.0], np.cumsum(np.where(valid_bin, self.ncts_err**2, 0.0))))
+        cum_nan = np.concatenate(([0], np.cumsum(nan_bin)))
+
+        has_nan = (cum_nan[r_idx] - cum_nan[l_idx]) > 0
+        re_ncts = np.where(has_nan, np.nan, cum_ncts[r_idx] - cum_ncts[l_idx])
+        re_ncts_err = np.where(
+            has_nan,
+            np.nan,
+            np.sqrt(np.maximum(cum_var[r_idx] - cum_var[l_idx], 0.0)),
+        )
+        self.re_ncts = re_ncts
+        self.re_ncts_err = re_ncts_err
+
+        self.snr = calc_gauss_snr(self.ncts, self.ncts_err)
+        self.re_snr = calc_gauss_snr(self.re_ncts, self.re_ncts_err)
+        _mask_gap_block_snr(self.re_snr, self.edges, self.gap_int)
 
         self.snr_res = {
             'snr': self.snr,
@@ -1493,50 +1547,20 @@ class ggSignal:
         Runs :meth:`calsnr` first when SNR results are missing. Populates
         ``*_idx``/``*_int`` attributes plus :attr:`sort_res`. Also walks
         the per-block SNR to detect contiguous pulse intervals (see
-        :func:`~.signal_utils.detect_pulses_by_snr`), populating
+        :func:`~.signal_util.detect_pulses_by_snr`), populating
         :attr:`pstart`, :attr:`pstop`, :attr:`pulse`, and
         ``sort_res['pulse']``.
 
         Args:
             sigma: Detection threshold in units of SNR.
             mp: When ``True``, keep multiple separate pulse intervals.
-                When ``False``, merge all intervals into one and emit a
-                warning if more than one interval is found.
+                When ``False``, collapse all intervals into one span.
         """
 
         if self.snr_res is None:
             self.calsnr()
 
-        self.sigma = sigma
-        re = classify_bins(self.re_snr, self.edges[:-1], self.edges[1:], sigma)
-        self.re_sig_idx, self.re_bkg_idx, self.re_bad_idx = (
-            re['sig_idx'],
-            re['bkg_idx'],
-            re['bad_idx'],
-        )
-        self.re_sig_int, self.re_bkg_int, self.re_bad_int = (
-            re['sig_int'],
-            re['bkg_int'],
-            re['bad_int'],
-        )
-
-        bn = classify_bins(self.snr, self.lbins, self.rbins, sigma)
-        self.sig_idx, self.bkg_idx, self.bad_idx = bn['sig_idx'], bn['bkg_idx'], bn['bad_idx']
-        self.sig_int, self.bkg_int, self.bad_int = bn['sig_int'], bn['bkg_int'], bn['bad_int']
-
-        self.re_bad_index = indices_in_intervals(self.lbins, self.rbins, self.re_bad_int)
-        self.re_sig_index = indices_in_intervals(self.lbins, self.rbins, self.re_sig_int)
-
-        self.pstart, self.pstop = detect_pulses_by_snr(self.re_snr, self.edges, sigma, mp=mp)
-        self.pulse = [[p1, p2] for p1, p2 in zip(self.pstart, self.pstop, strict=False)]
-
-        self.sort_res = {
-            'sigma': self.sigma,
-            're_bkg': (self.re_bkg_int, self.re_bkg_idx),
-            're_sig': (self.re_sig_int, self.re_sig_idx, self.re_sig_index),
-            're_bad': (self.re_bad_int, self.re_bad_idx, self.re_bad_index),
-            'pulse': self.pulse,
-        }
+        _apply_sorting(self, sigma, mp, include_ignore=False)
 
     def loop(self, p0=0.05, sigma=3, mp=True):
         """Run :meth:`bblock`, :meth:`calsnr`, and :meth:`sorting` in order.
@@ -1558,7 +1582,7 @@ class ggSignal:
         Creates ``savepath`` if missing. Writes ``ini_res``,
         ``block_res``, ``snr_res``, ``sort_res`` JSON files plus
         ``signal.pdf``, a two-panel figure rendered through
-        :class:`~.signal_utils.SignalPlotter` (net rate + Bayesian
+        :class:`~.signal_util.SignalPlotter` (net rate + Bayesian
         blocks on top, net rate + class-colored block SNR on the
         bottom; ggSignal passes ``net`` for both top and bottom curves
         since the input is already background-subtracted).
@@ -1575,12 +1599,23 @@ class ggSignal:
         json_dump(self.snr_res, savepath + '/snr_res.json')
         json_dump(self.sort_res, savepath + '/sort_res.json')
 
-        re_net = self.re_ncts / self.re_binsize
-        with plt_rc_context():
-            fig = SignalPlotter()
-            if self.gap_int:
-                fig.set_gaps(self.gap_int, self.bins)
-            fig.plot_curve(self.time, self.net, self.net)
-            fig.plot_block(self.edges, re_net, re_net)
-            fig.plot_snr(self.edges, self.re_snr, self.sigma)
-            fig.save(savepath + '/signal.pdf')
+        re_exp = getattr(self, 're_exp', self.re_binsize)
+        re_net = np.divide(
+            self.re_ncts,
+            re_exp,
+            out=np.full_like(self.re_ncts, np.nan, dtype=float),
+            where=re_exp > 0,
+        )
+        _save_signal_plot(
+            savepath,
+            self.time,
+            self.net,
+            self.net,
+            self.edges,
+            re_net,
+            re_net,
+            self.re_snr,
+            self.sigma,
+            self.bins,
+            gap_int=self.gap_int,
+        )
