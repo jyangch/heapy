@@ -20,6 +20,7 @@ import tempfile
 
 from astropy import table
 from astropy.io import fits
+import matplotlib.pyplot as plt
 import numpy as np
 import plotly.graph_objs as go
 from plotly.subplots import make_subplots
@@ -29,18 +30,27 @@ from ..data.retrieve import epRetrieve, swiftRetrieve
 from ..temp.txx import ppTxx
 from ..util.data import intersection, rebin, union
 from ..util.file import copy_file
-from ..util.plot import DARK_COLORS, LIGHT_COLORS, apply_plotly_layout
+from ..util.plot import (
+    DARK_COLORS,
+    LIGHT_COLORS,
+    apply_axes_ticks,
+    apply_plotly_layout,
+    apply_plt_legend,
+    check_ploter,
+    plt_rc_context,
+)
 from ..util.time import ep_met_to_utc, ep_utc_to_met, swift_met_to_utc, swift_utc_to_met
 from ..util.tools import clear_memoized_property, json_dump, memoized_property, validate_scalar
 from .filter import Filter
 from .pipe_util import (
-    build_rebin_step_xy,
     calc_met_ulp_tol,
-    finalize_plotly_fig,
     format_slice_names,
     normalize_rebin_tranges,
     parse_range,
+    plot_pipe_curves,
+    plot_pipe_rebin_curve,
     run_headas_command,
+    save_pipe_fig,
     validate_required_paths,
     validate_spec_slices,
 )
@@ -560,19 +570,26 @@ class Image:
         else:
             return self._pi_filter
 
-    def extract_image(self, savepath='./image', show=False, std=False):
-        """Extract a detector image and write it as an HTML heatmap and FITS file.
+    def extract_image(self, savepath='./image', show=False, std=False, ploter='plotly'):
+        """Extract a detector image and write its figure, JSON data, and FITS file.
 
         Calls xselect to produce the image FITS file within the active
         time and PI filters, then generates a log-scaled 2-D histogram
-        from the filtered event table and saves an interactive HTML plot.
+        from the filtered event table and saves ``image.html``
+        (``ploter='plotly'``) or ``image.pdf`` (``ploter='matplotlib'``)
+        alongside ``image.json``.
 
         Args:
             savepath: Directory where image files are written.
-            show: If ``True``, display the plot interactively in the browser.
+            show: If ``True``, display the plot interactively.
             std: If ``True``, print xselect stdout and stderr for debugging.
+            ploter: Plotting backend -- ``'plotly'`` or ``'matplotlib'``.
+
+        Raises:
+            ValueError: If ``ploter`` is not ``'plotly'`` or ``'matplotlib'``.
         """
 
+        check_ploter(ploter)
         savepath = os.path.abspath(savepath)
 
         if not os.path.exists(savepath):
@@ -615,14 +632,27 @@ class Image:
 
         hist2d, xedges, yedges = np.histogram2d(self.event['X'], self.event['Y'], bins=128)
         hist2d[hist2d == 0] = 1
+        log_hist = np.log10(hist2d.T)
+        fig_data = {'image': {'x': xedges, 'y': yedges, 'z': log_hist}}
 
-        fig = go.Figure()
-        fig.add_trace(go.Heatmap(x=xedges, y=yedges, z=np.log10(hist2d.T), colorscale='Jet'))
-        apply_plotly_layout(fig, height=700, width=700)
+        if ploter == 'plotly':
+            fig = go.Figure()
+            fig.add_trace(go.Heatmap(x=xedges, y=yedges, z=log_hist, colorscale='Jet'))
+            apply_plotly_layout(fig, height=700, width=700)
+        else:
+            with plt_rc_context():
+                fig = plt.figure(figsize=(3.5, 3.0))
+                ax = fig.add_subplot(1, 1, 1)
+                mesh = ax.pcolormesh(
+                    xedges, yedges, log_hist, cmap='jet', shading='auto', rasterized=True
+                )
+                ax.set_xlabel('X (pixel)')
+                ax.set_ylabel('Y (pixel)')
+                ax.set_aspect('equal', adjustable='box')
+                fig.colorbar(mesh, ax=ax, label=r'$\log_{10}(\mathrm{Counts})$')
+                apply_axes_ticks(ax)
 
-        if show:
-            fig.show()
-        fig.write_html(savepath + '/image.html', include_plotlyjs='cdn')
+        save_pipe_fig(fig, fig_data, ploter, save_stem=savepath + '/image', show=show)
 
     @memoized_property()
     def src_ts(self):
@@ -1018,20 +1048,27 @@ class Image:
 
         return lc_ps
 
-    def extract_curve(self, savepath='./curve', sig=True, show=False):
-        """Extract source, background, and net light curves and save as HTML.
+    def extract_curve(self, savepath='./curve', sig=True, show=False, ploter='plotly'):
+        """Extract source, background, and net light curves and save plots + JSON.
 
         When ``sig`` is enabled, runs ``ppSignal`` signal detection and
-        saves results under ``savepath/ppsignal``. Produces a three-panel
-        rate light curve and a cumulative net-counts plot.
+        saves results under ``savepath/ppsignal``. Produces a rate light
+        curve and a cumulative net-counts plot as ``.html``
+        (``ploter='plotly'``) or ``.pdf`` (``ploter='matplotlib'``) along
+        with matching ``.json`` data files.
 
         Args:
             savepath: Directory where output files are written.
             sig: If ``True``, run signal detection and save the
                 ``ppSignal`` output.
-            show: If ``True``, display plots interactively in the browser.
+            show: If ``True``, display plots interactively.
+            ploter: Plotting backend -- ``'plotly'`` or ``'matplotlib'``.
+
+        Raises:
+            ValueError: If ``ploter`` is not ``'plotly'`` or ``'matplotlib'``.
         """
 
+        check_ploter(ploter)
         savepath = os.path.abspath(savepath)
 
         if not os.path.exists(savepath):
@@ -1040,50 +1077,58 @@ class Image:
         if sig:
             self.lc_ps.save(savepath=savepath + '/ppsignal')
 
-        fig = go.Figure()
-        for rate, rate_err, label in (
-            (self.lc_mask_src_rate, self.lc_mask_src_rate_err, 'src counts rate'),
-            (self.lc_mask_bkg_rate, self.lc_mask_bkg_rate_err, 'bkg counts rate'),
-            (self.lc_mask_net_rate, self.lc_mask_net_rate_err, 'net counts rate'),
-        ):
-            fig.add_trace(
-                go.Scatter(
-                    x=self.lc_mask_time,
-                    y=rate,
-                    mode='markers',
-                    name=label,
-                    showlegend=True,
-                    error_x=dict(type='data', array=self.lc_mask_time_err, thickness=1.5, width=0),
-                    error_y=dict(type='data', array=rate_err, thickness=1.5, width=0),
-                    marker=dict(symbol='circle', size=3),
-                )
-            )
+        parts = (
+            ('src', self.lc_mask_src_rate, self.lc_mask_src_rate_err, 'src counts rate'),
+            ('bkg', self.lc_mask_bkg_rate, self.lc_mask_bkg_rate_err, 'bkg counts rate'),
+            ('net', self.lc_mask_net_rate, self.lc_mask_net_rate_err, 'net counts rate'),
+        )
+        series = [
+            {
+                'x': self.lc_mask_time,
+                'y': rate,
+                'x_err': self.lc_mask_time_err,
+                'y_err': rate_err,
+                'mode': 'markers',
+                'name': label,
+            }
+            for _, rate, rate_err, label in parts
+        ]
+        lc_data = {
+            key: {
+                'x': self.lc_mask_time,
+                'x_e': self.lc_mask_time_err,
+                'y': rate,
+                'y_e': rate_err,
+            }
+            for key, rate, rate_err, _ in parts
+        }
 
-        finalize_plotly_fig(
-            fig,
+        plot_pipe_curves(
+            series,
             f'Time since {self.timezero_utc} (s)',
             f'Counts per second (binsize={self.lc_binsize} s)',
+            ploter=ploter,
             x_range=self.lc_t1t2,
-            save_path=savepath + '/lc.html',
+            save_stem=savepath + '/lc',
             show=show,
+            fig_data=lc_data,
         )
 
-        cum_fig = go.Figure()
-        cum_fig.add_trace(
-            go.Scatter(
-                x=self.lc_time,
-                y=self.lc_net_ccts,
-                mode='lines',
-                name='net cumulated counts',
-                showlegend=True,
-            )
-        )
-        finalize_plotly_fig(
-            cum_fig,
+        plot_pipe_curves(
+            [
+                {
+                    'x': self.lc_time,
+                    'y': self.lc_net_ccts,
+                    'mode': 'lines',
+                    'name': 'net cumulated counts',
+                }
+            ],
             f'Time since {self.timezero_utc} (s)',
             f'Cumulated counts (binsize={self.lc_binsize} s)',
+            ploter=ploter,
             x_range=self.lc_t1t2,
-            save_path=savepath + '/cum_lc.html',
+            save_stem=savepath + '/cum_lc',
+            fig_data={'cum': {'x': self.lc_time, 'y': self.lc_net_ccts}},
         )
 
     def calculate_txx(
@@ -1139,13 +1184,16 @@ class Image:
         loglog=False,
         step=False,
         show=False,
+        ploter='plotly',
     ):
-        """Rebin the net light curve using cstat and save as HTML.
+        """Rebin the net light curve using cstat and save the figure and JSON data.
 
         Merges bins within each GTI-intersected range in ``tranges`` until
         the significance criterion is met, accumulating per-bin exposures
         from :attr:`lc_exps` so orbital gaps and vignetting corrections are
-        respected. Background scaling is applied via ``backscale``.
+        respected. Background scaling is applied via ``backscale``. Saves
+        ``rebin_lc.html`` (``ploter='plotly'``) or ``rebin_lc.pdf``
+        (``ploter='matplotlib'``) alongside ``rebin_lc.json``.
 
         Args:
             tranges: List of ``[t1, t2]`` windows in seconds; a single
@@ -1158,13 +1206,15 @@ class Image:
             savepath: Directory where output files are written.
             loglog: If ``True``, use logarithmic axes on both axes.
             step: If ``True``, overlay a step-function representation.
-            show: If ``True``, display the plot interactively in the browser.
+            show: If ``True``, display the plot interactively.
+            ploter: Plotting backend -- ``'plotly'`` or ``'matplotlib'``.
 
         Raises:
-            ValueError: If ``tranges`` is invalid or no light curve bins
-                fall within the selected ranges and GTIs.
+            ValueError: If ``ploter`` is unsupported, ``tranges`` is invalid,
+                or no light curve bins fall within the selected ranges and GTIs.
         """
 
+        check_ploter(ploter)
         savepath = os.path.abspath(savepath)
 
         if not os.path.exists(savepath):
@@ -1246,50 +1296,18 @@ class Image:
         self.lc_retime_step = self.lc_rebin_list.flatten()
         self.lc_net_rerate_step = np.repeat(self.lc_net_rerate, 2)
 
-        fig = go.Figure()
-        fig.add_trace(
-            go.Scatter(
-                x=self.lc_retime,
-                y=self.lc_net_rerate,
-                mode='markers',
-                name='net lightcurve',
-                showlegend=True,
-                error_x=dict(
-                    type='data',
-                    array=self.lc_retime_err,
-                    color=LIGHT_COLORS[0],
-                    thickness=1.3,
-                    width=0,
-                ),
-                error_y=dict(
-                    type='data',
-                    array=self.lc_net_rerate_err,
-                    color=LIGHT_COLORS[0],
-                    thickness=1.3,
-                    width=0,
-                ),
-                marker=dict(color=LIGHT_COLORS[0], symbol='circle', size=3.5),
-            )
-        )
-
-        if step:
-            step_x, step_y = build_rebin_step_xy(self.lc_rebin_list, self.lc_net_rerate)
-            fig.add_trace(
-                go.Scatter(
-                    x=step_x,
-                    y=step_y,
-                    mode='lines',
-                    showlegend=False,
-                    line=dict(width=1.8, color=DARK_COLORS[0]),
-                )
-            )
-
-        finalize_plotly_fig(
-            fig,
+        plot_pipe_rebin_curve(
+            self.lc_rebin_list,
+            self.lc_retime,
+            self.lc_retime_err,
+            self.lc_net_rerate,
+            self.lc_net_rerate_err,
             f'Time since {self.timezero_utc} (s)',
             'Counts per second',
+            ploter=ploter,
+            step=step,
             loglog=loglog,
-            save_path=savepath + '/rebin_lc.html',
+            save_stem=savepath + '/rebin_lc',
             show=show,
         )
 
@@ -1345,111 +1363,254 @@ class Image:
         return np.asarray(rows, dtype=float)
 
     @staticmethod
-    def _plot_psf_pileup(qdp_data, radius_arr, psf_arr, psf_savepath, show):
-        """Render the two-panel EEF and radial PSF diagnostic HTML plot."""
+    def _plot_psf_pileup(qdp_data, radius_arr, psf_arr, psf_savepath, show, ploter='plotly'):
+        """Render the two-panel EEF and radial PSF diagnostic plot and JSON data."""
 
-        fig = make_subplots(
-            rows=2,
-            cols=1,
-            row_heights=[0.5, 0.5],
-            shared_xaxes=True,
-            horizontal_spacing=0,
-            vertical_spacing=0.05,
-        )
+        check_ploter(ploter)
+        nom_x = np.append(qdp_data[:, 0] - qdp_data[:, 1], qdp_data[-1, 0] + qdp_data[-1, 1])
+        eef_nom_y = np.append(qdp_data[:, 6], qdp_data[-1, 6])
+        psf_nom_y = np.append(qdp_data[:, 9], qdp_data[-1, 9])
 
-        fig.add_trace(
-            go.Scatter(
-                x=qdp_data[:, 0],
-                y=qdp_data[:, 4],
-                mode='markers',
-                name='Encircled energy fraction',
-                showlegend=True,
-                error_x=dict(type='data', array=qdp_data[:, 1], thickness=1.5, width=0),
-                error_y=dict(type='data', array=qdp_data[:, 5], thickness=1.5, width=0),
-                marker=dict(symbol='circle', size=3),
-            ),
-            row=1,
-            col=1,
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=np.append(qdp_data[:, 0] - qdp_data[:, 1], qdp_data[-1, 0] + qdp_data[-1, 1]),
-                y=np.append(qdp_data[:, 6], qdp_data[-1, 6]),
-                mode='lines',
-                name='EEF nominal model',
-                line_shape='hv',
-                showlegend=True,
-            ),
-            row=1,
-            col=1,
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=qdp_data[:, 0],
-                y=qdp_data[:, 7],
-                mode='markers',
-                name='Point spread function',
-                showlegend=True,
-                error_x=dict(type='data', array=qdp_data[:, 1], thickness=1.5, width=0),
-                error_y=dict(type='data', array=qdp_data[:, 8], thickness=1.5, width=0),
-                marker=dict(symbol='circle', size=3),
-            ),
-            row=2,
-            col=1,
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=np.append(qdp_data[:, 0] - qdp_data[:, 1], qdp_data[-1, 0] + qdp_data[-1, 1]),
-                y=np.append(qdp_data[:, 9], qdp_data[-1, 9]),
-                mode='lines',
-                name='PSF nominal model',
-                line_shape='hv',
-                showlegend=True,
-            ),
-            row=2,
-            col=1,
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=radius_arr,
-                y=psf_arr,
-                name='PSF best model',
-                showlegend=True,
-                mode='lines',
-                line=dict(width=2),
-            ),
-            row=2,
-            col=1,
-        )
+        fig_data = {
+            'eef': {
+                'x': qdp_data[:, 0],
+                'x_e': qdp_data[:, 1],
+                'y': qdp_data[:, 4],
+                'y_e': qdp_data[:, 5],
+                'nominal_x': nom_x,
+                'nominal_y': eef_nom_y,
+            },
+            'psf': {
+                'x': qdp_data[:, 0],
+                'x_e': qdp_data[:, 1],
+                'y': qdp_data[:, 7],
+                'y_e': qdp_data[:, 8],
+                'nominal_x': nom_x,
+                'nominal_y': psf_nom_y,
+                'model_x': radius_arr,
+                'model_y': psf_arr,
+            },
+        }
 
-        fig.update_xaxes(title_text='', row=1, col=1, type='log')
-        fig.update_xaxes(title_text='Radius (arcsec)', row=2, col=1, type='log')
-        fig.update_yaxes(title_text='Encircled energy fraction', row=1, col=1, type='log')
-        fig.update_yaxes(title_text='PSF (ct/sq.arcsec/s)', row=2, col=1, type='log')
-        apply_plotly_layout(fig, height=700, width=700)
+        if ploter == 'plotly':
+            fig = make_subplots(
+                rows=2,
+                cols=1,
+                row_heights=[0.5, 0.5],
+                shared_xaxes=True,
+                horizontal_spacing=0,
+                vertical_spacing=0.02,
+            )
 
-        if show:
-            fig.show()
-        fig.write_html(psf_savepath + '/psf.html', include_plotlyjs='cdn')
+            fig.add_trace(
+                go.Scatter(
+                    x=qdp_data[:, 0],
+                    y=qdp_data[:, 4],
+                    mode='markers',
+                    name='Encircled energy fraction',
+                    showlegend=True,
+                    error_x=dict(
+                        type='data',
+                        array=qdp_data[:, 1],
+                        color=LIGHT_COLORS[0],
+                        thickness=1.3,
+                        width=0,
+                    ),
+                    error_y=dict(
+                        type='data',
+                        array=qdp_data[:, 5],
+                        color=LIGHT_COLORS[0],
+                        thickness=1.3,
+                        width=0,
+                    ),
+                    marker=dict(color=LIGHT_COLORS[0], symbol='circle', size=3.5),
+                ),
+                row=1,
+                col=1,
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=nom_x,
+                    y=eef_nom_y,
+                    mode='lines',
+                    name='EEF nominal model',
+                    line=dict(color=DARK_COLORS[0], width=1.8),
+                    line_shape='hv',
+                    showlegend=True,
+                ),
+                row=1,
+                col=1,
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=qdp_data[:, 0],
+                    y=qdp_data[:, 7],
+                    mode='markers',
+                    name='Point spread function',
+                    showlegend=True,
+                    error_x=dict(
+                        type='data',
+                        array=qdp_data[:, 1],
+                        color=LIGHT_COLORS[0],
+                        thickness=1.3,
+                        width=0,
+                    ),
+                    error_y=dict(
+                        type='data',
+                        array=qdp_data[:, 8],
+                        color=LIGHT_COLORS[0],
+                        thickness=1.3,
+                        width=0,
+                    ),
+                    marker=dict(color=LIGHT_COLORS[0], symbol='circle', size=3.5),
+                ),
+                row=2,
+                col=1,
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=nom_x,
+                    y=psf_nom_y,
+                    mode='lines',
+                    name='PSF nominal model',
+                    line=dict(color=DARK_COLORS[0], width=1.8),
+                    line_shape='hv',
+                    showlegend=True,
+                ),
+                row=2,
+                col=1,
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=radius_arr,
+                    y=psf_arr,
+                    name='PSF best model',
+                    showlegend=True,
+                    mode='lines',
+                    line=dict(color=DARK_COLORS[1], width=2.0),
+                ),
+                row=2,
+                col=1,
+            )
 
-    def check_pileup(self, std=False, show=False):
+            fig.update_xaxes(title_text='', row=1, col=1, type='log')
+            fig.update_xaxes(title_text='Radius (arcsec)', row=2, col=1, type='log')
+            fig.update_yaxes(title_text='Encircled energy fraction', row=1, col=1, type='log')
+            fig.update_yaxes(title_text='PSF (ct/sq.arcsec/s)', row=2, col=1, type='log')
+            apply_plotly_layout(fig, height=700, width=700)
+        else:
+            with plt_rc_context():
+                fig = plt.figure(figsize=(3.5, 4.0))
+                gs = fig.add_gridspec(2, 1, wspace=0, hspace=0)
+                ax1 = fig.add_subplot(gs[0, 0])
+                ax2 = fig.add_subplot(gs[1, 0], sharex=ax1)
+
+                r_x = qdp_data[:, 0]
+                r_err = qdp_data[:, 1]
+                r_le = r_x - np.where((r_x - r_err <= 0.0) & (r_x > 0.0), 0.5 * r_x, r_x - r_err)
+                nom_x_safe = nom_x.copy()
+                if len(nom_x_safe) >= 2 and nom_x_safe[0] <= 0.0:
+                    fallback = 0.5 * r_x[0] if r_x[0] > 0.0 else 0.5 * nom_x_safe[1]
+                    nom_x_safe[0] = (
+                        min(fallback, 0.5 * nom_x_safe[1]) if nom_x_safe[1] > 0.0 else np.nan
+                    )
+                nom_x_safe = np.where(nom_x_safe > 0.0, nom_x_safe, np.nan)
+
+                ax1.errorbar(
+                    r_x,
+                    qdp_data[:, 4],
+                    xerr=[r_le, r_err],
+                    yerr=qdp_data[:, 5],
+                    fmt='o',
+                    ms=1.5,
+                    mew=0,
+                    color=LIGHT_COLORS[0],
+                    ecolor=LIGHT_COLORS[0],
+                    elinewidth=0.55,
+                    alpha=0.85,
+                    capsize=0,
+                    zorder=2,
+                    label='Encircled energy fraction',
+                )
+                ax1.plot(
+                    nom_x_safe,
+                    eef_nom_y,
+                    drawstyle='steps-post',
+                    color=DARK_COLORS[0],
+                    lw=0.8,
+                    zorder=4,
+                    label='EEF nominal model',
+                )
+                ax1.set_xscale('log')
+                ax1.set_yscale('log')
+                ax1.set_ylabel('Encircled energy fraction')
+                apply_axes_ticks(ax1, labelbottom=False)
+                apply_plt_legend(ax1)
+
+                ax2.errorbar(
+                    r_x,
+                    qdp_data[:, 7],
+                    xerr=[r_le, r_err],
+                    yerr=qdp_data[:, 8],
+                    fmt='o',
+                    ms=1.5,
+                    mew=0,
+                    color=LIGHT_COLORS[0],
+                    ecolor=LIGHT_COLORS[0],
+                    elinewidth=0.55,
+                    alpha=0.85,
+                    capsize=0,
+                    zorder=2,
+                    label='Point spread function',
+                )
+                ax2.plot(
+                    nom_x_safe,
+                    psf_nom_y,
+                    drawstyle='steps-post',
+                    color=DARK_COLORS[0],
+                    lw=0.8,
+                    zorder=4,
+                    label='PSF nominal model',
+                )
+                ax2.plot(
+                    radius_arr,
+                    psf_arr,
+                    color=DARK_COLORS[1],
+                    lw=0.85,
+                    zorder=5,
+                    label='PSF best model',
+                )
+                ax2.set_xscale('log')
+                ax2.set_yscale('log')
+                ax2.set_xlabel('Radius (arcsec)')
+                ax2.set_ylabel('PSF (ct/sq.arcsec/s)')
+                apply_axes_ticks(ax2, labelbottom=True)
+                apply_plt_legend(ax2)
+
+        save_pipe_fig(fig, fig_data, ploter, save_stem=psf_savepath + '/psf', show=show)
+
+    def check_pileup(self, std=False, show=False, ploter='plotly'):
         """Diagnose pile-up by fitting a PSF model to the radial profile.
 
         Runs ximage in an isolated temporary directory containing the
         instrument PSF model files to extract the encircled energy fraction
-        (EEF) and PSF radial profile, fits the model, and saves an
-        interactive two-panel plot.
+        (EEF) and PSF radial profile, fits the model, and saves a two-panel
+        diagnostic plot (``psf.html`` or ``psf.pdf``) alongside ``psf.json``.
 
         Args:
             std: If ``True``, print ximage stdout and stderr for debugging.
-            show: If ``True``, display the plot interactively in the browser.
+            show: If ``True``, display the plot interactively.
+            ploter: Plotting backend -- ``'plotly'`` or ``'matplotlib'``.
 
         Raises:
+            ValueError: If ``ploter`` is not ``'plotly'`` or ``'matplotlib'``.
             NotImplementedError: If the subclass does not define
                 ``psf_modelfile`` and ``psf_fitradius``.
             RuntimeError: If ximage fails to produce ``psf.qdp`` or
                 ``psf.mod``.
         """
+
+        check_ploter(ploter)
 
         if self.psf_modelfile is None or self.psf_fitradius is None:
             raise NotImplementedError(
@@ -1516,7 +1677,7 @@ class Image:
         radius_arr = np.logspace(np.log10(finite_radii[0]), np.log10(finite_radii[-1]), 100)
         psf_arr = self._eval_psf_model(radius_arr, mod_param)
 
-        self._plot_psf_pileup(qdp_data, radius_arr, psf_arr, psf_savepath, show)
+        self._plot_psf_pileup(qdp_data, radius_arr, psf_arr, psf_savepath, show, ploter=ploter)
 
     @property
     def spec_slices(self):

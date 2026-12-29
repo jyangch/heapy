@@ -144,6 +144,21 @@ PLT_RCPARAMS = {
 }
 
 
+def check_ploter(ploter, supported=('plotly', 'matplotlib')):
+    """Validate that ``ploter`` is one of ``supported`` backend names.
+
+    Args:
+        ploter: Plotting backend name to validate.
+        supported: Allowed backend names.
+
+    Raises:
+        ValueError: If ``ploter`` is not in ``supported``.
+    """
+
+    if ploter not in supported:
+        raise ValueError(f'unsupported ploter: {ploter}, expected one of {supported}')
+
+
 def apply_plt_rcparams():
     """Apply the shared paper matplotlib style globally."""
 

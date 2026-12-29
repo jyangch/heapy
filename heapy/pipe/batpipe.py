@@ -16,23 +16,21 @@ import os
 
 from astropy.io import fits
 import numpy as np
-import plotly.graph_objs as go
 
 from ..auto.signal import ggSignal
 from ..data.retrieve import swiftRetrieve
 from ..temp.txx import ggTxx
 from ..util.data import rebin
-from ..util.plot import DARK_COLORS, LIGHT_COLORS
+from ..util.plot import check_ploter
 from ..util.time import swift_met_to_utc, swift_utc_to_met
 from ..util.tools import clear_memoized_property, memoized_property, validate_scalar
 from .pipe_util import (
-    build_rebin_line_xy,
-    build_rebin_step_xy,
     calc_met_ulp_tol,
-    finalize_plotly_fig,
     format_slice_names,
     normalize_rebin_tranges,
     parse_range,
+    plot_pipe_curves,
+    plot_pipe_rebin_curve,
     run_headas_command,
     validate_required_paths,
     validate_spec_slices,
@@ -782,12 +780,14 @@ class batPipe:
 
         return lc_gs
 
-    def extract_curve(self, savepath='./curve', sig=True, std=False, show=False):
-        """Extract the light curve and save plots and data files to disk.
+    def extract_curve(self, savepath='./curve', sig=True, std=False, show=False, ploter='plotly'):
+        """Extract the light curve and save plots and JSON data files to disk.
 
         Runs signal classification (``ggSignal``) when ``sig`` is ``True``,
-        otherwise performs a plain extraction. Produces an interactive HTML
-        light curve and a cumulative count-rate plot in ``savepath``.
+        otherwise performs a plain extraction. Produces a light curve and
+        cumulative count-rate plot as ``.html`` (``ploter='plotly'``) or
+        ``.pdf`` (``ploter='matplotlib'``) along with matching ``.json``
+        data files in ``savepath``.
 
         Args:
             savepath: Directory where output files are written. Created if it
@@ -796,10 +796,14 @@ class batPipe:
                 ``lc_gs`` and save its results under ``savepath/ggsignal``.
             std: When ``True``, print the stdout and stderr of each HEASOFT
                 subprocess to the console.
-            show: When ``True``, display the Plotly figure interactively in
-                the browser.
+            show: When ``True``, display the figure interactively.
+            ploter: Plotting backend -- ``'plotly'`` or ``'matplotlib'``.
+
+        Raises:
+            ValueError: If ``ploter`` is not ``'plotly'`` or ``'matplotlib'``.
         """
 
+        check_ploter(ploter)
         savepath = os.path.abspath(savepath)
 
         if not os.path.exists(savepath):
@@ -811,41 +815,44 @@ class batPipe:
         if sig:
             self.lc_gs.save(savepath=savepath + '/ggsignal')
 
-        fig = go.Figure()
-        fig.add_trace(
-            go.Scatter(
-                x=self.lc_time,
-                y=self.lc_net_rate,
-                mode='lines+markers',
-                name='net counts rate',
-                showlegend=True,
-                error_y=dict(type='data', array=self.lc_net_rate_err, thickness=1.5, width=0),
-                marker=dict(symbol='cross-thin', size=0),
-            )
-        )
-        finalize_plotly_fig(
-            fig,
+        plot_pipe_curves(
+            [
+                {
+                    'x': self.lc_time,
+                    'y': self.lc_net_rate,
+                    'y_err': self.lc_net_rate_err,
+                    'mode': 'lines+markers',
+                    'name': 'net counts rate',
+                }
+            ],
             f'Time since {self.timezero_utc} (s)',
             f'Counts per second per detector (binsize={self.lc_binsize} s)',
-            save_path=savepath + '/lc.html',
+            ploter=ploter,
+            save_stem=savepath + '/lc',
             show=show,
+            fig_data={
+                'net': {
+                    'x': self.lc_time,
+                    'y': self.lc_net_rate,
+                    'y_e': self.lc_net_rate_err,
+                }
+            },
         )
 
-        cum_fig = go.Figure()
-        cum_fig.add_trace(
-            go.Scatter(
-                x=self.lc_time,
-                y=self.lc_net_crate,
-                mode='lines',
-                name='net cumulated rate',
-                showlegend=True,
-            )
-        )
-        finalize_plotly_fig(
-            cum_fig,
+        plot_pipe_curves(
+            [
+                {
+                    'x': self.lc_time,
+                    'y': self.lc_net_crate,
+                    'mode': 'lines',
+                    'name': 'net cumulated rate',
+                }
+            ],
             f'Time since {self.timezero_utc} (s)',
             f'Cumulated count rate (binsize={self.lc_binsize} s)',
-            save_path=savepath + '/cum_lc.html',
+            ploter=ploter,
+            save_stem=savepath + '/cum_lc',
+            fig_data={'cum': {'x': self.lc_time, 'y': self.lc_net_crate}},
         )
 
     def calculate_txx(
@@ -905,13 +912,15 @@ class batPipe:
         step=False,
         std=False,
         show=False,
+        ploter='plotly',
     ):
         """Extract a rebinned light curve with adaptive bin sizes and save plots.
 
         Applies the ``rebin`` utility (``gstat`` statistic) to merge bins in
         each range of ``tranges`` (splitting at data gaps so gaps are never
         bridged) until each merged bin meets the supplied significance or count
-        thresholds. Saves an interactive HTML plot.
+        thresholds. Saves ``rebin_lc.html`` (``ploter='plotly'``) or
+        ``rebin_lc.pdf`` (``ploter='matplotlib'``) alongside ``rebin_lc.json``.
 
         Args:
             tranges: List of ``[t1, t2]`` windows in seconds relative to
@@ -931,10 +940,14 @@ class batPipe:
                 the rebinned light curve.
             std: When ``True``, print the stdout and stderr of each HEASOFT
                 subprocess to the console.
-            show: When ``True``, display the Plotly figure interactively in
-                the browser.
+            show: When ``True``, display the figure interactively.
+            ploter: Plotting backend -- ``'plotly'`` or ``'matplotlib'``.
+
+        Raises:
+            ValueError: If ``ploter`` is unsupported or ``tranges`` is invalid.
         """
 
+        check_ploter(ploter)
         savepath = os.path.abspath(savepath)
 
         if not os.path.exists(savepath):
@@ -999,70 +1012,19 @@ class batPipe:
         self.lc_retime_step = self.lc_rebin_list.flatten()
         self.lc_net_rerate_step = np.repeat(self.lc_net_rerate, 2)
 
-        fig = go.Figure()
-        if step:
-            fig.add_trace(
-                go.Scatter(
-                    x=self.lc_retime,
-                    y=self.lc_net_rerate,
-                    mode='markers',
-                    name='net lightcurve',
-                    showlegend=True,
-                    error_x=dict(
-                        type='data',
-                        array=self.lc_retime_err,
-                        color=LIGHT_COLORS[0],
-                        thickness=1.3,
-                        width=0,
-                    ),
-                    error_y=dict(
-                        type='data',
-                        array=self.lc_net_rerate_err,
-                        color=LIGHT_COLORS[0],
-                        thickness=1.3,
-                        width=0,
-                    ),
-                    marker=dict(color=LIGHT_COLORS[0], symbol='circle', size=3.5),
-                )
-            )
-            step_x, step_y = build_rebin_step_xy(self.lc_rebin_list, self.lc_net_rerate)
-            fig.add_trace(
-                go.Scatter(
-                    x=step_x,
-                    y=step_y,
-                    mode='lines',
-                    showlegend=False,
-                    line=dict(width=1.8, color=DARK_COLORS[0]),
-                )
-            )
-        else:
-            line_x, line_y, line_yerr = build_rebin_line_xy(
-                self.lc_rebin_list, self.lc_retime, self.lc_net_rerate, self.lc_net_rerate_err
-            )
-            fig.add_trace(
-                go.Scatter(
-                    x=line_x,
-                    y=line_y,
-                    mode='lines+markers',
-                    name='net lightcurve',
-                    showlegend=True,
-                    error_y=dict(
-                        type='data',
-                        array=line_yerr,
-                        color=LIGHT_COLORS[0],
-                        thickness=1.3,
-                        width=0,
-                    ),
-                    marker=dict(symbol='cross-thin', size=0),
-                )
-            )
-
-        finalize_plotly_fig(
-            fig,
+        plot_pipe_rebin_curve(
+            self.lc_rebin_list,
+            self.lc_retime,
+            self.lc_retime_err,
+            self.lc_net_rerate,
+            self.lc_net_rerate_err,
             f'Time since {self.timezero_utc} (s)',
             'Counts per second',
+            ploter=ploter,
+            step=step,
+            line_when_no_step=True,
             loglog=loglog,
-            save_path=savepath + '/rebin_lc.html',
+            save_stem=savepath + '/rebin_lc',
             show=show,
         )
 

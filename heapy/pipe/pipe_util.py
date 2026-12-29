@@ -7,13 +7,24 @@ time-range parsing, and Plotly figure layout/output helpers consumed across
 :mod:`heapy.pipe.batpipe`.
 """
 
+import math
 import os
 import subprocess
 
+import matplotlib.pyplot as plt
 import numpy as np
+import plotly.graph_objs as go
 
-from ..util.plot import apply_plotly_layout
-from ..util.tools import validate_scalar
+from ..util.plot import (
+    DARK_COLORS,
+    LIGHT_COLORS,
+    apply_axes_ticks,
+    apply_plotly_layout,
+    apply_plt_legend,
+    check_ploter,
+    plt_rc_context,
+)
+from ..util.tools import json_dump, validate_scalar
 
 
 def parse_range(name, bounds, *, allow_none=False, strict=True, preserve_int=False):
@@ -237,19 +248,26 @@ def _find_rebin_gap_mask(rebin_list):
     return has_gap
 
 
-def build_rebin_step_xy(rebin_list, rates):
+def build_rebin_step_xy(rebin_list, rates, *, log_x=False):
     """Build step-histogram ``(x, y)`` arrays with ``NaN`` breaks across gaps.
 
-    Prevents Plotly from drawing false diagonal connectors across unobserved
-    intervals when rebinning spans multiple disjoint ``tranges``.
+    Prevents Plotly and Matplotlib from drawing false diagonal connectors
+    across unobserved intervals when rebinning spans multiple disjoint
+    ``tranges``. When ``log_x`` is ``True``, any bin straddling ``x <= 0``
+    with a positive right edge has only its plotted left edge clamped to a
+    positive fraction of its center/right edge, matching log error-bar
+    clamping without mutating the caller's bin edges.
 
     Args:
         rebin_list: Array of shape ``(N, 2)`` containing ``[left, right]``
             bin edges.
         rates: 1-D array of length ``N`` holding per-bin rates.
+        log_x: When ``True``, clamp non-positive left edges on bins with
+            positive right edges so the first positive step stays visible on
+            a log x-axis.
 
     Returns:
-        Tuple ``(x_step, y_step)`` of 1-D float arrays ready for Plotly.
+        Tuple ``(x_step, y_step)`` of 1-D float arrays ready for plotting.
     """
 
     edges = np.asarray(rebin_list, dtype=float)
@@ -259,10 +277,20 @@ def build_rebin_step_xy(rebin_list, rates):
     xs = []
     ys = []
     for k in range(len(edges)):
-        if has_gap[k]:
+        left, right = float(edges[k, 0]), float(edges[k, 1])
+        if has_gap[k] and xs:
             xs.append(np.nan)
             ys.append(np.nan)
-        xs.extend((edges[k, 0], edges[k, 1]))
+        if log_x:
+            if right <= 0.0:
+                if xs and not math.isnan(xs[-1]):
+                    xs.append(np.nan)
+                    ys.append(np.nan)
+                continue
+            if left <= 0.0:
+                center = 0.5 * (left + right)
+                left = min(0.5 * center, 0.5 * right) if center > 0.0 else 0.5 * right
+        xs.extend((left, right))
         ys.extend((rate_arr[k], rate_arr[k]))
 
     return np.asarray(xs, dtype=float), np.asarray(ys, dtype=float)
@@ -304,6 +332,438 @@ def build_rebin_line_xy(rebin_list, times, rates, rates_err):
         np.asarray(xs, dtype=float),
         np.asarray(ys, dtype=float),
         np.asarray(yerrs, dtype=float),
+    )
+
+
+def _sanitize_json_data(obj):
+    """Return a strict-JSON copy of ``obj`` with non-finite floats as ``None``."""
+
+    if isinstance(obj, dict):
+        return {key: _sanitize_json_data(val) for key, val in obj.items()}
+    if isinstance(obj, np.ndarray):
+        return _sanitize_json_data(obj.tolist())
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_data(item) for item in obj]
+    if isinstance(obj, (float, np.floating)):
+        val = float(obj)
+
+        return None if not math.isfinite(val) else val
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+
+    return obj
+
+
+def save_pipe_fig(fig, fig_data, ploter, *, save_stem=None, show=False):
+    """Persist and/or display a pipeline figure alongside its raw JSON data.
+
+    Mirrors ``bayspec.util.plot.Figure.save``: writes ``<save_stem>.json``
+    (strict JSON with non-finite floats converted to ``null``) whenever
+    ``fig_data`` is provided, plus ``<save_stem>.html`` for Plotly or
+    ``<save_stem>.pdf`` for Matplotlib. Always persists files before
+    calling ``show()``, and always closes Matplotlib figures before
+    returning.
+
+    Args:
+        fig: Plotly or Matplotlib figure object.
+        fig_data: Serializable dictionary of plotted arrays, or ``None``.
+        ploter: Validated backend name (``'plotly'`` or ``'matplotlib'``).
+        save_stem: Output path without extension, or ``None`` to skip saving.
+        show: When ``True``, display the figure interactively.
+    """
+
+    check_ploter(ploter)
+
+    if ploter == 'plotly':
+        if save_stem is not None:
+            os.makedirs(os.path.dirname(save_stem) or '.', exist_ok=True)
+            if fig_data is not None:
+                json_dump(_sanitize_json_data(fig_data), f'{save_stem}.json')
+            fig.write_html(f'{save_stem}.html', include_plotlyjs='cdn')
+        if show:
+            fig.show()
+    else:
+        try:
+            with plt_rc_context():
+                if save_stem is not None:
+                    os.makedirs(os.path.dirname(save_stem) or '.', exist_ok=True)
+                    if fig_data is not None:
+                        json_dump(_sanitize_json_data(fig_data), f'{save_stem}.json')
+                    fig.savefig(f'{save_stem}.pdf', bbox_inches='tight', pad_inches=0.1, dpi=500)
+                if show:
+                    plt.show()
+        finally:
+            plt.close(fig)
+
+
+def _clamp_log_x_err(x_arr, x_err_arr):
+    """Return asymmetric ``(x_le, x_he)`` error bars safe for a log x-axis."""
+
+    left = x_arr - x_err_arr
+    safe_left = np.where((left <= 0.0) & (x_arr > 0.0), 0.5 * x_arr, left)
+
+    return x_arr - safe_left, x_err_arr
+
+
+def _prepare_series_xy(spec, loglog):
+    """Prepare plotting arrays for one series across both backends.
+
+    When ``loglog`` is ``True``, points with non-finite or non-positive
+    coordinates are masked to ``NaN`` for line traces (preserving gap
+    breaks identically in Plotly and Matplotlib) and filtered out for
+    marker-only traces (with log-safe lower x error clamping).
+
+    Args:
+        spec: Series specification dictionary.
+        loglog: Whether both axes use logarithmic scaling.
+
+    Returns:
+        Tuple ``(x_plot, y_plot, x_err_plot, y_err_plot, has_positive)``
+        where ``x_err_plot`` is either ``None``, a 1-D symmetric array, or
+        a ``(x_le, x_he)`` asymmetric pair.
+    """
+
+    mode = spec.get('mode', 'lines')
+    x_arr = np.asarray(spec['x'], dtype=float)
+    y_arr = np.asarray(spec['y'], dtype=float)
+    x_err = spec.get('x_err')
+    y_err = spec.get('y_err')
+    xe_arr = None if x_err is None else np.asarray(x_err, dtype=float)
+    ye_arr = None if y_err is None else np.asarray(y_err, dtype=float)
+
+    if not loglog:
+        has_pos = bool(
+            np.any(np.isfinite(x_arr) & (x_arr > 0.0) & np.isfinite(y_arr) & (y_arr > 0.0))
+        )
+
+        return x_arr, y_arr, xe_arr, ye_arr, has_pos
+
+    valid = np.isfinite(x_arr) & (x_arr > 0.0) & np.isfinite(y_arr) & (y_arr > 0.0)
+    has_pos = bool(np.any(valid))
+
+    if mode == 'markers':
+        x_plot = x_arr[valid]
+        y_plot = y_arr[valid]
+        xe_plot = None if xe_arr is None else _clamp_log_x_err(x_plot, xe_arr[valid])
+        ye_plot = None if ye_arr is None else ye_arr[valid]
+
+        return x_plot, y_plot, xe_plot, ye_plot, has_pos
+
+    x_plot = np.where(valid, x_arr, np.nan)
+    y_plot = np.where(valid, y_arr, np.nan)
+    xe_plot = None if xe_arr is None else np.where(valid, xe_arr, np.nan)
+    ye_plot = None if ye_arr is None else np.where(valid, ye_arr, np.nan)
+
+    return x_plot, y_plot, xe_plot, ye_plot, has_pos
+
+
+def plot_pipe_curves(
+    series,
+    x_title,
+    y_title,
+    *,
+    ploter='plotly',
+    x_range=None,
+    loglog=False,
+    height=600,
+    width=800,
+    figsize=(3.5, 3.0),
+    save_stem=None,
+    show=False,
+    fig_data=None,
+):
+    """Render one or more pipeline 1-D series via Plotly or Matplotlib.
+
+    Each entry in ``series`` is a dictionary supporting ``'x'``, ``'y'``,
+    ``'name'``, optional ``'x_err'``/``'y_err'``, ``'mode'``
+    (``'lines'``, ``'markers'``, or ``'lines+markers'``), ``'color'``,
+    ``'showlegend'``, ``'line_width'``, and ``'zorder'``.
+
+    Args:
+        series: Sequence of trace specification dictionaries.
+        x_title: X-axis title string.
+        y_title: Y-axis title string.
+        ploter: Backend -- ``'plotly'`` or ``'matplotlib'``.
+        x_range: Optional ``[xmin, xmax]`` range for the x-axis.
+        loglog: When ``True``, set both axes to logarithmic scale.
+        height: Plotly figure height in pixels.
+        width: Plotly figure width in pixels.
+        figsize: Matplotlib ``(width, height)`` in inches.
+        save_stem: Output path without extension, or ``None`` to skip saving.
+        show: When ``True``, display the figure interactively.
+        fig_data: Optional raw data dictionary written to ``<save_stem>.json``.
+    """
+
+    check_ploter(ploter)
+    prepared = [_prepare_series_xy(spec, loglog) for spec in series]
+    has_positive_data = any(item[4] for item in prepared)
+
+    if ploter == 'plotly':
+        fig = go.Figure()
+        for idx, (spec, (x_plot, y_plot, xe_plot, ye_plot, _)) in enumerate(
+            zip(series, prepared, strict=True)
+        ):
+            mode = spec.get('mode', 'lines')
+            color = spec.get('color', LIGHT_COLORS[idx % len(LIGHT_COLORS)])
+            showlegend = spec.get('showlegend', True)
+            name = spec.get('name', '')
+
+            trace_kwargs = {
+                'x': x_plot,
+                'y': y_plot,
+                'mode': mode,
+                'name': name,
+                'showlegend': showlegend,
+            }
+            if xe_plot is not None:
+                if isinstance(xe_plot, tuple):
+                    trace_kwargs['error_x'] = dict(
+                        type='data',
+                        symmetric=False,
+                        array=xe_plot[1],
+                        arrayminus=xe_plot[0],
+                        color=color,
+                        thickness=1.3,
+                        width=0,
+                    )
+                else:
+                    trace_kwargs['error_x'] = dict(
+                        type='data',
+                        array=xe_plot,
+                        color=color,
+                        thickness=1.3,
+                        width=0,
+                    )
+            if ye_plot is not None:
+                trace_kwargs['error_y'] = dict(
+                    type='data',
+                    array=ye_plot,
+                    color=color,
+                    thickness=1.3,
+                    width=0,
+                )
+            if mode == 'lines':
+                trace_kwargs['line'] = dict(color=color, width=spec.get('line_width', 1.8))
+            elif mode == 'markers':
+                trace_kwargs['marker'] = dict(color=color, symbol='circle', size=3.5)
+            else:
+                trace_kwargs['line'] = dict(color=color, width=spec.get('line_width', 1.5))
+                trace_kwargs['marker'] = dict(color=color, symbol='cross-thin', size=0)
+
+            fig.add_trace(go.Scatter(**trace_kwargs))
+
+        x_kwargs = {'title_text': x_title}
+        y_kwargs = {'title_text': y_title}
+        if x_range is not None and (not loglog or (x_range[0] > 0.0 and x_range[1] > 0.0)):
+            x_kwargs['range'] = list(np.log10(x_range)) if loglog else x_range
+        if loglog:
+            x_kwargs['type'] = 'log'
+            y_kwargs['type'] = 'log'
+            if not has_positive_data:
+                x_kwargs.setdefault('range', [-1.0, 0.0])
+                y_kwargs['range'] = [-1.0, 0.0]
+                fig.add_annotation(
+                    text='No positive data',
+                    xref='paper',
+                    yref='paper',
+                    x=0.5,
+                    y=0.5,
+                    showarrow=False,
+                    font=dict(color='gray'),
+                )
+        fig.update_xaxes(**x_kwargs)
+        fig.update_yaxes(**y_kwargs)
+        apply_plotly_layout(fig, height=height, width=width)
+    else:
+        with plt_rc_context():
+            fig = plt.figure(figsize=figsize)
+            ax = fig.add_subplot(1, 1, 1)
+
+            for idx, (spec, (x_plot, y_plot, xe_plot, ye_plot, _)) in enumerate(
+                zip(series, prepared, strict=True)
+            ):
+                mode = spec.get('mode', 'lines')
+                color = spec.get('color', DARK_COLORS[idx % len(DARK_COLORS)])
+                label = spec.get('name') if spec.get('showlegend', True) else None
+                zorder = spec.get('zorder', 2 + idx)
+
+                if mode == 'lines':
+                    ax.plot(
+                        x_plot,
+                        y_plot,
+                        lw=spec.get('line_width', 0.75),
+                        color=color,
+                        zorder=zorder,
+                        label=label,
+                    )
+                elif mode == 'markers':
+                    ax.errorbar(
+                        x_plot,
+                        y_plot,
+                        xerr=xe_plot,
+                        yerr=ye_plot,
+                        fmt='o',
+                        ms=1.5,
+                        mew=0,
+                        color=color,
+                        ecolor=color,
+                        elinewidth=0.55,
+                        alpha=0.85,
+                        capsize=0,
+                        zorder=zorder,
+                        label=label,
+                    )
+                else:
+                    ax.errorbar(
+                        x_plot,
+                        y_plot,
+                        yerr=ye_plot,
+                        fmt='-',
+                        lw=spec.get('line_width', 0.75),
+                        color=color,
+                        ecolor=color,
+                        elinewidth=0.55,
+                        alpha=0.85,
+                        capsize=0,
+                        zorder=zorder,
+                        label=label,
+                    )
+
+            if loglog:
+                if not has_positive_data:
+                    ax.set_xlim(0.1, 1.0)
+                    ax.set_ylim(0.1, 1.0)
+                    ax.text(
+                        0.5,
+                        0.5,
+                        'No positive data',
+                        transform=ax.transAxes,
+                        ha='center',
+                        va='center',
+                        color='0.45',
+                    )
+                ax.set_xscale('log')
+                ax.set_yscale('log')
+            if x_range is not None and (not loglog or (x_range[0] > 0.0 and x_range[1] > 0.0)):
+                ax.set_xlim(x_range)
+            ax.set_xlabel(x_title)
+            ax.set_ylabel(y_title)
+            apply_axes_ticks(ax)
+            apply_plt_legend(ax)
+
+    save_pipe_fig(fig, fig_data, ploter, save_stem=save_stem, show=show)
+
+
+def plot_pipe_rebin_curve(
+    rebin_list,
+    retime,
+    retime_err,
+    rerate,
+    rerate_err,
+    x_title,
+    y_title,
+    *,
+    ploter='plotly',
+    step=False,
+    line_when_no_step=False,
+    loglog=False,
+    save_stem=None,
+    show=False,
+):
+    """Render an adaptively rebinned net light curve via Plotly or Matplotlib.
+
+    Preserves ``NaN`` gap breaks across disjoint ``tranges`` in both
+    backends and exports companion ``<save_stem>.json`` data when saved.
+
+    Args:
+        rebin_list: Array of shape ``(N, 2)`` holding ``[left, right]`` edges.
+        retime: 1-D array of bin centers.
+        retime_err: 1-D array of bin half-widths.
+        rerate: 1-D array of rebinned net count rates.
+        rerate_err: 1-D array of rebinned net rate uncertainties.
+        x_title: X-axis title string.
+        y_title: Y-axis title string.
+        ploter: Backend -- ``'plotly'`` or ``'matplotlib'``.
+        step: When ``True``, overlay a gap-aware step trace in
+            ``DARK_COLORS[0]`` over ``LIGHT_COLORS[0]`` data markers.
+        line_when_no_step: When ``True`` and ``step`` is ``False``, draw a
+            gap-aware ``lines+markers`` trace (used by ``batPipe``).
+        loglog: When ``True``, use log-log axes.
+        save_stem: Output path without extension, or ``None`` to skip saving.
+        show: When ``True``, display the figure interactively.
+    """
+
+    check_ploter(ploter)
+
+    fig_data = {
+        'net': {
+            'x': retime,
+            'x_e': retime_err,
+            'y': rerate,
+            'y_e': rerate_err,
+            'rebin_list': rebin_list,
+        }
+    }
+
+    if step:
+        step_x, step_y = build_rebin_step_xy(rebin_list, rerate, log_x=loglog)
+        series = [
+            {
+                'x': retime,
+                'y': rerate,
+                'x_err': retime_err,
+                'y_err': rerate_err,
+                'mode': 'markers',
+                'name': 'net lightcurve',
+                'color': LIGHT_COLORS[0],
+                'zorder': 2,
+            },
+            {
+                'x': step_x,
+                'y': step_y,
+                'mode': 'lines',
+                'showlegend': False,
+                'color': DARK_COLORS[0],
+                'line_width': 1.8 if ploter == 'plotly' else 0.8,
+                'zorder': 4,
+            },
+        ]
+    elif line_when_no_step:
+        line_x, line_y, line_yerr = build_rebin_line_xy(rebin_list, retime, rerate, rerate_err)
+        series = [
+            {
+                'x': line_x,
+                'y': line_y,
+                'y_err': line_yerr,
+                'mode': 'lines+markers',
+                'name': 'net lightcurve',
+                'color': LIGHT_COLORS[0] if ploter == 'plotly' else DARK_COLORS[0],
+            }
+        ]
+    else:
+        series = [
+            {
+                'x': retime,
+                'y': rerate,
+                'x_err': retime_err,
+                'y_err': rerate_err,
+                'mode': 'markers',
+                'name': 'net lightcurve',
+                'color': LIGHT_COLORS[0] if ploter == 'plotly' else DARK_COLORS[0],
+            }
+        ]
+
+    plot_pipe_curves(
+        series,
+        x_title,
+        y_title,
+        ploter=ploter,
+        loglog=loglog,
+        save_stem=save_stem,
+        show=show,
+        fig_data=fig_data,
     )
 
 

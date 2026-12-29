@@ -29,7 +29,7 @@ from ..auto.signal import pgSignal
 from ..data.retrieve import gbmRetrieve, gecamRetrieve, gridRetrieve
 from ..temp.txx import pgTxx
 from ..util.data import rebin, union
-from ..util.plot import DARK_COLORS, LIGHT_COLORS
+from ..util.plot import LIGHT_COLORS, check_ploter
 from ..util.time import (
     fermi_met_to_utc,
     fermi_utc_to_met,
@@ -41,11 +41,12 @@ from ..util.time import (
 from ..util.tools import clear_memoized_property, memoized_property, validate_scalar
 from .filter import Filter
 from .pipe_util import (
-    build_rebin_step_xy,
     finalize_plotly_fig,
     format_slice_names,
     normalize_rebin_tranges,
     parse_range,
+    plot_pipe_curves,
+    plot_pipe_rebin_curve,
     validate_spec_slices,
 )
 
@@ -994,21 +995,30 @@ class Event:
 
         return np.cumsum(self.lc_net_cts)
 
-    def extract_curve(self, savepath='./curve', autobs=True, show=False, save=True):
-        """Extract and save the light curve as interactive HTML and JSON files.
+    def extract_curve(
+        self, savepath='./curve', autobs=True, show=False, save=True, ploter='plotly'
+    ):
+        """Extract and save the light curve and its companion JSON data.
 
         Generates a source light curve plot and, when ``autobs`` is enabled,
         overlays the polynomial background model and writes a separate
-        cumulative net-counts plot. Both plots are saved under ``savepath``.
+        cumulative net-counts plot. Saves ``.html`` (``ploter='plotly'``) or
+        ``.pdf`` (``ploter='matplotlib'``) together with matching ``.json``
+        data files under ``savepath``.
 
         Args:
             savepath: Directory where output files are written.
             autobs: If ``True``, compute the automatic polynomial background
                 and overlay it on the light curve.
-            show: If ``True``, display plots interactively in the browser.
-            save: If ``True``, save the plots to disk.
+            show: If ``True``, display plots interactively.
+            save: If ``True``, save the plots and JSON data to disk.
+            ploter: Plotting backend -- ``'plotly'`` or ``'matplotlib'``.
+
+        Raises:
+            ValueError: If ``ploter`` is not ``'plotly'`` or ``'matplotlib'``.
         """
 
+        check_ploter(ploter)
         savepath = os.path.abspath(savepath)
 
         if save and not os.path.exists(savepath):
@@ -1017,56 +1027,64 @@ class Event:
         if save and autobs:
             self.lc_bs.save(savepath=savepath + '/pgsignal')
 
-        fig = go.Figure()
-        fig.add_trace(
-            go.Scatter(
-                x=self.lc_time,
-                y=self.lc_src_rate,
-                mode='lines+markers',
-                name='source lightcurve',
-                showlegend=True,
-                error_y=dict(type='data', array=self.lc_src_rate_err, thickness=1.5, width=0),
-                marker=dict(symbol='cross-thin', size=0),
-            )
-        )
+        series = [
+            {
+                'x': self.lc_time,
+                'y': self.lc_src_rate,
+                'y_err': self.lc_src_rate_err,
+                'mode': 'lines+markers',
+                'name': 'source lightcurve',
+            }
+        ]
+        lc_data = {
+            'src': {
+                'x': self.lc_time,
+                'y': self.lc_src_rate,
+                'y_e': self.lc_src_rate_err,
+            }
+        }
 
         if autobs:
-            fig.add_trace(
-                go.Scatter(
-                    x=self.lc_time,
-                    y=self.lc_bkg_rate,
-                    mode='lines+markers',
-                    name='background lightcurve',
-                    showlegend=True,
-                    error_y=dict(type='data', array=self.lc_bkg_rate_err, thickness=1.5, width=0),
-                    marker=dict(symbol='cross-thin', size=0),
-                )
+            series.append(
+                {
+                    'x': self.lc_time,
+                    'y': self.lc_bkg_rate,
+                    'y_err': self.lc_bkg_rate_err,
+                    'mode': 'lines+markers',
+                    'name': 'background lightcurve',
+                }
             )
+            lc_data['bkg'] = {
+                'x': self.lc_time,
+                'y': self.lc_bkg_rate,
+                'y_e': self.lc_bkg_rate_err,
+            }
 
-        finalize_plotly_fig(
-            fig,
+        plot_pipe_curves(
+            series,
             f'Time since {self.timezero_utc} (s)',
             f'Counts per second (binsize={self.lc_binsize} s)',
-            save_path=savepath + '/lc.html' if save else None,
+            ploter=ploter,
+            save_stem=savepath + '/lc' if save else None,
             show=show,
+            fig_data=lc_data,
         )
 
-        if autobs:
-            cum_fig = go.Figure()
-            cum_fig.add_trace(
-                go.Scatter(
-                    x=self.lc_time,
-                    y=self.lc_net_ccts,
-                    mode='lines',
-                    name='net cumulated counts',
-                    showlegend=True,
-                )
-            )
-            finalize_plotly_fig(
-                cum_fig,
+        if autobs and save:
+            plot_pipe_curves(
+                [
+                    {
+                        'x': self.lc_time,
+                        'y': self.lc_net_ccts,
+                        'mode': 'lines',
+                        'name': 'net cumulated counts',
+                    }
+                ],
                 f'Time since {self.timezero_utc} (s)',
                 f'Cumulated counts (binsize={self.lc_binsize} s)',
-                save_path=savepath + '/cum_lc.html' if save else None,
+                ploter=ploter,
+                save_stem=savepath + '/cum_lc',
+                fig_data={'cum': {'x': self.lc_time, 'y': self.lc_net_ccts}},
             )
 
     def calculate_txx(
@@ -1119,12 +1137,15 @@ class Event:
         loglog=False,
         step=False,
         show=False,
+        ploter='plotly',
     ):
-        """Rebin the net light curve and save the result as HTML and JSON.
+        """Rebin the net light curve and save the figure and JSON data.
 
         Bins are adaptively merged within each time range in ``tranges``
         until the significance criterion is met. The rebinned net count
-        rate is plotted and written to ``savepath``.
+        rate is plotted as ``rebin_lc.html`` (``ploter='plotly'``) or
+        ``rebin_lc.pdf`` (``ploter='matplotlib'``) alongside
+        ``rebin_lc.json`` under ``savepath``.
 
         Args:
             tranges: List of ``[t1, t2]`` windows in seconds within which
@@ -1143,12 +1164,15 @@ class Event:
                 rate axes.
             step: If ``True``, overlay a step-function representation of
                 the rebinned light curve.
-            show: If ``True``, display the plot interactively in the browser.
+            show: If ``True``, display the plot interactively.
+            ploter: Plotting backend -- ``'plotly'`` or ``'matplotlib'``.
 
         Raises:
-            ValueError: If ``tranges`` is not a valid list of ``[t1, t2]`` ranges.
+            ValueError: If ``ploter`` is unsupported or ``tranges`` is not a
+                valid list of ``[t1, t2]`` ranges.
         """
 
+        check_ploter(ploter)
         savepath = os.path.abspath(savepath)
 
         if not os.path.exists(savepath):
@@ -1208,50 +1232,18 @@ class Event:
         self.lc_retime_step = self.lc_rebin_list.flatten()
         self.lc_net_rerate_step = np.repeat(self.lc_net_rerate, 2)
 
-        fig = go.Figure()
-        fig.add_trace(
-            go.Scatter(
-                x=self.lc_retime,
-                y=self.lc_net_rerate,
-                mode='markers',
-                name='net lightcurve',
-                showlegend=True,
-                error_x=dict(
-                    type='data',
-                    array=self.lc_retime_err,
-                    color=LIGHT_COLORS[0],
-                    thickness=1.3,
-                    width=0,
-                ),
-                error_y=dict(
-                    type='data',
-                    array=self.lc_net_rerate_err,
-                    color=LIGHT_COLORS[0],
-                    thickness=1.3,
-                    width=0,
-                ),
-                marker=dict(color=LIGHT_COLORS[0], symbol='circle', size=3.5),
-            )
-        )
-
-        if step:
-            step_x, step_y = build_rebin_step_xy(self.lc_rebin_list, self.lc_net_rerate)
-            fig.add_trace(
-                go.Scatter(
-                    x=step_x,
-                    y=step_y,
-                    mode='lines',
-                    showlegend=False,
-                    line=dict(width=1.8, color=DARK_COLORS[0]),
-                )
-            )
-
-        finalize_plotly_fig(
-            fig,
+        plot_pipe_rebin_curve(
+            self.lc_rebin_list,
+            self.lc_retime,
+            self.lc_retime_err,
+            self.lc_net_rerate,
+            self.lc_net_rerate_err,
             f'Time since {self.timezero_utc} (s)',
             'Counts per second',
+            ploter=ploter,
+            step=step,
             loglog=loglog,
-            save_path=savepath + '/rebin_lc.html',
+            save_stem=savepath + '/rebin_lc',
             show=show,
         )
 
