@@ -22,9 +22,12 @@ from ..auto.signal import ggSignal
 from ..data.retrieve import swiftRetrieve
 from ..temp.txx import ggTxx
 from ..util.data import rebin
+from ..util.plot import DARK_COLORS, LIGHT_COLORS
 from ..util.time import swift_met_to_utc, swift_utc_to_met
 from ..util.tools import clear_memoized_property, memoized_property, validate_scalar
 from .pipe_util import (
+    build_rebin_line_xy,
+    build_rebin_step_xy,
     calc_met_ulp_tol,
     finalize_plotly_fig,
     format_slice_names,
@@ -997,31 +1000,60 @@ class batPipe:
         self.lc_net_rerate_step = np.repeat(self.lc_net_rerate, 2)
 
         fig = go.Figure()
-        fig.add_trace(
-            go.Scatter(
-                x=self.lc_retime,
-                y=self.lc_net_rerate,
-                mode='markers' if step else 'lines+markers',
-                name='net lightcurve',
-                showlegend=True,
-                error_x=dict(type='data', array=self.lc_retime_err, thickness=1.5, width=0)
-                if step
-                else None,
-                error_y=dict(type='data', array=self.lc_net_rerate_err, thickness=1.5, width=0),
-                marker=dict(color='#636EFA', symbol='circle', size=3)
-                if step
-                else dict(symbol='cross-thin', size=0),
-            )
-        )
-
         if step:
             fig.add_trace(
                 go.Scatter(
-                    x=self.lc_retime_step,
-                    y=self.lc_net_rerate_step,
+                    x=self.lc_retime,
+                    y=self.lc_net_rerate,
+                    mode='markers',
+                    name='net lightcurve',
+                    showlegend=True,
+                    error_x=dict(
+                        type='data',
+                        array=self.lc_retime_err,
+                        color=LIGHT_COLORS[0],
+                        thickness=1.3,
+                        width=0,
+                    ),
+                    error_y=dict(
+                        type='data',
+                        array=self.lc_net_rerate_err,
+                        color=LIGHT_COLORS[0],
+                        thickness=1.3,
+                        width=0,
+                    ),
+                    marker=dict(color=LIGHT_COLORS[0], symbol='circle', size=3.5),
+                )
+            )
+            step_x, step_y = build_rebin_step_xy(self.lc_rebin_list, self.lc_net_rerate)
+            fig.add_trace(
+                go.Scatter(
+                    x=step_x,
+                    y=step_y,
                     mode='lines',
                     showlegend=False,
-                    line=dict(width=1.5, color='#636EFA'),
+                    line=dict(width=1.8, color=DARK_COLORS[0]),
+                )
+            )
+        else:
+            line_x, line_y, line_yerr = build_rebin_line_xy(
+                self.lc_rebin_list, self.lc_retime, self.lc_net_rerate, self.lc_net_rerate_err
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=line_x,
+                    y=line_y,
+                    mode='lines+markers',
+                    name='net lightcurve',
+                    showlegend=True,
+                    error_y=dict(
+                        type='data',
+                        array=line_yerr,
+                        color=LIGHT_COLORS[0],
+                        thickness=1.3,
+                        width=0,
+                    ),
+                    marker=dict(symbol='cross-thin', size=0),
                 )
             )
 

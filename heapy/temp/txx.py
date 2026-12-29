@@ -47,7 +47,8 @@ import numpy as np
 
 from ..auto.signal import ggSignal, pgSignal, ppSignal
 from ..util.data import indices_in_intervals, parse_bin_grid, union
-from ..util.tools import format_message, json_dump, plt_rc_context, validate_scalar
+from ..util.plot import plt_rc_context
+from ..util.tools import format_message, json_dump, validate_scalar
 from .temp_util import (
     TxxPlotter,
     calculate_txx,

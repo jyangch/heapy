@@ -24,8 +24,15 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from ..util.data import indices_in_intervals
+from ..util.plot import (
+    DARK_COLORS,
+    LIGHT_COLORS,
+    apply_axes_ticks,
+    apply_plt_legend,
+    plt_rc_context,
+    use_plt_rc,
+)
 from ..util.significance import pgsig, ppsig
-from ..util.tools import plt_rc_context
 
 _BAD_SNR_SENTINEL = -5.0
 
@@ -613,33 +620,26 @@ class SignalPlotter:
             :meth:`plot_snr` can remove it; ``None`` otherwise.
     """
 
-    def __init__(self, figsize=(8, 8)):
+    @use_plt_rc
+    def __init__(self, figsize=(3.5, 4.0)):
         """Create an empty two-panel figure with shared x-axis.
 
         Args:
             figsize: Width and height of the figure in inches.
         """
 
-        self.fig, axes = plt.subplots(2, 1, figsize=figsize, sharex=True)
-        plt.subplots_adjust(hspace=0, wspace=0)
-        self.ax_top, self.ax_bot = axes
+        self.fig = plt.figure(figsize=figsize)
+        gs = self.fig.add_gridspec(2, 1, wspace=0, hspace=0)
+        self.ax_top = self.fig.add_subplot(gs[0, 0])
+        self.ax_bot = self.fig.add_subplot(gs[1, 0], sharex=self.ax_top)
         self.ax_bot_twinx = None
         self.ax_bot_block_line = None
-        self._style_axis(self.ax_top)
-        self._style_axis(self.ax_bot)
+        apply_axes_ticks(self.ax_top, labelbottom=False)
+        apply_axes_ticks(self.ax_bot, labelbottom=True)
 
         self._gaps = None
         self._bin_lbins = None
         self._bin_rbins = None
-
-    @staticmethod
-    def _style_axis(ax):
-
-        ax.minorticks_on()
-        ax.xaxis.set_ticks_position('both')
-        ax.yaxis.set_ticks_position('both')
-        ax.tick_params(axis='x', which='both', direction='in', labelcolor='k', colors='k')
-        ax.tick_params(axis='y', which='both', direction='in', labelcolor='k', colors='k')
 
     def set_gaps(self, gaps, bins):
         """Register missing-data intervals to mask in subsequent plot_* calls.
@@ -664,6 +664,7 @@ class SignalPlotter:
         self._bin_lbins = bins[:-1]
         self._bin_rbins = bins[1:]
 
+    @use_plt_rc
     def plot_curve(self, time, rate, net, bak=None, bak_err=None):
         """Draw raw light curves on both panels.
 
@@ -687,23 +688,29 @@ class SignalPlotter:
             rate[idx] = np.nan
             net[idx] = np.nan
 
-        self.ax_top.plot(time, rate, lw=1.0, c='b', label='Light curve')
+        self.ax_top.plot(time, rate, lw=0.7, c=DARK_COLORS[0], label='Light curve')
         if bak is not None:
-            self.ax_top.plot(time, bak, lw=1.0, c='r', label='Background')
+            self.ax_top.plot(time, bak, lw=0.75, c=DARK_COLORS[1], label='Background')
             if bak_err is not None:
                 self.ax_top.fill_between(
-                    time, bak - bak_err, bak + bak_err, facecolor='red', alpha=0.5
+                    time,
+                    bak - bak_err,
+                    bak + bak_err,
+                    facecolor=LIGHT_COLORS[1],
+                    edgecolor='none',
+                    alpha=0.35,
                 )
         self.ax_top.set_xlim([min(time), max(time)])
         self.ax_top.set_ylabel('Rate (cts/s)')
-        self.ax_top.legend(frameon=False)
+        apply_plt_legend(self.ax_top)
 
-        self.ax_bot.plot(time, net, lw=1.0, c='b', label='Net light curve')
+        self.ax_bot.plot(time, net, lw=0.7, c=DARK_COLORS[0], label='Net light curve')
         self.ax_bot.set_xlim([min(time), max(time)])
         self.ax_bot.set_xlabel('Time (s)')
         self.ax_bot.set_ylabel('Rate (cts/s)')
-        self.ax_bot.legend(frameon=False)
+        apply_plt_legend(self.ax_bot)
 
+    @use_plt_rc
     def plot_block(self, edges, re_rate, re_net):
         """Overlay Bayesian-block step traces on both panels.
 
@@ -727,23 +734,23 @@ class SignalPlotter:
         self.ax_top.plot(
             edges,
             np.append(re_rate, [re_rate[-1]]),
-            lw=1.0,
-            c='c',
+            lw=0.75,
+            c=DARK_COLORS[2],
             drawstyle='steps-post',
             label='Bayesian block',
         )
-        self.ax_top.legend(frameon=False)
+        apply_plt_legend(self.ax_top)
 
         (line,) = self.ax_bot.plot(
             edges,
             np.append(re_net, [re_net[-1]]),
-            lw=1.0,
-            c='c',
+            lw=0.75,
+            c=DARK_COLORS[2],
             drawstyle='steps-post',
             label='Bayesian block',
         )
         self.ax_bot_block_line = line
-        self.ax_bot.legend(frameon=False)
+        apply_plt_legend(self.ax_bot)
 
     @staticmethod
     def _align_zero(ax_left, ax_right):
@@ -776,12 +783,13 @@ class SignalPlotter:
         ax_left.set_ylim(scale * hi_l, hi_l)
         ax_right.set_ylim(scale * hi_r, hi_r)
 
+    @use_plt_rc
     def plot_snr(self, edges, re_snr, sigma):
         """Replace the bottom net-block trace with a twin-axis SNR overlay.
 
         Removes any net Bayesian-block line previously drawn by
         :meth:`plot_block` on the bottom panel, then creates a twin
-        right axis carrying the per-block SNR as a cyan ``steps-post``
+        right axis carrying the per-block SNR as a teal ``steps-post``
         trace plus a dashed detection threshold at ``sigma``. The
         bottom-panel legend is rebuilt to merge handles from both axes,
         and ``y = 0`` on the left and twin-x axes is aligned via
@@ -805,19 +813,21 @@ class SignalPlotter:
 
         if self.ax_bot_twinx is None:
             self.ax_bot_twinx = self.ax_bot.twinx()
+            self.ax_bot.yaxis.set_ticks_position('left')
+            apply_axes_ticks(self.ax_bot_twinx, right_axis=True)
 
         ax = self.ax_bot_twinx
         ax.plot(
             edges,
             np.append(re_snr, [re_snr[-1]]),
-            lw=1.0,
-            c='c',
+            lw=0.75,
+            c=DARK_COLORS[2],
             drawstyle='steps-post',
             label='Bayesian block SNR',
         )
-        ax.axhline(0.0, lw=1.0, c='red', ls='--')
-        ax.axhline(sigma, lw=1.0, c='grey', ls='--', label=f'{sigma:.1f}$\\sigma$')
-        ax.set_ylabel('Significance (sigma)')
+        ax.axhline(0.0, lw=0.6, c='0.35', ls='--')
+        ax.axhline(sigma, lw=0.6, c=DARK_COLORS[3], ls='--', label=rf'{sigma:.1f}$\sigma$')
+        ax.set_ylabel(r'Significance ($\sigma$)')
 
         bot_legend = self.ax_bot.get_legend()
         if bot_legend is not None:
@@ -829,13 +839,14 @@ class SignalPlotter:
 
         self._align_zero(self.ax_bot, self.ax_bot_twinx)
 
+    @use_plt_rc
     def show(self):
         """Display the figure interactively."""
 
-        plt.tight_layout()
         plt.show()
 
-    def save(self, filename, dpi=300):
+    @use_plt_rc
+    def save(self, filename, dpi=500):
         """Save the figure to ``filename`` and close it.
 
         Args:
@@ -907,31 +918,42 @@ def plot_tau_diagnostic(poly, ts, bins, edges, time, rate, savepath):
     bak, bak_err = poly.val(time)
 
     with plt_rc_context():
-        fig, (ax_t, ax_tau) = plt.subplots(2, 1, figsize=(8, 8))
-        plt.subplots_adjust(hspace=0.25)
+        fig = plt.figure(figsize=(3.5, 4.4))
+        gs = fig.add_gridspec(2, 1, hspace=0.4)
+        ax_t = fig.add_subplot(gs[0, 0])
+        ax_tau = fig.add_subplot(gs[1, 0])
 
-        ax_t.plot(time, rate, lw=1.0, c='b', label='Light curve')
-        ax_t.plot(time, bak, lw=1.0, c='r', label='Background')
-        ax_t.fill_between(time, bak - bak_err, bak + bak_err, color='r', alpha=0.3)
+        ax_t.plot(time, rate, lw=0.7, c=DARK_COLORS[0], label='Light curve')
+        ax_t.plot(time, bak, lw=0.75, c=DARK_COLORS[1], label='Background')
+        ax_t.fill_between(
+            time,
+            bak - bak_err,
+            bak + bak_err,
+            facecolor=LIGHT_COLORS[1],
+            edgecolor='none',
+            alpha=0.3,
+        )
         for edge in edges[1:-1]:
-            ax_t.axvline(edge, ls='--', c='k', lw=0.6, alpha=0.6)
+            ax_t.axvline(edge, ls='--', c='0.35', lw=0.5, alpha=0.7)
         ax_t.set_xlim([bins[0], bins[-1]])
         ax_t.set_xlabel('Time (s)')
         ax_t.set_ylabel('Rate (cts/s)')
-        ax_t.set_title('time axis')
-        ax_t.legend(frameon=False)
-        ax_t.minorticks_on()
+        ax_t.set_title('Time axis')
+        apply_axes_ticks(ax_t)
+        apply_plt_legend(ax_t)
 
-        ax_tau.plot(tau_center, rate_tau, lw=1.0, c='b', label='dN / dtau')
-        ax_tau.axhline(1.0, ls='--', c='r', lw=1.0, label='Expected bkg = 1')
+        ax_tau.plot(
+            tau_center, rate_tau, lw=0.7, c=DARK_COLORS[0], label=r'$\mathrm{d}N/\mathrm{d}\tau$'
+        )
+        ax_tau.axhline(1.0, ls='--', c=DARK_COLORS[1], lw=0.7, label='Expected bkg = 1')
         for tau_edge in tau_edges[1:-1]:
-            ax_tau.axvline(tau_edge, ls='--', c='k', lw=0.6, alpha=0.6)
+            ax_tau.axvline(tau_edge, ls='--', c='0.35', lw=0.5, alpha=0.7)
         ax_tau.set_xlim([tau_lo, tau_hi])
-        ax_tau.set_xlabel('tau (cumulative background counts)')
-        ax_tau.set_ylabel('dN / dtau')
-        ax_tau.set_title('tau axis (time-rescaled)')
-        ax_tau.legend(frameon=False)
-        ax_tau.minorticks_on()
+        ax_tau.set_xlabel(r'$\tau$ (cumulative background counts)')
+        ax_tau.set_ylabel(r'$\mathrm{d}N/\mathrm{d}\tau$')
+        ax_tau.set_title('Time-rescaled axis')
+        apply_axes_ticks(ax_tau)
+        apply_plt_legend(ax_tau)
 
-        fig.savefig(savepath + '/signal_tau.pdf', dpi=300, bbox_inches='tight', pad_inches=0.1)
+        fig.savefig(savepath + '/signal_tau.pdf', dpi=500, bbox_inches='tight', pad_inches=0.1)
         plt.close(fig)

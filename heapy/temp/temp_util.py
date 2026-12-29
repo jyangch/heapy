@@ -26,8 +26,7 @@ Bundles shared utilities consumed by :mod:`heapy.temp.txx`,
   :func:`calculate_cwt_spectrum_batch`, :func:`estimate_cwt_tmv`),
   consumed by :mod:`heapy.temp.cwt`.
 - Diagnostic plotting helpers and composable two-panel plotters
-  (:func:`set_diagnostic_axis`,
-  :func:`plot_haar_scaleogram`, :class:`BaseTempPlotter`,
+  (:func:`plot_haar_scaleogram`, :class:`BaseTempPlotter`,
   :class:`TxxPlotter`, :class:`LagPlotter`, :class:`MvtPlotter`,
   :class:`CwtPlotter`).
 """
@@ -44,6 +43,13 @@ from scipy.optimize import minimize_scalar
 from scipy.special import gamma as gamma_fn
 
 from ..util.data import generate_asymmetric_gaussian, indices_in_intervals
+from ..util.plot import (
+    DARK_COLORS,
+    LIGHT_COLORS,
+    apply_axes_ticks,
+    apply_plt_legend,
+    use_plt_rc,
+)
 from ..util.tools import validate_scalar
 
 
@@ -1757,22 +1763,6 @@ def estimate_cwt_tmv(period, spectrum_power, bg_hi, *, min_consecutive=2):
     }
 
 
-def set_diagnostic_axis(ax):
-    """Apply the shared tick/spine styling used by the temp-module plotter classes.
-
-    Args:
-        ax: Matplotlib Axes to style in place.
-    """
-
-    ax.minorticks_on()
-    ax.xaxis.set_ticks_position('both')
-    ax.yaxis.set_ticks_position('both')
-    ax.tick_params(axis='x', which='both', direction='in', labelcolor='k', colors='k')
-    ax.tick_params(axis='y', which='both', direction='in', labelcolor='k', colors='k')
-    ax.tick_params(which='major', width=1.0, length=5)
-    ax.tick_params(which='minor', width=1.0, length=3)
-
-
 def plot_haar_scaleogram(ax, dt, mvt_res, max_dt=100.0):
     """Reproduce ``nrbutler/mvt``'s ``haar_power_mod`` scaleogram plot on ``ax``.
 
@@ -1801,12 +1791,12 @@ def plot_haar_scaleogram(ax, dt, mvt_res, max_dt=100.0):
     mvt_err_sec = mvt_res['mvt_err_lo']
 
     ax.set_xlabel(r'$\Delta t$ (s)')
-    ax.set_ylabel(r'Flux Variation $\sigma_{X,\Delta t}$')
+    ax.set_ylabel(r'Flux variation $\sigma_{X,\Delta t}$')
 
     legend_label = (
-        r'$\Delta t_{\rm min}<$' + rf'{mvt_sec:.4f} s'
+        r'$\Delta t_{\rm min}<$' + rf'{mvt_sec:.4g} s'
         if is_upper_limit
-        else r'$\Delta t_{\rm min}=$' + rf'{mvt_sec:.4f} $\pm$ {mvt_err_sec:.4f} s'
+        else r'$\Delta t_{\rm min}=$' + rf'{mvt_sec:.4g} $\pm$ {mvt_err_sec:.4g} s'
     )
 
     if 'tau' not in diag or len(diag['tau']) == 0:
@@ -1816,7 +1806,7 @@ def plot_haar_scaleogram(ax, dt, mvt_res, max_dt=100.0):
             [Line2D([], [], linestyle='None')],
             [legend_label],
             loc='upper left',
-            frameon=True,
+            frameon=False,
             handlelength=0,
             handletextpad=0,
         )
@@ -1850,34 +1840,37 @@ def plot_haar_scaleogram(ax, dt, mvt_res, max_dt=100.0):
 
         noise_grid = np.array([min_dt / 2, tmin_fit])
         signal_grid = np.array([tmin_fit, max_dt * 2])
-        ax.plot(noise_grid, noise_grid * np.exp(mu0 / 2.0), 'r-', alpha=0.5, lw=1.0)
+        ax.plot(noise_grid, noise_grid * np.exp(mu0 / 2.0), c=DARK_COLORS[1], alpha=0.8, lw=0.85)
         ax.plot(
             signal_grid,
             np.exp(0.5 * mu0 - (slope - 1) * np.log(tmin_fit) + slope * np.log(signal_grid)),
-            'r-',
-            alpha=0.5,
-            lw=1.0,
+            c=DARK_COLORS[1],
+            alpha=0.8,
+            lw=0.85,
         )
         ax.errorbar(
             tau[signal_plot],
             pspec[signal_plot],
             yerr=dpspec[signal_plot],
             xerr=0.5 * (dta1 - dta)[signal_plot],
-            fmt='bo',
+            fmt='o',
+            color=DARK_COLORS[0],
+            ecolor=DARK_COLORS[0],
             capsize=0,
             linestyle='None',
-            markersize=2.0,
-            elinewidth=1.0,
+            markersize=1.8,
+            mew=0,
+            elinewidth=0.55,
         )
         if not is_upper_limit and tmin_fit <= max_dt:
             ax.plot(
                 tmin_fit,
                 tmin_fit * np.exp(mu0 / 2.0),
                 marker='o',
-                ms=5,
+                ms=3.8,
                 mfc='none',
-                mec='m',
-                mew=2.0,
+                mec=DARK_COLORS[6],
+                mew=1.0,
                 linestyle='None',
             )
 
@@ -1892,9 +1885,10 @@ def plot_haar_scaleogram(ax, dt, mvt_res, max_dt=100.0):
                 ax.plot(
                     guide_grid,
                     peak_sigma * guide_grid / peak_tau * 2.0**i,
-                    'k--',
+                    c='0.55',
+                    ls='--',
                     alpha=0.4,
-                    lw=0.8,
+                    lw=0.45,
                 )
 
             ax.set_xlim(
@@ -1907,7 +1901,15 @@ def plot_haar_scaleogram(ax, dt, mvt_res, max_dt=100.0):
             y_ul = np.sqrt(np.clip(pspec[noise_plot], 0, None) + snr * dpspec[noise_plot])
             if np.any(np.isfinite(y_ul) & (y_ul > 0)):
                 has_positive_y = True
-            ax.plot(tau[noise_plot], y_ul, 'bv', markersize=4.0)
+            ax.plot(
+                tau[noise_plot],
+                y_ul,
+                marker='v',
+                linestyle='None',
+                color=DARK_COLORS[0],
+                markersize=2.4,
+                mew=0,
+            )
     else:
         valid_mask = np.isfinite(pspec) & (pspec > 0) & in_window
         if valid_mask.any():
@@ -1916,10 +1918,14 @@ def plot_haar_scaleogram(ax, dt, mvt_res, max_dt=100.0):
                 tau[valid_mask],
                 np.sqrt(pspec[valid_mask]),
                 yerr=0.5 * dpspec[valid_mask] / np.sqrt(pspec[valid_mask]),
-                fmt='bo',
+                fmt='o',
+                color=DARK_COLORS[0],
+                ecolor=DARK_COLORS[0],
                 capsize=0,
                 linestyle='None',
-                markersize=3,
+                markersize=1.8,
+                mew=0,
+                elinewidth=0.55,
             )
 
     ax.set_xscale('log')
@@ -1929,7 +1935,7 @@ def plot_haar_scaleogram(ax, dt, mvt_res, max_dt=100.0):
         [Line2D([], [], linestyle='None')],
         [legend_label],
         loc='upper left',
-        frameon=True,
+        frameon=False,
         handlelength=0,
         handletextpad=0,
     )
@@ -1947,16 +1953,18 @@ class BaseTempPlotter:
         ax_bot: Bottom-panel Axes (analysis diagnostic).
     """
 
+    @use_plt_rc
     def _init_stacked_panels(self, figsize):
         """Initialize the standard 2:3 stacked figure layout."""
 
         self.fig = plt.figure(figsize=figsize)
-        gs = self.fig.add_gridspec(5, 1, hspace=0.6)
+        gs = self.fig.add_gridspec(5, 1, hspace=0.95)
         self.ax_top = self.fig.add_subplot(gs[0:2, 0])
         self.ax_bot = self.fig.add_subplot(gs[2:5, 0])
-        set_diagnostic_axis(self.ax_top)
-        set_diagnostic_axis(self.ax_bot)
+        apply_axes_ticks(self.ax_top)
+        apply_axes_ticks(self.ax_bot)
 
+    @use_plt_rc
     def plot_analysis_window(self, analysis_window):
         """Mark the light-curve interval used for the temporal calculation.
 
@@ -1967,16 +1975,21 @@ class BaseTempPlotter:
 
         if analysis_window['twin'] is not None:
             self.ax_top.axvspan(
-                analysis_window['t1'], analysis_window['t2'], color='cyan', alpha=0.2, lw=0
+                analysis_window['t1'],
+                analysis_window['t2'],
+                color=LIGHT_COLORS[2],
+                alpha=0.22,
+                lw=0,
             )
 
+    @use_plt_rc
     def show(self):
         """Display the figure interactively."""
 
-        plt.tight_layout()
         plt.show()
 
-    def save(self, filename, dpi=300):
+    @use_plt_rc
+    def save(self, filename, dpi=500):
         """Save the figure to ``filename`` and close it.
 
         Args:
@@ -1994,7 +2007,7 @@ class TxxPlotter(BaseTempPlotter):
     Top panel (:attr:`ax_top`): primary light-curve trace with optional
     background overlay and vertical Txx start/stop markers. Bottom
     panel (:attr:`ax_bot`): cumulative net counts -- the full series in
-    gray and the analysis-window slice in black -- with horizontal CSF
+    gray and the analysis-window slice in charcoal -- with horizontal CSF
     level lines and the same Txx vertical markers overlaid. Compose by
     calling :meth:`plot_curve`, :meth:`plot_ccts`, and :meth:`plot_txx`
     in any order, then :meth:`save` or :meth:`show`. Mirrors the
@@ -2006,7 +2019,8 @@ class TxxPlotter(BaseTempPlotter):
         ax_bot: Bottom-panel Axes (cumulative counts).
     """
 
-    def __init__(self, figsize=(7, 6)):
+    @use_plt_rc
+    def __init__(self, figsize=(3.5, 4.0)):
         """Create an empty two-panel figure with shared x-axis.
 
         Args:
@@ -2017,9 +2031,8 @@ class TxxPlotter(BaseTempPlotter):
         gs = self.fig.add_gridspec(2, 1, wspace=0, hspace=0)
         self.ax_top = self.fig.add_subplot(gs[:1, 0])
         self.ax_bot = self.fig.add_subplot(gs[1:, 0], sharex=self.ax_top)
-        set_diagnostic_axis(self.ax_top)
-        set_diagnostic_axis(self.ax_bot)
-        plt.setp(self.ax_top.get_xticklabels(), visible=False)
+        apply_axes_ticks(self.ax_top, labelbottom=False)
+        apply_axes_ticks(self.ax_bot, labelbottom=True)
         self.ax_top.set_ylabel('Rate (cts/s)')
         self.ax_bot.set_xlabel('Time (s)')
         self.ax_bot.set_ylabel('Accumulated counts')
@@ -2049,29 +2062,31 @@ class TxxPlotter(BaseTempPlotter):
         self._bin_lbins = lbins
         self._bin_rbins = rbins
 
+    @use_plt_rc
     def plot_curve(self, time, primary, bak=None):
         """Draw the primary light curve and optional background on the top panel.
 
         Args:
             time: Per-bin time grid.
-            primary: Primary rate (or net rate) array plotted in black
-                as the light curve.
-            bak: Optional background rate plotted in red. ``None``
-                skips the background line (used by gg-flavoured Txx
-                where the input is already net).
+            primary: Primary rate (or net rate) array plotted as the light
+                curve.
+            bak: Optional background rate overlay. ``None`` skips the
+                background line (used by gg-flavoured Txx where the input
+                is already net).
         """
 
-        self.ax_top.plot(time, primary, color='k', lw=1.0, label='Light Curve')
+        self.ax_top.plot(time, primary, color='0.15', lw=0.7, label='Light curve')
         if bak is not None:
-            self.ax_top.plot(time, bak, color='r', lw=1.0, label='Background')
+            self.ax_top.plot(time, bak, color=DARK_COLORS[1], lw=0.75, label='Background')
         self.ax_top.set_xlim([time[0], time[-1]])
-        self.ax_top.legend(frameon=False)
+        apply_plt_legend(self.ax_top)
 
+    @use_plt_rc
     def plot_ccts(self, time, ccts, tindex):
         """Draw cumulative counts on the bottom panel.
 
         Full ``ccts`` is rendered in gray; the analysis-window slice
-        ``ccts[tindex]`` is overlaid in black. When :meth:`set_gaps`
+        ``ccts[tindex]`` is overlaid in charcoal. When :meth:`set_gaps`
         has been called, gap-bin positions are masked to ``NaN`` so
         matplotlib breaks the line there.
 
@@ -2085,15 +2100,16 @@ class TxxPlotter(BaseTempPlotter):
         if self._gaps:
             idx = indices_in_intervals(self._bin_lbins, self._bin_rbins, self._gaps)
             ccts[idx] = np.nan
-        self.ax_bot.plot(time, ccts, color='gray', lw=1.0)
-        self.ax_bot.plot(time[tindex], ccts[tindex], color='k', lw=1.0)
+        self.ax_bot.plot(time, ccts, color='0.65', lw=0.7)
+        self.ax_bot.plot(time[tindex], ccts[tindex], color='0.15', lw=0.75)
 
+    @use_plt_rc
     def plot_txx(self, txx1, txx2, csf, csf1, csf2):
         """Overlay Txx vertical markers and CSF horizontal lines.
 
         Args:
             txx1: Pulse start times (one per pulse); drawn as dashed
-                green vertical lines on both panels.
+                teal vertical lines on both panels.
             txx2: Pulse stop times (one per pulse); drawn the same way.
             csf: Background CSF levels (one per quiescent segment);
                 drawn as solid orange horizontal lines on the bottom
@@ -2104,15 +2120,15 @@ class TxxPlotter(BaseTempPlotter):
         """
 
         for t1, t2 in zip(txx1, txx2, strict=False):
-            self.ax_top.axvline(t1, color='g', lw=1.0, ls='--')
-            self.ax_top.axvline(t2, color='g', lw=1.0, ls='--')
-            self.ax_bot.axvline(t1, color='g', lw=1.0, ls='--')
-            self.ax_bot.axvline(t2, color='g', lw=1.0, ls='--')
+            self.ax_top.axvline(t1, color=DARK_COLORS[2], lw=0.7, ls='--')
+            self.ax_top.axvline(t2, color=DARK_COLORS[2], lw=0.7, ls='--')
+            self.ax_bot.axvline(t1, color=DARK_COLORS[2], lw=0.7, ls='--')
+            self.ax_bot.axvline(t2, color=DARK_COLORS[2], lw=0.7, ls='--')
         for csf_level in csf:
-            self.ax_bot.axhline(csf_level, color='orange', lw=1.0)
+            self.ax_bot.axhline(csf_level, color=DARK_COLORS[3], lw=0.7)
         for c1, c2 in zip(csf1, csf2, strict=False):
-            self.ax_bot.axhline(c1, color='orange', lw=1.0, ls='--')
-            self.ax_bot.axhline(c2, color='orange', lw=1.0, ls='--')
+            self.ax_bot.axhline(c1, color=DARK_COLORS[3], lw=0.7, ls='--')
+            self.ax_bot.axhline(c2, color=DARK_COLORS[3], lw=0.7, ls='--')
 
 
 class LagPlotter(BaseTempPlotter):
@@ -2132,7 +2148,8 @@ class LagPlotter(BaseTempPlotter):
         ax_bot: Bottom-panel Axes (CCF vs. time delay).
     """
 
-    def __init__(self, figsize=(6, 7)):
+    @use_plt_rc
+    def __init__(self, figsize=(3.5, 4.4)):
         """Create an empty two-panel figure.
 
         Args:
@@ -2145,6 +2162,7 @@ class LagPlotter(BaseTempPlotter):
         self.ax_bot.set_xlabel('Time delay (s)')
         self.ax_bot.set_ylabel('CCF value')
 
+    @use_plt_rc
     def plot_curves(self, time, xncts, yncts):
         """Draw the ``x`` and ``y`` light curves on the top panel.
 
@@ -2154,11 +2172,12 @@ class LagPlotter(BaseTempPlotter):
             yncts: Comparison (low-energy) channel net counts.
         """
 
-        self.ax_top.plot(time, xncts, color='k', lw=1.0, label='x')
-        self.ax_top.plot(time, yncts, color='r', lw=1.0, label='y')
+        self.ax_top.plot(time, xncts, color=DARK_COLORS[0], lw=0.7, label='x')
+        self.ax_top.plot(time, yncts, color=DARK_COLORS[1], lw=0.7, label='y')
         self.ax_top.set_xlim([time[0], time[-1]])
-        self.ax_top.legend(frameon=False)
+        apply_plt_legend(self.ax_top)
 
+    @use_plt_rc
     def plot_ccf(self, taus, ccf, nidx, itp_taus=None, itp_ccfs=None, lag=None):
         """Draw the CCF and its fitted peak profile on the bottom panel.
 
@@ -2181,17 +2200,17 @@ class LagPlotter(BaseTempPlotter):
             self.ax_bot.axvspan(
                 lag_value - lag_le,
                 lag_value + lag_he,
-                color='tab:blue',
-                alpha=0.2,
+                color=LIGHT_COLORS[0],
+                alpha=0.22,
                 lw=0,
             )
-            self.ax_bot.axvline(lag_value, c='tab:blue', lw=1.0)
+            self.ax_bot.axvline(lag_value, c=DARK_COLORS[0], lw=0.75)
 
         self.ax_bot.scatter(
-            taus[nidx], ccf[nidx], marker='+', color='k', s=10, linewidths=0.5, alpha=1.0
+            taus[nidx], ccf[nidx], marker='+', color='0.15', s=8, linewidths=0.45, alpha=1.0
         )
         if itp_taus is not None:
-            self.ax_bot.plot(itp_taus, itp_ccfs, c='r', lw=0.5, alpha=1.0)
+            self.ax_bot.plot(itp_taus, itp_ccfs, c=DARK_COLORS[1], lw=0.8, alpha=1.0)
 
 
 class MvtPlotter(BaseTempPlotter):
@@ -2211,7 +2230,8 @@ class MvtPlotter(BaseTempPlotter):
         ax_bot: Bottom-panel Axes (Haar scaleogram).
     """
 
-    def __init__(self, figsize=(6, 7)):
+    @use_plt_rc
+    def __init__(self, figsize=(3.5, 4.4)):
         """Create an empty two-panel figure.
 
         Args:
@@ -2222,6 +2242,7 @@ class MvtPlotter(BaseTempPlotter):
         self.ax_top.set_xlabel('Time (s)')
         self.ax_top.set_ylabel('Rate (cts/s)')
 
+    @use_plt_rc
     def plot_curve(self, time, rate):
         """Draw the light curve on the top panel.
 
@@ -2230,9 +2251,10 @@ class MvtPlotter(BaseTempPlotter):
             rate: Background-subtracted count rate aligned with ``time``.
         """
 
-        self.ax_top.plot(time, rate, color='k', lw=1.0)
+        self.ax_top.plot(time, rate, color='0.15', lw=0.7)
         self.ax_top.set_xlim([time[0], time[-1]])
 
+    @use_plt_rc
     def plot_scaleogram(self, dt, mvt_res, max_dt=100.0):
         """Draw the Haar scaleogram on the bottom panel; see :func:`plot_haar_scaleogram`.
 
@@ -2262,7 +2284,8 @@ class CwtPlotter(BaseTempPlotter):
         ax_bot: Bottom-panel Axes (CWT global spectrum).
     """
 
-    def __init__(self, figsize=(6, 7)):
+    @use_plt_rc
+    def __init__(self, figsize=(3.5, 4.4)):
         """Create an empty two-panel CWT diagnostic figure.
 
         Args:
@@ -2273,6 +2296,7 @@ class CwtPlotter(BaseTempPlotter):
         self.ax_top.set_xlabel('Time (s)')
         self.ax_top.set_ylabel('Net counts')
 
+    @use_plt_rc
     def plot_curve(self, time, ncts):
         """Draw the background-subtracted count light curve.
 
@@ -2281,9 +2305,10 @@ class CwtPlotter(BaseTempPlotter):
             ncts: Background-subtracted net counts aligned with ``time``.
         """
 
-        self.ax_top.plot(time, ncts, color='k', lw=1.0)
+        self.ax_top.plot(time, ncts, color='0.15', lw=0.7)
         self.ax_top.set_xlim([time[0], time[-1]])
 
+    @use_plt_rc
     def plot_spectrum(self, tmv_res):
         """Draw the CWT global spectrum and null envelope.
 
@@ -2295,31 +2320,33 @@ class CwtPlotter(BaseTempPlotter):
         period = np.asarray(spectrum['period'], dtype=float)
         power = np.asarray(spectrum['spectrum_power'], dtype=float)
 
-        self.ax_bot.plot(period, power, 'o', color='tab:blue', ms=3, label='Observed')
+        self.ax_bot.plot(period, power, 'o', color=DARK_COLORS[0], ms=2.0, mew=0, label='Observed')
 
         diag = tmv_res['diag']
         bg_median = np.asarray(diag['bg_median'], dtype=float)
         bg_lower = np.asarray(diag['bg_lower'], dtype=float)
         bg_upper = np.asarray(diag['bg_upper'], dtype=float)
-        self.ax_bot.fill_between(period, bg_lower, bg_upper, color='tab:blue', alpha=0.2)
-        self.ax_bot.plot(period, bg_median, color='k', ls='--', lw=1.0, label='Null median')
+        self.ax_bot.fill_between(
+            period, bg_lower, bg_upper, facecolor=LIGHT_COLORS[0], edgecolor='none', alpha=0.25
+        )
+        self.ax_bot.plot(period, bg_median, color='0.25', ls='--', lw=0.7, label='Null median')
 
         tmv = tmv_res['tmv']
         if np.isfinite(tmv):
-            self.ax_bot.axvline(tmv, color='m', lw=1.0)
+            self.ax_bot.axvline(tmv, color=DARK_COLORS[1], lw=0.8)
             label = (
                 r'$t_{\rm mv}<$' + rf'{tmv:.4g} s'
                 if tmv_res['is_upper_limit']
                 else r'$t_{\rm mv}=$' + rf'{tmv:.4g} s'
             )
             self.ax_bot.legend(
-                [Line2D([], [], color='m', lw=1.0)],
+                [Line2D([], [], color=DARK_COLORS[1], lw=0.8)],
                 [label],
                 loc='lower left',
-                frameon=True,
+                frameon=False,
             )
         else:
-            self.ax_bot.legend(frameon=False)
+            apply_plt_legend(self.ax_bot)
 
         self.ax_bot.set_xlabel(r'$\delta t$ (s)')
         self.ax_bot.set_ylabel('Power')

@@ -31,7 +31,8 @@ from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import RBF, WhiteKernel
 
 from ..auto.signal import ggSignal, pgSignal, ppSignal
-from ..util.tools import format_message, json_dump, plt_rc_context, validate_scalar
+from ..util.plot import DARK_COLORS, apply_axes_ticks, plt_rc_context
+from ..util.tools import format_message, json_dump, validate_scalar
 from .temp_util import (
     LagPlotter,
     box_smooth_batch,
@@ -42,7 +43,6 @@ from .temp_util import (
     is_same_time_grid,
     resolve_analysis_window,
     resolve_time_grid,
-    set_diagnostic_axis,
     validate_input,
 )
 
@@ -954,7 +954,8 @@ class Lag:
             )
             plotter.save(savepath + '/lag.pdf')
 
-            hist_fig, hist_ax = plt.subplots(1, 1, figsize=(7, 6))
+            hist_fig = plt.figure(figsize=(3.5, 3.0))
+            hist_ax = hist_fig.add_subplot(1, 1, 1)
             mc_only = self.mc_fit_lags[1:]
             lo_lag, hi_lag = float(min(mc_only)), float(max(mc_only))
             if hi_lag <= lo_lag:
@@ -962,17 +963,19 @@ class Lag:
                 lag_bins = np.linspace(lo_lag - half, hi_lag + half, 30)
             else:
                 lag_bins = np.linspace(lo_lag, hi_lag, 30)
-            hist_ax.hist(mc_only, lag_bins, density=False, histtype='step', color='b', lw=1.0)
-            hist_ax.axvline(self.lag[0], c='grey', lw=1.0)
-            hist_ax.axvline(self.lag[0] - self.lag[1], c='grey', ls='--', lw=1.0)
-            hist_ax.axvline(self.lag[0] + self.lag[2], c='grey', ls='--', lw=1.0)
-            hist_ax.set_xlabel('Lags (sec)')
+            hist_ax.hist(
+                mc_only, lag_bins, density=False, histtype='step', color=DARK_COLORS[0], lw=0.8
+            )
+            hist_ax.axvline(self.lag[0], c='0.25', lw=0.75)
+            hist_ax.axvline(self.lag[0] - self.lag[1], c='0.45', ls='--', lw=0.65)
+            hist_ax.axvline(self.lag[0] + self.lag[2], c='0.45', ls='--', lw=0.65)
+            hist_ax.set_xlabel('Lag (s)')
             hist_ax.set_ylabel('Counts')
             hist_ax.set_title(
-                rf'$\tau={self.lag[0]:.4g}_{{-{self.lag[1]:.4g}}}^{{+{self.lag[2]:.4g}}}~{{\rm s}}$'
+                rf'$\tau={self.lag[0]:.4g}_{{{-self.lag[1]:+.4g}}}^{{{self.lag[2]:+.4g}}}~{{\rm s}}$'
             )
-            set_diagnostic_axis(hist_ax)
+            apply_axes_ticks(hist_ax)
             hist_fig.savefig(
-                savepath + '/lag_pdf.pdf', bbox_inches='tight', pad_inches=0.1, dpi=300
+                savepath + '/lag_pdf.pdf', bbox_inches='tight', pad_inches=0.1, dpi=500
             )
             plt.close(hist_fig)

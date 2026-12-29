@@ -28,7 +28,8 @@ from astropy.stats import bayesian_blocks
 import numpy as np
 
 from ..util.data import indices_in_intervals, parse_bin_grid, union
-from ..util.tools import json_dump, plt_rc_context, validate_scalar
+from ..util.plot import plt_rc_context
+from ..util.tools import json_dump, validate_scalar
 from .baseline import Baseline
 from .polynomial import CompositePolynomial, Polynomial
 from .signal_util import (

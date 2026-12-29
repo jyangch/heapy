@@ -23,13 +23,13 @@ from astropy.time import Time
 from astropy.units import UnitsWarning
 from astropy.utils.metadata import MergeConflictWarning
 import numpy as np
-import plotly.express as px
 import plotly.graph_objs as go
 
 from ..auto.signal import pgSignal
 from ..data.retrieve import gbmRetrieve, gecamRetrieve, gridRetrieve
 from ..temp.txx import pgTxx
 from ..util.data import rebin, union
+from ..util.plot import DARK_COLORS, LIGHT_COLORS
 from ..util.time import (
     fermi_met_to_utc,
     fermi_utc_to_met,
@@ -41,6 +41,7 @@ from ..util.time import (
 from ..util.tools import clear_memoized_property, memoized_property, validate_scalar
 from .filter import Filter
 from .pipe_util import (
+    build_rebin_step_xy,
     finalize_plotly_fig,
     format_slice_names,
     normalize_rebin_tranges,
@@ -88,17 +89,11 @@ class Event:
     time-system conversions.
 
     Attributes:
-        colors: Ordered list of Plotly color strings used for multi-slice
+        colors: Ordered tuple of Plotly color strings used for multi-slice
             spectrum plots.
     """
 
-    colors = (
-        px.colors.qualitative.Plotly
-        + px.colors.qualitative.D3
-        + px.colors.qualitative.G10
-        + px.colors.qualitative.T10
-        + px.colors.qualitative.Alphabet
-    )
+    colors = LIGHT_COLORS
 
     def __init__(self, file, random_seed=450001):
         """Initialize Event and read the FITS file.
@@ -1221,20 +1216,33 @@ class Event:
                 mode='markers',
                 name='net lightcurve',
                 showlegend=True,
-                error_x=dict(type='data', array=self.lc_retime_err, thickness=1.5, width=0),
-                error_y=dict(type='data', array=self.lc_net_rerate_err, thickness=1.5, width=0),
-                marker=dict(color='#636EFA', symbol='circle', size=3),
+                error_x=dict(
+                    type='data',
+                    array=self.lc_retime_err,
+                    color=LIGHT_COLORS[0],
+                    thickness=1.3,
+                    width=0,
+                ),
+                error_y=dict(
+                    type='data',
+                    array=self.lc_net_rerate_err,
+                    color=LIGHT_COLORS[0],
+                    thickness=1.3,
+                    width=0,
+                ),
+                marker=dict(color=LIGHT_COLORS[0], symbol='circle', size=3.5),
             )
         )
 
         if step:
+            step_x, step_y = build_rebin_step_xy(self.lc_rebin_list, self.lc_net_rerate)
             fig.add_trace(
                 go.Scatter(
-                    x=self.lc_retime_step,
-                    y=self.lc_net_rerate_step,
+                    x=step_x,
+                    y=step_y,
                     mode='lines',
                     showlegend=False,
-                    line=dict(width=1.5, color='#636EFA'),
+                    line=dict(width=1.8, color=DARK_COLORS[0]),
                 )
             )
 

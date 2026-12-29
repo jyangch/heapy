@@ -17,7 +17,8 @@ import os
 import numpy as np
 
 from ..auto.signal import ggSignal, pgSignal, ppSignal
-from ..util.tools import format_message, json_dump, plt_rc_context, validate_scalar
+from ..util.plot import plt_rc_context
+from ..util.tools import format_message, json_dump, validate_scalar
 from .temp_util import (
     CwtPlotter,
     calculate_cwt_spectrum_batch,

@@ -29,10 +29,12 @@ from ..data.retrieve import epRetrieve, swiftRetrieve
 from ..temp.txx import ppTxx
 from ..util.data import intersection, rebin, union
 from ..util.file import copy_file
+from ..util.plot import DARK_COLORS, LIGHT_COLORS, apply_plotly_layout
 from ..util.time import ep_met_to_utc, ep_utc_to_met, swift_met_to_utc, swift_utc_to_met
 from ..util.tools import clear_memoized_property, json_dump, memoized_property, validate_scalar
 from .filter import Filter
 from .pipe_util import (
+    build_rebin_step_xy,
     calc_met_ulp_tol,
     finalize_plotly_fig,
     format_slice_names,
@@ -616,7 +618,7 @@ class Image:
 
         fig = go.Figure()
         fig.add_trace(go.Heatmap(x=xedges, y=yedges, z=np.log10(hist2d.T), colorscale='Jet'))
-        fig.update_layout(template='plotly_white', height=700, width=700)
+        apply_plotly_layout(fig, height=700, width=700)
 
         if show:
             fig.show()
@@ -1252,20 +1254,33 @@ class Image:
                 mode='markers',
                 name='net lightcurve',
                 showlegend=True,
-                error_x=dict(type='data', array=self.lc_retime_err, thickness=1.5, width=0),
-                error_y=dict(type='data', array=self.lc_net_rerate_err, thickness=1.5, width=0),
-                marker=dict(color='#636EFA', symbol='circle', size=3),
+                error_x=dict(
+                    type='data',
+                    array=self.lc_retime_err,
+                    color=LIGHT_COLORS[0],
+                    thickness=1.3,
+                    width=0,
+                ),
+                error_y=dict(
+                    type='data',
+                    array=self.lc_net_rerate_err,
+                    color=LIGHT_COLORS[0],
+                    thickness=1.3,
+                    width=0,
+                ),
+                marker=dict(color=LIGHT_COLORS[0], symbol='circle', size=3.5),
             )
         )
 
         if step:
+            step_x, step_y = build_rebin_step_xy(self.lc_rebin_list, self.lc_net_rerate)
             fig.add_trace(
                 go.Scatter(
-                    x=self.lc_retime_step,
-                    y=self.lc_net_rerate_step,
+                    x=step_x,
+                    y=step_y,
                     mode='lines',
                     showlegend=False,
-                    line=dict(width=1.5, color='#636EFA'),
+                    line=dict(width=1.8, color=DARK_COLORS[0]),
                 )
             )
 
@@ -1411,8 +1426,7 @@ class Image:
         fig.update_xaxes(title_text='Radius (arcsec)', row=2, col=1, type='log')
         fig.update_yaxes(title_text='Encircled energy fraction', row=1, col=1, type='log')
         fig.update_yaxes(title_text='PSF (ct/sq.arcsec/s)', row=2, col=1, type='log')
-        fig.update_layout(template='plotly_white', height=700, width=700)
-        fig.update_layout(legend=dict(x=1, y=1, xanchor='right', yanchor='bottom'))
+        apply_plotly_layout(fig, height=700, width=700)
 
         if show:
             fig.show()

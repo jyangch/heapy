@@ -22,6 +22,7 @@ import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 import numpy as np
 
+from ..util.plot import DARK_COLORS, LIGHT_COLORS, use_plt_rc
 from .detector import gbmDetector
 
 
@@ -41,14 +42,15 @@ class gbmSkyMap:
             (astronomical convention).
     """
 
-    _EARTH_COLOR = '#90d7ec'
-    _DET_COLOR = '#969696'
-    _HIGHLIGHT_COLOR = '#f26522'
+    _EARTH_COLOR = '#8ECAE6'
+    _DET_COLOR = LIGHT_COLORS[15]
+    _HIGHLIGHT_COLOR = DARK_COLORS[3]
     _DET_RADIUS_DEG = 10.0
     _KM_PER_DEG = 111.3195
     _DEFAULT_CLEVELS = (0.997, 0.955, 0.683)
 
-    def __init__(self, figsize=(10, 5), central_longitude=180, flipped=True):
+    @use_plt_rc
+    def __init__(self, figsize=(7.0, 3.5), central_longitude=180, flipped=True):
         """Create a new sky-map figure.
 
         Args:
@@ -59,16 +61,14 @@ class gbmSkyMap:
                 right-to-left, matching the astronomical convention.
         """
 
-        self.fig = plt.figure(figsize=figsize, dpi=300)
+        self.central_longitude = central_longitude
+        self.flipped = flipped
 
+        self.fig = plt.figure(figsize=figsize, dpi=300)
         self.ax = self.fig.add_subplot(
             1, 1, 1, projection=ccrs.Mollweide(central_longitude=central_longitude)
         )
         self.ax.set_facecolor('#f5eddf')
-
-        self.central_longitude = central_longitude
-        self.flipped = flipped
-
         self._setup_gridlines()
 
     def _setup_gridlines(self):
@@ -76,8 +76,9 @@ class gbmSkyMap:
         self.ax.gridlines(
             xlocs=range(-180, 181, 30),
             ylocs=range(-90, 91, 15),
-            color='gray',
-            alpha=0.5,
+            color='0.45',
+            linewidth=0.45,
+            alpha=0.45,
             linestyle='--',
         )
         self.ax.set_global()
@@ -96,7 +97,8 @@ class gbmSkyMap:
                 transform=ccrs.Geodetic(),
                 ha='center',
                 va='center',
-                alpha=0.5,
+                fontsize=6,
+                alpha=0.6,
             )
 
         lats = np.arange(-75, 76, 15)
@@ -111,7 +113,8 @@ class gbmSkyMap:
                 transform=ccrs.Geodetic(),
                 ha='center',
                 va='center',
-                alpha=0.5,
+                fontsize=6,
+                alpha=0.6,
             )
 
     def _draw_tissot(self, rad_deg, lon, lat, facecolor, edgecolor, alpha=0.5, zorder=1):
@@ -137,10 +140,12 @@ class gbmSkyMap:
             ha='center',
             va='center',
             color=color,
+            fontsize=6.5,
             fontweight='bold',
             zorder=3,
         )
 
+    @use_plt_rc
     def plot_earth(self, geom, met):
         """Draw the Earth occultation disk on the sky map.
 
@@ -161,6 +166,7 @@ class gbmSkyMap:
             radius, ra, dec, facecolor=self._EARTH_COLOR, edgecolor=self._EARTH_COLOR, zorder=1
         )
 
+    @use_plt_rc
     def plot_detector(self, geom, met, det, color=_DET_COLOR):
         """Draw a single GBM detector pointing on the sky map.
 
@@ -177,6 +183,7 @@ class gbmSkyMap:
         ra, dec = geom.get_detector_pointing(det, met)
         self._draw_detector_marker(ra, dec, det, color=color)
 
+    @use_plt_rc
     def plot_all_detectors(self, geom, met, highlight_dets=None):
         """Draw all 14 GBM detectors on the sky map.
 
@@ -197,6 +204,7 @@ class gbmSkyMap:
             color = self._HIGHLIGHT_COLOR if det in highlight_dets else self._DET_COLOR
             self.plot_detector(geom, met, det, color=color)
 
+    @use_plt_rc
     def plot_sun(self, geom, met):
         """Plot the Sun position on the sky map.
 
@@ -207,8 +215,9 @@ class gbmSkyMap:
 
         ra, dec = geom.get_sun_location(met)
 
-        self.ax.scatter(ra, dec, transform=ccrs.Geodetic(), s=70, c='gold', marker='o', zorder=4)
+        self.ax.scatter(ra, dec, transform=ccrs.Geodetic(), s=35, c='gold', marker='o', zorder=4)
 
+    @use_plt_rc
     def plot_galactic(self):
         """Plot the Galactic plane and Galactic center on the sky map.
 
@@ -226,8 +235,8 @@ class gbmSkyMap:
             plane.ra.degree,
             plane.dec.degree,
             transform=ccrs.Geodetic(),
-            s=5,
-            color='k',
+            s=2.5,
+            color='0.15',
             alpha=0.3,
             zorder=0,
         )
@@ -238,13 +247,14 @@ class gbmSkyMap:
             center.ra.degree,
             center.dec.degree,
             transform=ccrs.Geodetic(),
-            s=30,
-            color='k',
+            s=16,
+            color='0.15',
             alpha=0.5,
             zorder=1,
         )
 
-    def add_source(self, ra, dec, name=None, marker='*', color='red', size=100):
+    @use_plt_rc
+    def add_source(self, ra, dec, name=None, marker='*', color=DARK_COLORS[1], size=45):
         """Mark a sky position with a scatter point and optional label.
 
         Args:
@@ -274,6 +284,7 @@ class gbmSkyMap:
                 transform=ccrs.Geodetic(),
                 ha='center',
                 va='bottom',
+                fontsize=6.5,
                 color=color,
                 zorder=5,
             )
@@ -321,8 +332,8 @@ class gbmSkyMap:
                     vertices[:, 0],
                     vertices[:, 1],
                     transform=ccrs.Geodetic(),
-                    color='k',
-                    linewidth=2.0,
+                    color='0.15',
+                    linewidth=1.0,
                     alpha=0.9,
                     zorder=4,
                 )
@@ -334,7 +345,7 @@ class gbmSkyMap:
         if sun_loc:
             sun_ra, sun_dec = sun_loc
             self.ax.scatter(
-                sun_ra, sun_dec, transform=ccrs.Geodetic(), s=70, c='gold', marker='o', zorder=4
+                sun_ra, sun_dec, transform=ccrs.Geodetic(), s=35, c='gold', marker='o', zorder=4
             )
 
         geo_loc = getattr(hpx, 'geo_location', None)
@@ -356,6 +367,7 @@ class gbmSkyMap:
                 det_ra, det_dec = getattr(hpx, pointing_attr)
                 self._draw_detector_marker(det_ra, det_dec, det, color=self._DET_COLOR)
 
+    @use_plt_rc
     def add_healpix(self, hpx, gradient=True, clevels=None, plot_meta=True):
         """Overlay a HEALPix probability map with credible-level contours.
 
@@ -397,6 +409,7 @@ class gbmSkyMap:
         if plot_meta:
             self._plot_healpix_meta(hpx)
 
+    @use_plt_rc
     def show(self):
         """Display the figure in an interactive window."""
 
@@ -406,7 +419,8 @@ class gbmSkyMap:
             self.fig.tight_layout()
             plt.show()
 
-    def save(self, filename, dpi=300):
+    @use_plt_rc
+    def save(self, filename, dpi=500):
         """Save the figure to a file.
 
         Args:
@@ -418,5 +432,5 @@ class gbmSkyMap:
         with warnings.catch_warnings():
             warnings.filterwarnings('ignore', message='Approximating coordinate system')
             self.fig.tight_layout()
-            self.fig.savefig(filename, dpi=dpi)
+            self.fig.savefig(filename, bbox_inches='tight', pad_inches=0.1, dpi=dpi)
         plt.close(self.fig)

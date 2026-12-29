@@ -12,6 +12,7 @@ import subprocess
 
 import numpy as np
 
+from ..util.plot import apply_plotly_layout
 from ..util.tools import validate_scalar
 
 
@@ -215,6 +216,97 @@ def normalize_rebin_tranges(tranges, *, default_span=None):
     return parsed
 
 
+def _find_rebin_gap_mask(rebin_list):
+    """Return a boolean mask marking bins preceded by an unobserved gap."""
+
+    edges = np.asarray(rebin_list, dtype=float)
+    n_bins = len(edges)
+
+    if n_bins <= 1:
+        return np.zeros(n_bins, dtype=bool)
+
+    left = edges[1:, 0]
+    prev_right = edges[:-1, 1]
+    scale = np.maximum(np.maximum(np.abs(prev_right), np.abs(left)), 1.0)
+    widths = np.maximum(edges[1:, 1] - edges[1:, 0], edges[:-1, 1] - edges[:-1, 0])
+    tol = np.maximum(16.0 * np.spacing(scale), 1e-6 * np.maximum(widths, 0.0))
+
+    has_gap = np.zeros(n_bins, dtype=bool)
+    has_gap[1:] = (left - prev_right) > tol
+
+    return has_gap
+
+
+def build_rebin_step_xy(rebin_list, rates):
+    """Build step-histogram ``(x, y)`` arrays with ``NaN`` breaks across gaps.
+
+    Prevents Plotly from drawing false diagonal connectors across unobserved
+    intervals when rebinning spans multiple disjoint ``tranges``.
+
+    Args:
+        rebin_list: Array of shape ``(N, 2)`` containing ``[left, right]``
+            bin edges.
+        rates: 1-D array of length ``N`` holding per-bin rates.
+
+    Returns:
+        Tuple ``(x_step, y_step)`` of 1-D float arrays ready for Plotly.
+    """
+
+    edges = np.asarray(rebin_list, dtype=float)
+    rate_arr = np.asarray(rates, dtype=float)
+    has_gap = _find_rebin_gap_mask(edges)
+
+    xs = []
+    ys = []
+    for k in range(len(edges)):
+        if has_gap[k]:
+            xs.append(np.nan)
+            ys.append(np.nan)
+        xs.extend((edges[k, 0], edges[k, 1]))
+        ys.extend((rate_arr[k], rate_arr[k]))
+
+    return np.asarray(xs, dtype=float), np.asarray(ys, dtype=float)
+
+
+def build_rebin_line_xy(rebin_list, times, rates, rates_err):
+    """Build line-plot ``(x, y, y_err)`` arrays with ``NaN`` breaks across gaps.
+
+    Args:
+        rebin_list: Array of shape ``(N, 2)`` containing ``[left, right]``
+            bin edges.
+        times: 1-D array of length ``N`` holding bin centers.
+        rates: 1-D array of length ``N`` holding per-bin rates.
+        rates_err: 1-D array of length ``N`` holding per-bin rate errors.
+
+    Returns:
+        Tuple ``(x_line, y_line, y_err_line)`` of 1-D float arrays ready for
+        Plotly ``lines+markers`` traces.
+    """
+
+    time_arr = np.asarray(times, dtype=float)
+    rate_arr = np.asarray(rates, dtype=float)
+    err_arr = np.asarray(rates_err, dtype=float)
+    has_gap = _find_rebin_gap_mask(rebin_list)
+
+    xs = []
+    ys = []
+    yerrs = []
+    for k in range(len(time_arr)):
+        if has_gap[k]:
+            xs.append(np.nan)
+            ys.append(np.nan)
+            yerrs.append(np.nan)
+        xs.append(time_arr[k])
+        ys.append(rate_arr[k])
+        yerrs.append(err_arr[k])
+
+    return (
+        np.asarray(xs, dtype=float),
+        np.asarray(ys, dtype=float),
+        np.asarray(yerrs, dtype=float),
+    )
+
+
 def finalize_plotly_fig(
     fig,
     x_title,
@@ -251,8 +343,7 @@ def finalize_plotly_fig(
 
     fig.update_xaxes(**x_kwargs)
     fig.update_yaxes(**y_kwargs)
-    fig.update_layout(template='plotly_white', height=height, width=width)
-    fig.update_layout(legend=dict(x=1, y=1, xanchor='right', yanchor='bottom'))
+    apply_plotly_layout(fig, height=height, width=width)
 
     if show:
         fig.show()
