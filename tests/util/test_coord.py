@@ -100,13 +100,13 @@ def test_gcrs_to_itrs_falls_back_when_cached_iers_refresh_fails(monkeypatch):
 
 
 def test_gcrs_to_itrs_cold_start_offline_avoids_fallback_redownloads(monkeypatch):
-    """Cold start without a cached file should fall back cleanly using bundled IERS-A."""
+    """Verify cold-start offline fallback reuses bundled IERS without redownloads."""
 
     calls = []
 
     def fail_download(url, *args, **kwargs):
 
-        calls.append(url)
+        calls.append((url, iers.conf.auto_max_age))
         raise OSError('dns lookup failed')
 
     original_read = iers.IERS_Auto.read
@@ -135,12 +135,19 @@ def test_gcrs_to_itrs_cold_start_offline_avoids_fallback_redownloads(monkeypatch
         assert np.all(np.isfinite(lla))
         assert iers.conf.auto_max_age == 30.0
         assert iers.earth_orientation_table._value is None
-        assert any('auto_max_age=None' in str(w.message) for w in caught)
 
-    # First failed attempt tries primary+mirror in pm_xy and ut1_utc, while the
-    # fallback reuses the loaded table and makes zero additional download calls.
-    finals_calls = [url for url in calls if 'finals2000A' in url]
-    assert len(finals_calls) <= 6
+        loaded_table = iers.IERS_Auto.iers_table
+        assert isinstance(loaded_table, (iers.IERS_Auto, iers.IERS_B))
+        # Astropy >=7 falls back to bundled IERS_Auto (triggering HEAPY's
+        # auto_max_age=None retry); Astropy 6.x falls back directly to IERS_B.
+        if isinstance(loaded_table, iers.IERS_Auto):
+            assert any('auto_max_age=None' in str(w.message) for w in caught)
+
+    # All download attempts must happen during the initial auto_max_age=30.0 pass;
+    # the auto_max_age=None fallback must reuse the loaded table with zero downloads.
+    finals_ages = [age for url, age in calls if 'finals2000A' in url]
+    assert finals_ages
+    assert all(age == 30.0 for age in finals_ages)
 
 
 def test_itrs_to_gcrs_falls_back_and_roundtrips_offline(monkeypatch):
