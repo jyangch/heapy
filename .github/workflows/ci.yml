@@ -23,7 +23,7 @@ jobs:
       - name: Install package and test tools
         run: |
           python -m pip install --upgrade pip
-          pip install -e . pytest ruff
+          pip install -e . pytest ruff setuptools wheel
 
       - name: Lint and format check
         run: |
@@ -34,3 +34,47 @@ jobs:
         env:
           MPLBACKEND: Agg
         run: pytest -q
+
+      - name: Verify wheel packaging and CLI
+        run: |
+          rm -rf /tmp/dist /tmp/wheel-venv
+          python -m pip wheel --no-deps --no-build-isolation -w /tmp/dist .
+          python -m venv --system-site-packages /tmp/wheel-venv
+          /tmp/wheel-venv/bin/pip install --no-deps --force-reinstall /tmp/dist/*.whl
+          cd /tmp
+          /tmp/wheel-venv/bin/python -c "
+          import glob, os, zipfile
+          import heapy
+          wheel_files = glob.glob('/tmp/dist/*.whl')
+          assert len(wheel_files) == 1, f'Expected 1 wheel, got {wheel_files}'
+          with zipfile.ZipFile(wheel_files[0]) as zf:
+              names = zf.namelist()
+          ds_store = [n for n in names if os.path.basename(n) == '.DS_Store']
+          assert not ds_store, f'Found .DS_Store in wheel: {ds_store}'
+          ui_assets = (
+              'index.html',
+              'style.css',
+              'app.js',
+              'state.js',
+              'api.js',
+              'geometry.js',
+              'canvas.js',
+              'charts.js',
+              'editor.js',
+          )
+          for asset in ui_assets:
+              expected = f'heapy/region/ui/{asset}'
+              assert expected in names, f'Missing {expected} in wheel'
+          assert not any(n.startswith('heapy/refs/region_ui/') for n in names)
+          pkg_dir = os.path.realpath(os.path.dirname(os.path.abspath(heapy.__file__)))
+          venv_dir = os.path.realpath('/tmp/wheel-venv')
+          assert pkg_dir.startswith(venv_dir + os.sep), f'Unexpected import path: {pkg_dir}'
+          for asset in ui_assets:
+              asset_path = os.path.join(pkg_dir, 'region', 'ui', asset)
+              assert os.path.isfile(asset_path), f'Missing installed asset: {asset_path}'
+          from heapy.region import select_region
+          assert callable(select_region)
+          "
+          /tmp/wheel-venv/bin/heapy-region --help
+          /tmp/wheel-venv/bin/python -W error::RuntimeWarning -m heapy.region --help
+          rm -rf /tmp/dist /tmp/wheel-venv

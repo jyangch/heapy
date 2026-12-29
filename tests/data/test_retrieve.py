@@ -203,3 +203,24 @@ def test_burst_yymm_parsing_and_gbm_utc_dets_validation(tmp_path):
             skip_poshist=True,
             dets='z9',
         )
+
+
+def test_ep_retrieve_from_wxtobs_skip_synthesize_allows_icrs_bkreg(tmp_path):
+    """Verify synthesize_reg=False skips sky-coord synthesis and keeps reg as None."""
+
+    obs_dir = tmp_path / '001'
+    obs_dir.mkdir(parents=True)
+    (obs_dir / 'ep001_cl.evt').write_bytes(b'evt')
+    bkreg = obs_dir / 'ep001s1bk.reg'
+    bkreg.write_text('icrs\nannulus(74.6,-8.0,60",120")\n')
+    src_reg = obs_dir / 'ep001s1.reg'
+
+    with pytest.warns(UserWarning), pytest.raises(ValueError, match='pixel coordinates'):
+        epRetrieve.from_wxtobs('001', 's1', datapath=str(tmp_path))
+
+    with pytest.warns(UserWarning):
+        rtv = epRetrieve.from_wxtobs('001', 's1', datapath=str(tmp_path), synthesize_reg=False)
+
+    assert rtv.rtv_res['reg'] is None
+    assert rtv.rtv_res['bkreg'] == str(bkreg)
+    assert not src_reg.exists()
