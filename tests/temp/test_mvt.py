@@ -15,6 +15,7 @@ from heapy.temp.temp_util import (
     plot_haar_scaleogram,
     resolve_time_grid,
 )
+from heapy.util.plot import DARK_COLORS
 
 
 def _nrbutler_reference_light_curve():
@@ -297,26 +298,31 @@ def test_scaleogram_defaults_to_upstream_max_dt():
     fig, ax = plt.subplots()
     try:
         plot_haar_scaleogram(ax, dt, result)
-        red_lines = [
-            line for line in ax.lines if line.get_color() == 'r' and line.get_linestyle() == '-'
+        fit_lines = [
+            line
+            for line in ax.lines
+            if line.get_color() == DARK_COLORS[1] and line.get_linestyle() == '-'
         ]
 
-        assert any(line.get_xdata()[-1] == pytest.approx(200.0) for line in red_lines)
+        assert any(line.get_xdata()[-1] == pytest.approx(200.0) for line in fit_lines)
         legend = ax.get_legend()
         assert ax.get_title() == ''
         assert legend is not None
+        assert legend.get_frame_on() is False
         # matplotlib location code 2 corresponds to upper left
         assert legend._loc == 2
-        assert any(r'\Delta t_{\rm min}=' in text.get_text() for text in legend.get_texts())
-        magenta_points = [
+        legend_text = ' '.join(text.get_text() for text in legend.get_texts())
+        assert r'\Delta t_{\rm min}=' in legend_text
+        assert '0.0000' not in legend_text
+        break_points = [
             line
             for line in ax.lines
-            if line.get_markeredgecolor() == 'm' and line.get_marker() == 'o'
+            if line.get_markeredgecolor() == DARK_COLORS[6] and line.get_marker() == 'o'
         ]
-        assert len(magenta_points) == 1
-        assert magenta_points[0].get_xdata()[0] == pytest.approx(diag['tmin_fit'])
-        assert magenta_points[0].get_markerfacecolor() == 'none'
-        assert magenta_points[0].get_markeredgecolor() == 'm'
+        assert len(break_points) == 1
+        assert break_points[0].get_xdata()[0] == pytest.approx(diag['tmin_fit'])
+        assert break_points[0].get_markerfacecolor() == 'none'
+        assert break_points[0].get_markeredgecolor() == DARK_COLORS[6]
     finally:
         plt.close(fig)
 
@@ -342,12 +348,12 @@ def test_upper_limit_scaleogram_does_not_draw_measurement_marker():
         assert upper is True
         assert ax.get_title() == ''
         assert ax.get_legend() is not None
-        magenta_points = [
+        break_points = [
             line
             for line in ax.lines
-            if line.get_markeredgecolor() == 'm' and line.get_marker() == 'o'
+            if line.get_markeredgecolor() == DARK_COLORS[6] and line.get_marker() == 'o'
         ]
-        assert magenta_points == []
+        assert break_points == []
     finally:
         plt.close(fig)
 

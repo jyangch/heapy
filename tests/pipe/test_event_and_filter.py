@@ -190,7 +190,7 @@ def test_calc_poisson_binsize_exact_one_and_extract_bkg_edge_cases(tmp_path):
     assert np.all(np.isfinite(phaii)) and np.all(phaii > 0)
     assert np.all(np.isfinite(phaii_err)) and np.all(phaii_err >= 0)
 
-    # 70 slices (> len(Event.colors)==66) with show=True exercises color wrapping
+    # 70 slices (> len(Event.colors)) with show=True exercises color wrapping
     slices_70 = [[0.1 * i, 0.1 * (i + 1)] for i in range(70)]
     tte.spec_slices = [[1.0, 2.0]]
     shown = {'count': 0}

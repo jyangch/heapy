@@ -144,7 +144,12 @@ def test_lag_wide_window_default_width_none_recovers_narrow_pulse_lag(method):
     lag.calculate(method=method)
 
     assert lag.lag[0] == pytest.approx(true_lag, abs=0.02)
-    assert lag.lag[1] >= 0.0 and lag.lag[2] >= 0.0
+    lag_lo = lag.lag[0] - lag.lag[1]
+    lag_hi = lag.lag[0] + lag.lag[2]
+    assert np.isfinite(lag_lo) and np.isfinite(lag_hi)
+    assert lag_lo <= lag_hi
+    assert lag_lo == pytest.approx(true_lag, abs=0.02)
+    assert lag_hi == pytest.approx(true_lag, abs=0.02)
 
 
 def test_lag_polyfit_high_deg_and_width_validation():
@@ -215,3 +220,37 @@ def test_lag_high_met_grid_alignment_and_input_copy_isolation():
     e_buf[:] = 0.0
     assert np.allclose(lag_copy.xcts, cts)
     assert np.allclose(lag_copy.xcts_err, err)
+
+
+def test_lag_histogram_title_formats_signed_offsets_without_double_signs(tmp_path, monkeypatch):
+    """Verify Lag.save avoids '+-' or '--' when observed lag falls outside MC [q16, q84]."""
+
+    import matplotlib.axes
+
+    lag = _shifted_gauss_lag(M=1, nbin=32)
+    lag.calculate(method='argmax', width=8)
+
+    captured_titles = []
+    orig_set_title = matplotlib.axes.Axes.set_title
+
+    def record_title(self, label, *args, **kwargs):
+
+        captured_titles.append(label)
+
+        return orig_set_title(self, label, *args, **kwargs)
+
+    monkeypatch.setattr(matplotlib.axes.Axes, 'set_title', record_title)
+
+    # Case 1: lag_he < 0 (observed point above MC q84)
+    lag.lag = [0.26480249, 0.00894578, -0.00807146]
+    lag.save(str(tmp_path / 'neg_he'))
+
+    # Case 2: lag_le < 0 (observed point below MC q16)
+    lag.lag = [0.2412, -0.0045, 0.0123]
+    lag.save(str(tmp_path / 'neg_le'))
+
+    assert len(captured_titles) == 2
+    assert '+-' not in captured_titles[0] and '--' not in captured_titles[0]
+    assert '_{-0.008946}^{-0.008071}' in captured_titles[0]
+    assert '+-' not in captured_titles[1] and '--' not in captured_titles[1]
+    assert '_{+0.0045}^{+0.0123}' in captured_titles[1]

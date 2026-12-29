@@ -109,11 +109,22 @@ def test_gcrs_to_itrs_cold_start_offline_avoids_fallback_redownloads(monkeypatch
         calls.append(url)
         raise OSError('dns lookup failed')
 
+    original_read = iers.IERS_Auto.read
+
+    def read_stale_table(cls, *args, **kwargs):
+
+        table = original_read(*args, **kwargs)
+        table.meta['predictive_mjd'] = 58000.0
+
+        return table
+
     monkeypatch.setattr(iers.IERS_Auto, 'iers_table', None)
+    monkeypatch.setattr(iers.IERS_Auto, 'read', classmethod(read_stale_table))
     monkeypatch.setattr(iers.iers, 'download_file', fail_download)
 
     scpos = np.array([[4.0e6, 5.0e6, 2.5e6], [4.01e6, 4.99e6, 2.51e6]])
-    utcs = ['2026-11-26T12:00:00', '2026-11-26T12:00:01']
+    # Far-future UTC paired with a stale predictive_mjd guarantees IERS_Auto expiry.
+    utcs = ['2099-11-26T12:00:00', '2099-11-26T12:00:01']
 
     with iers.conf.set_temp('auto_download', True), iers.conf.set_temp('auto_max_age', 30.0):
         with warnings.catch_warnings(record=True) as caught:
