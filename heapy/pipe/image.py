@@ -17,6 +17,7 @@ Example:
 import os
 import shutil
 import tempfile
+import warnings
 
 from astropy import table
 from astropy.io import fits
@@ -27,6 +28,7 @@ from plotly.subplots import make_subplots
 
 from ..auto.signal import ppSignal
 from ..data.retrieve import epRetrieve, swiftRetrieve
+from ..region import app as region_app
 from ..temp.txx import ppTxx
 from ..util.data import intersection, rebin, union
 from ..util.file import copy_file
@@ -39,6 +41,7 @@ from ..util.plot import (
     check_ploter,
     plt_rc_context,
 )
+from ..util.psf import FXT_PSF_PARAMS, XRT_PSF_PARAMS, evaluate_king_gaussian
 from ..util.time import ep_met_to_utc, ep_utc_to_met, swift_met_to_utc, swift_utc_to_met
 from ..util.tools import clear_memoized_property, json_dump, memoized_property, validate_scalar
 from .filter import Filter
@@ -54,6 +57,167 @@ from .pipe_util import (
     validate_required_paths,
     validate_spec_slices,
 )
+
+
+def _read_file_bytes_if_exists(path):
+    """Return raw file bytes when ``path`` is an existing file, else ``None``."""
+
+    if not os.path.isfile(path):
+        return None
+
+    with open(path, 'rb') as handle:
+        data = handle.read()
+
+    return data
+
+
+def _write_bytes_atomic(path, data):
+    """Atomically write raw bytes to ``path`` using a same-directory temp file."""
+
+    target_dir = os.path.dirname(os.path.abspath(path))
+    os.makedirs(target_dir, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target_dir, prefix='.tmp_', delete=False) as handle:
+            temp_path = handle.name
+            handle.write(data)
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None and os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+def _allocate_rollback_snapshot_path(events_dir, base_name, avoid_realpaths):
+    """Choose a rollback snapshot path avoiding active target paths."""
+
+    candidate = os.path.join(events_dir, base_name)
+    if os.path.realpath(candidate) not in avoid_realpaths:
+        return candidate
+
+    stem, ext = os.path.splitext(base_name)
+    index = 1
+    while True:
+        candidate = os.path.join(events_dir, f'{stem}_{index}{ext}')
+        if os.path.realpath(candidate) not in avoid_realpaths:
+            return candidate
+        index += 1
+
+
+def _merge_selector_kwargs(defaults, selector_kwargs, *, reserved=('file', 'regfile', 'bkregfile')):
+    """Copy caller selector kwargs, reject reserved keys, and apply defaults."""
+
+    if selector_kwargs is None:
+        merged = {}
+    elif isinstance(selector_kwargs, dict):
+        merged = dict(selector_kwargs)
+    else:
+        raise TypeError(
+            f'selector_kwargs must be dict or None, got {type(selector_kwargs).__name__}'
+        )
+
+    conflicts = [key for key in reserved if key in merged]
+    if conflicts:
+        raise ValueError(f'selector_kwargs must not override reserved keys: {conflicts}')
+
+    for key, value in defaults.items():
+        merged.setdefault(key, value)
+
+    return merged
+
+
+def _stage_and_replace_files(cand_outputs, live_targets, remove_targets=()):
+    """Stage candidate files, atomically swap live targets, and drop stale files.
+
+    Moves any existing ``remove_targets`` into managed temporary backups during
+    the same atomic swap phase and derives rollback targets directly from
+    on-disk staged/source file existence so an interruption (including
+    ``KeyboardInterrupt``) before or after ``os.replace`` restores every
+    replaced or moved file cleanly.
+    """
+
+    staged_triples = []
+    staged_removals = []
+    swap_started = False
+    restore_failed = False
+    try:
+        for cand_path, target_path in zip(cand_outputs, live_targets, strict=True):
+            target_dir = os.path.dirname(target_path)
+            os.makedirs(target_dir, exist_ok=True)
+            base_name = os.path.basename(target_path)
+
+            with tempfile.NamedTemporaryFile(
+                dir=target_dir, prefix=f'.{base_name}.staged_', delete=False
+            ) as staged_fh:
+                staged_path = staged_fh.name
+            staged_triples.append((staged_path, target_path, None))
+            shutil.copy2(cand_path, staged_path)
+
+            if os.path.exists(target_path):
+                with tempfile.NamedTemporaryFile(
+                    dir=target_dir, prefix=f'.{base_name}.bak_', delete=False
+                ) as backup_fh:
+                    backup_path = backup_fh.name
+                staged_triples[-1] = (staged_path, target_path, backup_path)
+                shutil.copy2(target_path, backup_path)
+
+        for rem_path in remove_targets:
+            if not os.path.exists(rem_path):
+                continue
+            rem_dir = os.path.dirname(rem_path)
+            rem_base = os.path.basename(rem_path)
+            with tempfile.NamedTemporaryFile(
+                dir=rem_dir, prefix=f'.{rem_base}.bak_', delete=False
+            ) as rem_bak_fh:
+                rem_bak_path = rem_bak_fh.name
+            staged_removals.append((rem_path, rem_bak_path))
+
+        swap_started = True
+        for staged_path, target_path, _ in staged_triples:
+            os.replace(staged_path, target_path)
+
+        for rem_path, rem_bak_path in staged_removals:
+            os.replace(rem_path, rem_bak_path)
+    except BaseException:
+        if swap_started:
+            try:
+                for rem_path, rem_bak_path in reversed(staged_removals):
+                    if not os.path.exists(rem_path) and os.path.exists(rem_bak_path):
+                        os.replace(rem_bak_path, rem_path)
+                for staged_path, target_path, backup_path in reversed(staged_triples):
+                    if not os.path.exists(staged_path):
+                        if backup_path is not None and os.path.exists(backup_path):
+                            os.replace(backup_path, target_path)
+                        elif backup_path is None and os.path.exists(target_path):
+                            os.remove(target_path)
+            except BaseException:
+                restore_failed = True
+                raise
+        raise
+    finally:
+        cleanup_errors = []
+        for staged_path, _, backup_path in staged_triples:
+            if os.path.exists(staged_path):
+                try:
+                    os.remove(staged_path)
+                except OSError as exc:
+                    cleanup_errors.append(f'{staged_path}: {exc}')
+            if not restore_failed and backup_path is not None and os.path.exists(backup_path):
+                try:
+                    os.remove(backup_path)
+                except OSError as exc:
+                    cleanup_errors.append(f'{backup_path}: {exc}')
+        for _, rem_bak_path in staged_removals:
+            if not restore_failed and os.path.exists(rem_bak_path):
+                try:
+                    os.remove(rem_bak_path)
+                except OSError as exc:
+                    cleanup_errors.append(f'{rem_bak_path}: {exc}')
+        if cleanup_errors:
+            warnings.warn(
+                'failed to clean up temporary commit files: ' + '; '.join(cleanup_errors),
+                UserWarning,
+                stacklevel=2,
+            )
 
 
 class Image:
@@ -87,6 +251,26 @@ class Image:
     )
     _PSF_PARAMS = None
     _DEFAULT_PSF_FITRADIUS = None
+    _RESERVED_SELECTOR_KWARGS = ('file', 'regfile', 'bkregfile')
+    _UNSET = object()
+    _DERIVED_LC_ATTRS = (
+        'lc_rebin_list',
+        'lc_reexps',
+        'lc_src_rects',
+        'lc_src_rects_err',
+        'lc_bkg_rebcts',
+        'lc_bkg_rebcts_err',
+        'lc_retime',
+        'lc_rebinsize',
+        'lc_retime_err',
+        'lc_net_rects',
+        'lc_net_rects_err',
+        'lc_net_rerate',
+        'lc_net_rerate_err',
+        'lc_retime_step',
+        'lc_net_rerate_step',
+        'lc_factor',
+    )
 
     def __init__(self, file, regfile, bkregfile):
         """Initialize Image, run xselect to separate source and background events.
@@ -105,6 +289,8 @@ class Image:
         self._file = file
         self._regfile = regfile
         self._bkregfile = bkregfile
+        self._slice_met_range = None
+        self._rollback_snapshot_paths = set()
 
         self.prefix = ''
 
@@ -121,67 +307,94 @@ class Image:
 
         return run_headas_command(commands, cwd=cwd)
 
+    def _get_raw_bkregfile(self):
+        """Return the unquoted absolute path to the raw background region file."""
+
+        return os.path.abspath(self._bkregfile)
+
+    def _effective_bkregfile(self, bkregfile, arm=None, armregfile=_UNSET):
+        """Return the xselect background region argument for the given inputs."""
+
+        return os.path.abspath(bkregfile)
+
+    @staticmethod
+    def _build_xselect_commands(base_dir, evt_name, regfile, bkreg_arg, outputs):
+        """Build xselect commands extracting source and background products."""
+
+        src_lc, bkg_lc, src_pi, bkg_pi, src_evt, bkg_evt = outputs
+
+        return [
+            'xsel',
+            'read events',
+            base_dir,
+            evt_name,
+            'yes',
+            f'filter region {regfile}',
+            'extract curve',
+            f'save curve {src_lc}',
+            'extract spectrum',
+            f'save spectrum {src_pi}',
+            'extract events',
+            f'save events {src_evt}',
+            'no',
+            'clear events',
+            'clear region',
+            f'filter region {bkreg_arg}',
+            'extract curve',
+            f'save curve {bkg_lc}',
+            'extract spectrum',
+            f'save spectrum {bkg_pi}',
+            'extract events',
+            f'save events {bkg_evt}',
+            'no',
+        ]
+
+    def _get_live_product_paths(self):
+        """Return the 6 live output file paths ordered as lc, pi, evt pairs."""
+
+        base_dir = os.path.dirname(self.file)
+        curve_savepath = base_dir + f'/{self.prefix}curve'
+        spectra_savepath = base_dir + f'/{self.prefix}spectra'
+        events_savepath = base_dir + f'/{self.prefix}events'
+
+        return (
+            curve_savepath + '/src.lc',
+            curve_savepath + '/bkg.lc',
+            spectra_savepath + '/src.pi',
+            spectra_savepath + '/bkg.pi',
+            events_savepath + '/src.evt',
+            events_savepath + '/bkg.evt',
+        )
+
     def _init_xselect(self):
 
         clear_memoized_property(self)
 
-        base_dir = os.path.dirname(self.file)
-        curve_savepath = base_dir + f'/{self.prefix}curve'
-        self.src_curvefile = curve_savepath + '/src.lc'
-        self.bkg_curvefile = curve_savepath + '/bkg.lc'
-
-        spectra_savepath = base_dir + f'/{self.prefix}spectra'
-        self.src_specfile = spectra_savepath + '/src.pi'
-        self.bkg_specfile = spectra_savepath + '/bkg.pi'
-
-        events_savepath = base_dir + f'/{self.prefix}events'
-        self.src_evtfile = events_savepath + '/src.evt'
-        self.bkg_evtfile = events_savepath + '/bkg.evt'
-
-        for out_dir in (curve_savepath, spectra_savepath, events_savepath):
-            os.makedirs(out_dir, exist_ok=True)
-
-        expected_outputs = (
+        live_outputs = self._get_live_product_paths()
+        (
             self.src_curvefile,
             self.bkg_curvefile,
             self.src_specfile,
             self.bkg_specfile,
             self.src_evtfile,
             self.bkg_evtfile,
-        )
-        for out_file in expected_outputs:
+        ) = live_outputs
+
+        for out_dir in {os.path.dirname(path) for path in live_outputs}:
+            os.makedirs(out_dir, exist_ok=True)
+
+        for out_file in live_outputs:
             if os.path.exists(out_file):
                 os.remove(out_file)
 
-        commands = [
-            'xsel',
-            'read events',
-            base_dir,
-            os.path.basename(self.file),
-            'yes',
-            f'filter region {self.regfile}',
-            'extract curve',
-            f'save curve {self.src_curvefile}',
-            'extract spectrum',
-            f'save spectrum {self.src_specfile}',
-            'extract events',
-            f'save events {self.src_evtfile}',
-            'no',
-            'clear events',
-            'clear region',
-            f'filter region {self.bkregfile}',
-            'extract curve',
-            f'save curve {self.bkg_curvefile}',
-            'extract spectrum',
-            f'save spectrum {self.bkg_specfile}',
-            'extract events',
-            f'save events {self.bkg_evtfile}',
-            'no',
-        ]
+        base_dir = os.path.dirname(self.file)
+        commands = self._build_xselect_commands(
+            base_dir, os.path.basename(self.file), self.regfile, self.bkregfile, live_outputs
+        )
 
         stdout, stderr = self._run_xselect(commands)
 
-        missing = [path for path in expected_outputs if not os.path.exists(path)]
+        missing = [path for path in live_outputs if not os.path.exists(path)]
         if missing:
             detail = (stderr or stdout).strip()
             raise RuntimeError(f'xselect did not create expected outputs {missing}: {detail}')
@@ -214,6 +427,392 @@ class Image:
         self._filter_info = {'time': None, 'pi': None, 'tag': None}
         self._time_filter = None
         self._pi_filter = None
+        self._slice_met_range = None
+
+    def _get_commit_removal_paths(self):
+        """Return auxiliary stale product paths removed atomically on commit."""
+
+        return ()
+
+    def _on_region_commit(self):
+        """Clear memoized properties and non-memoized derived curve attributes."""
+
+        clear_memoized_property(self)
+        for attr_name in self._DERIVED_LC_ATTRS:
+            if attr_name in self.__dict__:
+                delattr(self, attr_name)
+
+    def _cleanup_unused_rollback_snapshots(self):
+        """Delete managed rollback snapshots no longer referenced by live paths."""
+
+        snapshots = getattr(self, '_rollback_snapshot_paths', None)
+        if not snapshots:
+            return
+
+        active_realpaths = {
+            os.path.realpath(self._regfile),
+            os.path.realpath(self._bkregfile),
+        }
+        for snap_path in list(snapshots):
+            if os.path.realpath(snap_path) in active_realpaths:
+                continue
+            if os.path.exists(snap_path):
+                try:
+                    os.remove(snap_path)
+                except OSError as exc:
+                    warnings.warn(
+                        f'failed to remove obsolete rollback snapshot {snap_path}: {exc}',
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    continue
+            snapshots.discard(snap_path)
+
+    def _extract_region_candidate(self, regfile, bkregfile, *, arm=None, armregfile=_UNSET):
+        """Extract candidates in isolation, replay state, and commit atomically."""
+
+        saved_info = dict(getattr(self, '_filter_info', {'time': None, 'pi': None, 'tag': None}))
+        raw_time = getattr(self, '_time_filter', None)
+        raw_pi = getattr(self, '_pi_filter', None)
+        saved_time = list(raw_time) if raw_time is not None else None
+        saved_pi = list(raw_pi) if raw_pi is not None else None
+        has_timezero = hasattr(self, '_timezero')
+        saved_timezero = getattr(self, '_timezero', None)
+        saved_slice_range = getattr(self, '_slice_met_range', None)
+
+        base_dir = os.path.dirname(self.file)
+        cand_reg_abs = os.path.abspath(regfile)
+        cand_bkg_abs = os.path.abspath(bkregfile)
+        cand_bkreg_arg = self._effective_bkregfile(cand_bkg_abs, arm=arm, armregfile=armregfile)
+        live_targets = self._get_live_product_paths()
+
+        with tempfile.TemporaryDirectory(prefix='heapy_xsel_') as tmpdir:
+            cand_outputs = (
+                os.path.join(tmpdir, 'src.lc'),
+                os.path.join(tmpdir, 'bkg.lc'),
+                os.path.join(tmpdir, 'src.pi'),
+                os.path.join(tmpdir, 'bkg.pi'),
+                os.path.join(tmpdir, 'src.evt'),
+                os.path.join(tmpdir, 'bkg.evt'),
+            )
+            commands = self._build_xselect_commands(
+                base_dir, os.path.basename(self.file), cand_reg_abs, cand_bkreg_arg, cand_outputs
+            )
+            stdout, stderr = self._run_xselect(commands, cwd=tmpdir)
+
+            missing = [path for path in cand_outputs if not os.path.exists(path)]
+            if missing:
+                detail = (stderr or stdout).strip()
+                raise RuntimeError(f'xselect did not create expected outputs {missing}: {detail}')
+
+            for lc_path in (cand_outputs[0], cand_outputs[1]):
+                with fits.open(lc_path) as lc_hdu:
+                    _ = len(lc_hdu)
+
+            with fits.open(cand_outputs[2]) as src_hdu:
+                cand_src_backscale = float(src_hdu['SPECTRUM'].header['BACKSCAL'])
+
+            with fits.open(cand_outputs[3]) as bkg_hdu:
+                cand_bkg_backscale = float(bkg_hdu['SPECTRUM'].header['BACKSCAL'])
+
+            if not (np.isfinite(cand_src_backscale) and np.isfinite(cand_bkg_backscale)):
+                raise ValueError(
+                    f'BACKSCAL must be finite, got src={cand_src_backscale}, '
+                    f'bkg={cand_bkg_backscale}'
+                )
+            if cand_src_backscale <= 0:
+                raise ValueError(f'src_backscale must be positive, got {cand_src_backscale}')
+            if cand_bkg_backscale <= 0:
+                raise ValueError(f'bkg_backscale must be positive, got {cand_bkg_backscale}')
+
+            cand_backscale = cand_src_backscale / cand_bkg_backscale
+
+            with fits.open(self.file) as hdu:
+                cand_event = table.Table.read(hdu['EVENTS'])
+                cand_gti = table.Table.read(hdu['GTI'])
+                cand_mintime = float(hdu['EVENTS'].header['TSTART'])
+
+            with fits.open(cand_outputs[4]) as src_hdu:
+                cand_src_event = table.Table.read(src_hdu['EVENTS'])
+
+            with fits.open(cand_outputs[5]) as bkg_hdu:
+                cand_bkg_event = table.Table.read(bkg_hdu['EVENTS'])
+
+            if saved_slice_range is not None:
+                met_t1, met_t2 = saved_slice_range
+                cand_event = cand_event[
+                    (cand_event['TIME'] >= met_t1) & (cand_event['TIME'] <= met_t2)
+                ]
+                cand_src_event = cand_src_event[
+                    (cand_src_event['TIME'] >= met_t1) & (cand_src_event['TIME'] <= met_t2)
+                ]
+                cand_bkg_event = cand_bkg_event[
+                    (cand_bkg_event['TIME'] >= met_t1) & (cand_bkg_event['TIME'] <= met_t2)
+                ]
+
+            cand_filter = Filter(cand_event)
+            cand_src_filter = Filter(cand_src_event)
+            cand_bkg_filter = Filter(cand_bkg_event)
+            for evt_filter in (cand_filter, cand_src_filter, cand_bkg_filter):
+                for expr in saved_info.values():
+                    evt_filter.eval(expr)
+
+            _stage_and_replace_files(
+                cand_outputs,
+                live_targets,
+                remove_targets=self._get_commit_removal_paths(),
+            )
+
+        self._regfile = cand_reg_abs
+        self._bkregfile = cand_bkg_abs
+        if arm is not None and hasattr(self, '_arm'):
+            self._arm = arm
+        if armregfile is not self._UNSET and hasattr(self, '_armregfile'):
+            self._armregfile = armregfile
+
+        (
+            self.src_curvefile,
+            self.bkg_curvefile,
+            self.src_specfile,
+            self.bkg_specfile,
+            self.src_evtfile,
+            self.bkg_evtfile,
+        ) = live_targets
+        self.src_backscale = cand_src_backscale
+        self.bkg_backscale = cand_bkg_backscale
+        self.backscale = cand_backscale
+
+        self._event = cand_event
+        self._gti = cand_gti
+        self._mintime = cand_mintime
+        self._src_event = cand_src_event
+        self._bkg_event = cand_bkg_event
+        self._filter = cand_filter
+        self._src_filter = cand_src_filter
+        self._bkg_filter = cand_bkg_filter
+        self._filter_info = dict(saved_info)
+        self._time_filter = saved_time
+        self._pi_filter = saved_pi
+        if has_timezero:
+            self._timezero = saved_timezero
+        self._slice_met_range = saved_slice_range
+
+        self._on_region_commit()
+        self._cleanup_unused_rollback_snapshots()
+
+    @classmethod
+    def _selector_defaults_from_init(cls, init_kwargs):
+        """Return default select_region kwargs inferred from class init kwargs."""
+
+        return {'psf_params': cls._PSF_PARAMS}
+
+    @classmethod
+    def _merge_selector_result_into_init(cls, res, init_kwargs):
+        """Merge selector output state into subclass constructor kwargs."""
+
+        return dict(init_kwargs)
+
+    @classmethod
+    def from_region_selector(
+        cls,
+        file,
+        *,
+        regfile=None,
+        bkregfile=None,
+        overlays=None,
+        selector_kwargs=None,
+        **init_kwargs,
+    ):
+        """Launch the interactive region selector and construct an Image instance.
+
+        Args:
+            file: Path to the input event FITS file.
+            regfile: Optional initial source region file and save target.
+            bkregfile: Optional initial background region file and save target.
+            overlays: Optional sequence of read-only reference region files.
+            selector_kwargs: Optional extra keyword arguments forwarded to
+                ``select_region``.
+            **init_kwargs: Additional keyword arguments passed to ``cls(...)``.
+
+        Returns:
+            Initialized instance of ``cls`` bound to the saved region files.
+
+        Raises:
+            RuntimeError: If the selector exits without saving region files.
+        """
+
+        kwargs = _merge_selector_kwargs(
+            cls._selector_defaults_from_init(init_kwargs),
+            selector_kwargs,
+            reserved=cls._RESERVED_SELECTOR_KWARGS,
+        )
+        if overlays is not None:
+            kwargs['overlays'] = overlays
+
+        res = region_app.select_region(file, regfile=regfile, bkregfile=bkregfile, **kwargs)
+        if not res.get('saved'):
+            raise RuntimeError('region selection was cancelled before saving')
+
+        merged_init = cls._merge_selector_result_into_init(res, init_kwargs)
+
+        return cls(file, res['regfile'], res['bkregfile'], **merged_init)
+
+    def _get_selector_defaults(self):
+        """Return default select_region kwargs for editing this instance."""
+
+        return {'psf_params': self._PSF_PARAMS, 'timezero': self.timezero}
+
+    def _validate_selector_result(self, res):
+        """Validate selector output before re-extracting edited regions."""
+
+        return None
+
+    def _post_edit_warning(self):
+        """Return an optional warning message after a committed region edit."""
+
+        return None
+
+    def _bind_rollback_snapshots(
+        self,
+        old_reg_abs,
+        new_reg_abs,
+        old_reg_bytes,
+        old_bkg_abs,
+        new_bkg_abs,
+        old_bkg_bytes,
+    ):
+        """Persist old region bytes on overwrite failure and rebind atomically."""
+
+        events_dir = os.path.dirname(self.file) + f'/{self.prefix}events'
+        saved_realpaths = {os.path.realpath(new_reg_abs), os.path.realpath(new_bkg_abs)}
+        avoid_realpaths = saved_realpaths | {
+            os.path.realpath(old_reg_abs),
+            os.path.realpath(old_bkg_abs),
+        }
+        pending_writes = []
+        new_reg_binding = None
+        new_bkg_binding = None
+        preserved_notes = []
+
+        old_reg_changed = old_reg_bytes is not None and (
+            os.path.realpath(old_reg_abs) in saved_realpaths
+            or _read_file_bytes_if_exists(old_reg_abs) != old_reg_bytes
+        )
+        if old_reg_changed:
+            snap_src = _allocate_rollback_snapshot_path(
+                events_dir, '.prev_src.reg', avoid_realpaths
+            )
+            avoid_realpaths.add(os.path.realpath(snap_src))
+            pending_writes.append((snap_src, old_reg_bytes))
+            new_reg_binding = snap_src
+            preserved_notes.append(f'source snapshot={snap_src}')
+
+        old_bkg_changed = old_bkg_bytes is not None and (
+            os.path.realpath(old_bkg_abs) in saved_realpaths
+            or _read_file_bytes_if_exists(old_bkg_abs) != old_bkg_bytes
+        )
+        if old_bkg_changed:
+            snap_bkg = _allocate_rollback_snapshot_path(
+                events_dir, '.prev_bkg.reg', avoid_realpaths
+            )
+            pending_writes.append((snap_bkg, old_bkg_bytes))
+            new_bkg_binding = snap_bkg
+            preserved_notes.append(f'background snapshot={snap_bkg}')
+
+        for snap_path, data in pending_writes:
+            _write_bytes_atomic(snap_path, data)
+
+        if pending_writes:
+            snapshots = getattr(self, '_rollback_snapshot_paths', None)
+            if snapshots is None:
+                snapshots = set()
+                self._rollback_snapshot_paths = snapshots
+            for snap_path, _ in pending_writes:
+                snapshots.add(snap_path)
+            if new_reg_binding is not None:
+                self._regfile = new_reg_binding
+            if new_bkg_binding is not None:
+                self._bkregfile = new_bkg_binding
+
+        return preserved_notes
+
+    def edit_region(self, overlays=None, selector_kwargs=None):
+        """Interactively edit regions and commit updated products atomically.
+
+        Args:
+            overlays: Optional sequence of read-only reference region files.
+            selector_kwargs: Optional extra keyword arguments forwarded to
+                ``select_region``.
+
+        Returns:
+            ``True`` if new regions were saved and committed, ``False`` if the
+            selector exited without saving.
+
+        Raises:
+            RuntimeError: If candidate extraction or commit fails after saving.
+                Previously extracted products and object state remain intact,
+                and any overwritten original region file is rebound to a
+                persisted old-region snapshot.
+        """
+
+        old_reg_abs = os.path.abspath(self._regfile)
+        old_bkg_abs = self._get_raw_bkregfile()
+        old_reg_bytes = _read_file_bytes_if_exists(old_reg_abs)
+        old_bkg_bytes = _read_file_bytes_if_exists(old_bkg_abs)
+
+        kwargs = _merge_selector_kwargs(
+            self._get_selector_defaults(),
+            selector_kwargs,
+            reserved=self._RESERVED_SELECTOR_KWARGS,
+        )
+        if overlays is not None:
+            kwargs['overlays'] = overlays
+
+        res = region_app.select_region(
+            self.file, regfile=old_reg_abs, bkregfile=old_bkg_abs, **kwargs
+        )
+        if not res.get('saved'):
+            return False
+
+        new_reg_abs = os.path.abspath(res['regfile'])
+        new_bkg_abs = os.path.abspath(res['bkregfile'])
+        new_arm = (
+            bool(res['arm']) if (hasattr(self, '_arm') and res.get('arm') is not None) else None
+        )
+
+        try:
+            self._validate_selector_result(res)
+            self._extract_region_candidate(new_reg_abs, new_bkg_abs, arm=new_arm)
+        except Exception as exc:
+            preserved = self._bind_rollback_snapshots(
+                old_reg_abs,
+                new_reg_abs,
+                old_reg_bytes,
+                old_bkg_abs,
+                new_bkg_abs,
+                old_bkg_bytes,
+            )
+            snapshot_note = f'; preserved old {", ".join(preserved)}' if preserved else ''
+            raise RuntimeError(
+                f'region files were saved (regfile={new_reg_abs}, bkregfile={new_bkg_abs}), '
+                f'but re-extraction failed{snapshot_note}: {exc}'
+            ) from exc
+        except BaseException:
+            self._bind_rollback_snapshots(
+                old_reg_abs,
+                new_reg_abs,
+                old_reg_bytes,
+                old_bkg_abs,
+                new_bkg_abs,
+                old_bkg_bytes,
+            )
+            raise
+
+        warning_msg = self._post_edit_warning()
+        if warning_msg:
+            warnings.warn(warning_msg, UserWarning, stacklevel=2)
+
+        return True
 
     @property
     def file(self):
@@ -245,31 +844,26 @@ class Image:
         self._filter, self._src_filter, self._bkg_filter = cand_filters
         clear_memoized_property(self)
 
-    def _reapply_saved_filters(self, saved_info, saved_time, saved_pi):
-        """Restore active time, PI, and expression filters after region re-extraction."""
-
-        cand_info = dict(saved_info)
-        if any(expr is not None for expr in cand_info.values()):
-            self._update_filter(cand_info)
-        else:
-            self._filter_info = cand_info
-        self._time_filter = list(saved_time) if saved_time is not None else None
-        self._pi_filter = list(saved_pi) if saved_pi is not None else None
-
     def _update_region_attr(self, attr_name, new_value):
-        """Update a region attribute, re-run xselect, preserve filters, and rollback on failure."""
+        """Atomically update a region attribute via candidate extraction and rollback."""
 
-        old_value = getattr(self, attr_name)
-        saved_info = dict(getattr(self, '_filter_info', {'time': None, 'pi': None, 'tag': None}))
-        saved_time = getattr(self, '_time_filter', None)
-        saved_pi = getattr(self, '_pi_filter', None)
-        setattr(self, attr_name, new_value)
-        try:
-            self._init_xselect()
-            self._reapply_saved_filters(saved_info, saved_time, saved_pi)
-        except Exception:
-            setattr(self, attr_name, old_value)
-            raise
+        regfile = self._regfile
+        bkregfile = self._bkregfile
+        arm = None
+        armregfile = self._UNSET
+
+        if attr_name == '_regfile':
+            regfile = new_value
+        elif attr_name == '_bkregfile':
+            bkregfile = new_value
+        elif attr_name == '_arm':
+            arm = new_value
+        elif attr_name == '_armregfile':
+            armregfile = new_value
+        else:
+            raise ValueError(f'unsupported region attribute: {attr_name!r}')
+
+        self._extract_region_candidate(regfile, bkregfile, arm=arm, armregfile=armregfile)
 
     @property
     def regfile(self):
@@ -426,6 +1020,11 @@ class Image:
         self._time_filter = None
         self._pi_filter = None
         self._timezero = timezero
+        prev_slice = getattr(self, '_slice_met_range', None)
+        if prev_slice is None:
+            self._slice_met_range = (met_t1, met_t2)
+        else:
+            self._slice_met_range = (max(prev_slice[0], met_t1), min(prev_slice[1], met_t2))
 
         clear_memoized_property(self)
 
@@ -1325,11 +1924,7 @@ class Image:
                 'PSF model parameters are only defined on instrument-specific subclasses'
             )
 
-        rc, beta, sigma, weight = cls._PSF_PARAMS
-        king_part = (1 + (radius / rc) ** 2) ** (-beta)
-        gauss_part = np.exp(-(radius**2) / (2 * sigma**2))
-
-        return norm * (king_part + weight * gauss_part)
+        return evaluate_king_gaussian(radius, norm, cls._PSF_PARAMS)
 
     @staticmethod
     def _parse_qdp_data(qdp_lines):
@@ -1776,8 +2371,9 @@ class epImage(Image):
     """
 
     # King+Gaussian PSF parameters (rc [arcsec], beta, sigma [arcsec], weight)
-    _PSF_PARAMS = (5.1964, 1.5792, 8.7997, 0.0844)
+    _PSF_PARAMS = FXT_PSF_PARAMS
     _DEFAULT_PSF_FITRADIUS = 30
+    _RESERVED_SELECTOR_KWARGS = ('file', 'regfile', 'bkregfile', 'armregfile')
 
     def __init__(
         self, file, regfile, bkregfile, armregfile=None, arm=False, rmffile=None, arffile=None
@@ -1807,13 +2403,104 @@ class epImage(Image):
         self._arm = arm
         self._rmffile = rmffile
         self._arffile = arffile
+        self._slice_met_range = None
+        self._rollback_snapshot_paths = set()
 
         self.prefix = ''
 
         self._init_xselect()
 
+    def _effective_bkregfile(self, bkregfile, arm=None, armregfile=Image._UNSET):
+        """Return the xselect background region argument including ARM when enabled."""
+
+        use_arm = self._arm if arm is None else bool(arm)
+        eff_armreg = self._armregfile if armregfile is self._UNSET else armregfile
+        if use_arm and eff_armreg:
+            return f'"{os.path.abspath(bkregfile)} {os.path.abspath(eff_armreg)}"'
+
+        return os.path.abspath(bkregfile)
+
     @classmethod
-    def from_wxtobs(cls, obsid, srcid, datapath=None):
+    def _selector_defaults_from_init(cls, init_kwargs):
+        """Return default select_region kwargs inferred from epImage init kwargs."""
+
+        return {
+            'armregfile': init_kwargs.get('armregfile'),
+            'arm': init_kwargs.get('arm', False),
+        }
+
+    @staticmethod
+    def _validate_selector_arm_result(res, armregfile):
+        """Reject saved ARM toggles backed by uploaded or missing server files."""
+
+        if not res.get('arm'):
+            return
+
+        eff_armreg = res.get('armregfile', armregfile)
+        if res.get('arm_uploaded') or eff_armreg is None:
+            raise RuntimeError(
+                'cannot apply browser-uploaded or missing arm.reg to xselect; '
+                'supply a server-side armregfile path or uncheck ARM'
+            )
+
+    @classmethod
+    def _merge_selector_result_into_init(cls, res, init_kwargs):
+        """Propagate saved ARM toggle state into epImage constructor kwargs."""
+
+        cls._validate_selector_arm_result(res, init_kwargs.get('armregfile'))
+        merged = dict(init_kwargs)
+        merged['arm'] = bool(res.get('arm', merged.get('arm', False)))
+
+        return merged
+
+    def _validate_selector_result(self, res):
+        """Validate ARM backing file before re-extracting edited epImage regions."""
+
+        self._validate_selector_arm_result(res, self._armregfile)
+
+    def _get_selector_defaults(self):
+        """Return default select_region kwargs including ARM state for epImage."""
+
+        return {
+            'timezero': self.timezero,
+            'armregfile': self.armregfile,
+            'arm': self.arm,
+        }
+
+    def _post_edit_warning(self):
+        """Warn when an existing ARF may no longer match the updated region."""
+
+        if self._arffile is not None:
+            return (
+                f'region updated; existing arffile ({self.arffile}) may no longer match '
+                'the new region'
+            )
+
+        return None
+
+    @staticmethod
+    def _build_wxt_default_region_paths(evt_file, srcid, regfile, bkregfile):
+        """Compute default WXT region paths matching retrieval naming."""
+
+        evt_dir = os.path.dirname(os.path.abspath(evt_file))
+        evt_base = os.path.basename(evt_file)
+        evt_stem = evt_base[:-7] if evt_base.endswith('_cl.evt') else os.path.splitext(evt_base)[0]
+
+        if regfile is None:
+            if bkregfile is not None and bkregfile.endswith('bk.reg'):
+                regfile = bkregfile[:-6] + '.reg'
+            else:
+                regfile = os.path.join(evt_dir, f'{evt_stem}_{srcid}.reg')
+        if bkregfile is None:
+            if regfile.endswith('.reg'):
+                bkregfile = regfile[:-4] + 'bk.reg'
+            else:
+                bkregfile = os.path.join(evt_dir, f'{evt_stem}_{srcid}bk.reg')
+
+        return regfile, bkregfile
+
+    @classmethod
+    def from_wxtobs(cls, obsid, srcid, datapath=None, interactive=False, selector_kwargs=None):
         """Retrieve EP WXT observation data and construct an epImage instance.
 
         Fetches event, region, ARM region, RMF, and ARF files for the
@@ -1824,9 +2511,20 @@ class epImage(Image):
             srcid: Source ID within the observation.
             datapath: Local directory containing the observation data, or
                 ``None`` to use the default retrieval path.
+            interactive: When ``True``, skip automatic source-region synthesis
+                and launch ``select_region`` if ``reg`` or ``bkreg`` is missing.
+            selector_kwargs: Optional extra keyword arguments forwarded to
+                ``select_region`` when launched interactively.
+
+        Raises:
+            RuntimeError: If interactive region selection is cancelled before
+                saving.
         """
 
-        rtv = epRetrieve.from_wxtobs(obsid, srcid, datapath)
+        if interactive:
+            rtv = epRetrieve.from_wxtobs(obsid, srcid, datapath, synthesize_reg=False)
+        else:
+            rtv = epRetrieve.from_wxtobs(obsid, srcid, datapath)
 
         file = rtv.rtv_res['evt']
         regfile = rtv.rtv_res['reg']
@@ -1834,11 +2532,56 @@ class epImage(Image):
         armregfile = rtv.rtv_res['armreg']
         rmffile = rtv.rtv_res['rmf']
         arffile = rtv.rtv_res['arf']
+        arm = False
 
-        return cls(file, regfile, bkregfile, armregfile, False, rmffile, arffile)
+        if interactive and (regfile is None or bkregfile is None):
+            if file is None:
+                raise ValueError('event file not found for WXT observation')
+            target_reg, target_bkg = cls._build_wxt_default_region_paths(
+                file, srcid, regfile, bkregfile
+            )
+            kwargs = _merge_selector_kwargs(
+                {'armregfile': armregfile, 'arm': False},
+                selector_kwargs,
+                reserved=cls._RESERVED_SELECTOR_KWARGS,
+            )
+            res = region_app.select_region(file, regfile=target_reg, bkregfile=target_bkg, **kwargs)
+            if not res.get('saved'):
+                raise RuntimeError('region selection was cancelled before saving')
+            cls._validate_selector_arm_result(res, armregfile)
+            regfile = res['regfile']
+            bkregfile = res['bkregfile']
+            arm = bool(res.get('arm', False))
+
+        return cls(file, regfile, bkregfile, armregfile, arm, rmffile, arffile)
+
+    @staticmethod
+    def _build_fxt_default_region_paths(evt_file, obsid, module, regfile, bkregfile):
+        """Compute default FXT region paths matching epRetrieve.from_fxtobs globs."""
+
+        evt_dir = os.path.dirname(os.path.abspath(evt_file))
+        evt_base = os.path.basename(evt_file)
+        if evt_base.endswith('.gz'):
+            evt_base = evt_base[:-3]
+        evt_stem = os.path.splitext(evt_base)[0]
+        if evt_stem.endswith('_cl'):
+            evt_stem = evt_stem[:-3]
+        elif '_cl_' in evt_stem:
+            evt_stem = evt_stem.split('_cl_', 1)[0]
+
+        mod_prefix = f'fxt_{module}_'
+        if evt_stem.startswith(mod_prefix) and len(evt_stem) > len(mod_prefix):
+            prefix = evt_stem
+        else:
+            prefix = f'{mod_prefix}{obsid}'
+
+        target_reg = regfile or os.path.join(evt_dir, f'{prefix}_src.reg')
+        target_bkg = bkregfile or os.path.join(evt_dir, f'{prefix}_bkg.reg')
+
+        return target_reg, target_bkg
 
     @classmethod
-    def from_fxtobs(cls, obsid, module, datapath=None):
+    def from_fxtobs(cls, obsid, module, datapath=None, interactive=False, selector_kwargs=None):
         """Retrieve EP FXT observation data and construct an epImage instance.
 
         Fetches event, region, RMF, and ARF files for the specified FXT
@@ -1849,6 +2592,14 @@ class epImage(Image):
             module: FXT detector module identifier (e.g. ``'FXT-A'``).
             datapath: Local directory containing the observation data, or
                 ``None`` to use the default retrieval path.
+            interactive: When ``True``, launch ``select_region`` if ``reg`` or
+                ``bkreg`` is missing.
+            selector_kwargs: Optional extra keyword arguments forwarded to
+                ``select_region`` when launched interactively.
+
+        Raises:
+            RuntimeError: If interactive region selection is cancelled before
+                saving.
         """
 
         rtv = epRetrieve.from_fxtobs(obsid, module, datapath)
@@ -1858,6 +2609,23 @@ class epImage(Image):
         bkregfile = rtv.rtv_res['bkreg']
         rmffile = rtv.rtv_res['rmf']
         arffile = rtv.rtv_res['arf']
+
+        if interactive and (regfile is None or bkregfile is None):
+            if file is None:
+                raise ValueError('event file not found for FXT observation')
+            target_reg, target_bkg = cls._build_fxt_default_region_paths(
+                file, obsid, module, regfile, bkregfile
+            )
+            kwargs = _merge_selector_kwargs(
+                {'psf_params': cls._PSF_PARAMS},
+                selector_kwargs,
+                reserved=('file', 'regfile', 'bkregfile'),
+            )
+            res = region_app.select_region(file, regfile=target_reg, bkregfile=target_bkg, **kwargs)
+            if not res.get('saved'):
+                raise RuntimeError('region selection was cancelled before saving')
+            regfile = res['regfile']
+            bkregfile = res['bkregfile']
 
         return cls(file, regfile, bkregfile, rmffile=rmffile, arffile=arffile)
 
@@ -1971,8 +2739,9 @@ class swiftImage(Image):
     _ALLOWED_MODES = ('pc', 'wt')
     _XRTVSUB_SWITCH_UTC = '2007-08-30T14:23:00'
     # King+Gaussian PSF parameters (rc [arcsec], beta, sigma [arcsec], weight)
-    _PSF_PARAMS = (3.726, 1.305, 7.422, 0.0807)
+    _PSF_PARAMS = XRT_PSF_PARAMS
     _DEFAULT_PSF_FITRADIUS = 15
+    _CORR_PRODUCT_NAMES = ('src.corr', 'src_corr.lc', 'src_srawinstr.img')
 
     def __init__(self, file, regfile, bkregfile, attfile, xhdfile, mode):
         """Initialize swiftImage and run xselect to separate source and background events.
@@ -2007,16 +2776,23 @@ class swiftImage(Image):
         self._attfile = attfile
         self._xhdfile = xhdfile
         self._mode = mode.lower()
+        self._slice_met_range = None
+        self._rollback_snapshot_paths = set()
 
         self.prefix = f'{self._mode}_'
 
         self._init_xselect()
 
-    def _clear_corr_products(self):
+    def _get_commit_removal_paths(self):
+        """Return Swift correction product paths cleared atomically on commit."""
 
         curve_savepath = os.path.dirname(self.file) + f'/{self.prefix}curve'
-        for name in ('src.corr', 'src_corr.lc', 'src_srawinstr.img'):
-            path = os.path.join(curve_savepath, name)
+
+        return tuple(os.path.join(curve_savepath, name) for name in self._CORR_PRODUCT_NAMES)
+
+    def _clear_corr_products(self):
+
+        for path in self._get_commit_removal_paths():
             if os.path.exists(path):
                 os.remove(path)
         clear_memoized_property(self)
@@ -2027,7 +2803,23 @@ class swiftImage(Image):
         super()._init_xselect()
 
     @classmethod
-    def from_xrtobs(cls, obsid, mode, datapath=None):
+    def _selector_defaults_from_init(cls, init_kwargs):
+        """Disable 2-D PC PSF overlay when Swift/XRT init mode is WT."""
+
+        mode = init_kwargs.get('mode')
+        is_wt = isinstance(mode, str) and mode.lower() == 'wt'
+
+        return {'psf_params': None if is_wt else cls._PSF_PARAMS}
+
+    def _get_selector_defaults(self):
+        """Return default select_region kwargs, disabling PSF overlay in WT mode."""
+
+        psf_params = None if self._mode == 'wt' else self._PSF_PARAMS
+
+        return {'psf_params': psf_params, 'timezero': self.timezero}
+
+    @classmethod
+    def from_xrtobs(cls, obsid, mode, datapath=None, interactive=False, selector_kwargs=None):
         """Retrieve Swift/XRT observation data and construct a swiftImage instance.
 
         Fetches event, region, attitude, housekeeping header, and mode
@@ -2038,6 +2830,14 @@ class swiftImage(Image):
             mode: XRT observation mode (``'pc'`` or ``'wt'``).
             datapath: Local directory containing the observation data, or
                 ``None`` to use the default retrieval path.
+            interactive: When ``True``, launch ``select_region`` if ``reg`` or
+                ``bkreg`` is missing.
+            selector_kwargs: Optional extra keyword arguments forwarded to
+                ``select_region`` when launched interactively.
+
+        Raises:
+            RuntimeError: If interactive region selection is cancelled before
+                saving.
         """
 
         rtv = swiftRetrieve.from_xrtobs(obsid, mode, datapath)
@@ -2048,6 +2848,24 @@ class swiftImage(Image):
         attfile = rtv.rtv_res['att']
         xhdfile = rtv.rtv_res['xhd']
         mode = rtv.rtv_res['mode']
+
+        if interactive and (regfile is None or bkregfile is None):
+            if file is None:
+                raise ValueError('event file not found for XRT observation')
+            evt_dir = os.path.dirname(os.path.abspath(file))
+            target_reg = regfile or os.path.join(evt_dir, f'sw{obsid}x{mode}po.reg')
+            target_bkg = bkregfile or os.path.join(evt_dir, f'sw{obsid}x{mode}pobk.reg')
+            psf_params = None if str(mode).lower() == 'wt' else cls._PSF_PARAMS
+            kwargs = _merge_selector_kwargs(
+                {'psf_params': psf_params},
+                selector_kwargs,
+                reserved=('file', 'regfile', 'bkregfile'),
+            )
+            res = region_app.select_region(file, regfile=target_reg, bkregfile=target_bkg, **kwargs)
+            if not res.get('saved'):
+                raise RuntimeError('region selection was cancelled before saving')
+            regfile = res['regfile']
+            bkregfile = res['bkregfile']
 
         return cls(file, regfile, bkregfile, attfile, xhdfile, mode)
 

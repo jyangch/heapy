@@ -48,6 +48,16 @@ setup(
             'refs/mcilwain_l/*.npy',
             'refs/psf_model/*.cod',
             'refs/psf_model/*.dat',
+        ],
+        'heapy.region': [
+            'ui/*.html',
+            'ui/*.css',
+            'ui/*.js',
+        ],
+    },
+    entry_points={
+        'console_scripts': [
+            'heapy-region=heapy.region.__main__:main',
         ]
     },
     project_urls={'Source Code': 'https://github.com/jyangch/heapy'},

@@ -613,19 +613,22 @@ class epRetrieve(Retrieve):
             reg_file.write(f'{prefix}circle({center[0]},{center[1]},{cls._WXT_SRC_RADIUS_PX})\n')
 
     @classmethod
-    def from_wxtobs(cls, obsid, srcid, datapath=None):
+    def from_wxtobs(cls, obsid, srcid, datapath=None, *, synthesize_reg=True):
         """Retrieve EP/WXT observation data files for a given source.
 
         Locates the calibrated event file, RMF, ARF, source region, and
         background region files for the specified observation and source.
-        If the source region file is absent it is synthesised from the
-        background region file.
+        If the source region file is absent, it is synthesized from the
+        background region file when ``synthesize_reg`` is ``True``.
 
         Args:
             obsid: WXT observation ID string.
             srcid: Source identifier string used in file name patterns.
             datapath: Root directory of the local EP WXT data cache.
                 Defaults to ``$HEAPY_DATA_DIR/ep/WXT`` or ``~/Data/ep/WXT``.
+            synthesize_reg: When ``True`` (default), synthesize a 67-pixel
+                circular source region from ``bkreg`` if ``reg`` is missing.
+                Set to ``False`` to skip synthesis and return ``reg=None``.
 
         Returns:
             An ``epRetrieve`` instance whose ``rtv_res`` dictionary contains
@@ -646,7 +649,7 @@ class epRetrieve(Retrieve):
         bkreg = cls._find_latest(ff, f'ep*{srcid}bk.reg')
         reg = cls._find_latest(ff, f'ep*{srcid}.reg')
 
-        if reg is None and bkreg is not None:
+        if synthesize_reg and reg is None and bkreg is not None:
             reg = bkreg[:-6] + '.reg'
             cls._write_wxt_src_region(bkreg, reg)
 

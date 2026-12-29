@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HEAPY Region Selector</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="toolbar" aria-label="Filters and display controls">
+      <div class="obs-badge">
+        <span id="meta-filename" class="obs-filename">Loading...</span>
+        <span id="meta-tags" class="obs-tags"></span>
+      </div>
+
+      <div class="toolbar-group" aria-label="Event filters">
+        <span class="group-label">Time (MET s)</span>
+        <input
+          id="filter-t-min"
+          type="number"
+          step="any"
+          placeholder="min"
+          aria-label="Time min"
+        >
+        <span class="range-sep">–</span>
+        <input
+          id="filter-t-max"
+          type="number"
+          step="any"
+          placeholder="max"
+          aria-label="Time max"
+        >
+        <span class="group-label">PI</span>
+        <input
+          id="filter-pi-min"
+          class="input-short"
+          type="number"
+          step="1"
+          placeholder="min"
+          aria-label="PI min"
+        >
+        <span class="range-sep">–</span>
+        <input
+          id="filter-pi-max"
+          class="input-short"
+          type="number"
+          step="1"
+          placeholder="max"
+          aria-label="PI max"
+        >
+        <button id="btn-apply-filters" type="button" class="btn btn-sm">Apply</button>
+        <button id="btn-reset-filters" type="button" class="btn btn-sm btn-ghost">Reset</button>
+      </div>
+
+      <div class="toolbar-group" aria-label="Display settings">
+        <label class="inline-ctrl">
+          <span>Stretch</span>
+          <select id="disp-stretch">
+            <option value="log" selected>log</option>
+            <option value="asinh">asinh</option>
+            <option value="sqrt">sqrt</option>
+            <option value="linear">linear</option>
+          </select>
+        </label>
+        <label class="inline-ctrl">
+          <span>Clip</span>
+          <select id="disp-clip">
+            <option value="adaptive" selected>Adaptive</option>
+            <option value="99.5">99.5%</option>
+            <option value="99">99%</option>
+            <option value="95">95%</option>
+            <option value="minmax">minmax</option>
+          </select>
+        </label>
+        <label class="inline-ctrl">
+          <span>Cmap</span>
+          <select id="disp-cmap">
+            <option value="inferno" selected>inferno</option>
+            <option value="viridis">viridis</option>
+            <option value="gray">gray</option>
+            <option value="jet">jet</option>
+          </select>
+        </label>
+        <label class="inline-ctrl">
+          <span>Bin</span>
+          <select id="disp-bin">
+            <option value="auto" selected>Auto</option>
+            <option value="1">1</option>
+            <option value="2">2</option>
+            <option value="4">4</option>
+            <option value="8">8</option>
+            <option value="16">16</option>
+          </select>
+        </label>
+        <span
+          id="bin-clamped-badge"
+          class="badge badge-warn hidden"
+          title="Requested bin size clamped to max viewport grid"
+        >Clamped</span>
+        <label class="inline-ctrl">
+          <span>Smooth</span>
+          <select id="disp-smooth">
+            <option value="0" selected>Off</option>
+            <option value="1">1 px</option>
+            <option value="1.5">1.5 px</option>
+            <option value="2.5">2.5 px</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="toolbar-group toolbar-actions">
+        <button id="btn-center-src" type="button" class="btn btn-sm">Center</button>
+        <button id="btn-reset-view" type="button" class="btn btn-sm">Reset View</button>
+        <button id="btn-centroid-snap" type="button" class="btn btn-sm btn-accent">
+          Centroid Snap
+        </button>
+        <button
+          id="btn-toggle-diag"
+          type="button"
+          class="btn btn-sm toggle-diag-btn"
+          aria-expanded="false"
+          aria-controls="panel-right"
+        >Diagnostics</button>
+      </div>
+    </header>
+
+    <main id="workspace" class="workspace">
+      <aside class="panel panel-left" aria-label="Layers and shapes">
+        <section class="panel-section">
+          <div class="section-head">
+            <h2>Drawing Tools</h2>
+            <div class="segmented" role="group" aria-label="Target layer">
+              <button
+                id="target-src"
+                type="button"
+                class="seg-btn active"
+                data-target="src"
+              >Source</button>
+              <button
+                id="target-bkg"
+                type="button"
+                class="seg-btn"
+                data-target="bkg"
+              >Background</button>
+            </div>
+          </div>
+          <div class="tool-grid" role="group" aria-label="Shape tools">
+            <button type="button" class="tool-btn active" data-tool="select">Select</button>
+            <button type="button" class="tool-btn" data-tool="circle">Circle</button>
+            <button type="button" class="tool-btn" data-tool="annulus">Annulus</button>
+            <button type="button" class="tool-btn" data-tool="ellipse">Ellipse</button>
+            <button type="button" class="tool-btn" data-tool="box">Box</button>
+            <button type="button" class="tool-btn" data-tool="polygon">Polygon</button>
+          </div>
+          <div class="tool-row">
+            <div class="segmented" role="group" aria-label="Include or exclude mode">
+              <button
+                id="mode-include"
+                type="button"
+                class="seg-btn active"
+                data-include="true"
+              >+ Include</button>
+              <button
+                id="mode-exclude"
+                type="button"
+                class="seg-btn"
+                data-include="false"
+              >- Exclude</button>
+            </div>
+            <span id="draw-hint-inline" class="hint-text"></span>
+          </div>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-head">
+            <h2 class="layer-title layer-src">Source Regions</h2>
+            <span id="src-count" class="count-pill">0</span>
+          </div>
+          <div id="src-lock-pill" class="inline-warning hidden">
+            <span>Interleaved order (read-only)</span>
+            <button id="btn-unlock-src" type="button" class="btn btn-xs btn-warn">Unlock</button>
+          </div>
+          <ul id="src-shape-list" class="shape-list" aria-label="Source region shapes"></ul>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-head">
+            <h2 class="layer-title layer-bkg">Background Regions</h2>
+            <span id="bkg-count" class="count-pill">0</span>
+          </div>
+          <div id="bkg-lock-pill" class="inline-warning hidden">
+            <span>Interleaved order (read-only)</span>
+            <button id="btn-unlock-bkg" type="button" class="btn btn-xs btn-warn">Unlock</button>
+          </div>
+          <ul id="bkg-shape-list" class="shape-list" aria-label="Background region shapes"></ul>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-head">
+            <h2>Selected Shape</h2>
+            <span id="editor-kind-badge" class="count-pill">None</span>
+          </div>
+          <div id="shape-editor-empty" class="empty-note">
+            Select a source or background shape to edit exact coordinates.
+          </div>
+          <div id="shape-editor-body" class="shape-editor hidden"></div>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-head">
+            <h2 class="layer-title layer-arm">WXT arm.reg</h2>
+            <span id="arm-count" class="count-pill">0</span>
+          </div>
+          <label class="checkbox-row">
+            <input id="toggle-arm-apply" type="checkbox" disabled>
+            <span>Apply arm.reg to background preview</span>
+          </label>
+          <label class="checkbox-row">
+            <input id="toggle-arm-visible" type="checkbox" checked disabled>
+            <span>Show arm.reg overlay</span>
+          </label>
+          <div class="arm-note">External exclusion only, not written to bkg.reg</div>
+          <div class="btn-row">
+            <button id="btn-upload-arm" type="button" class="btn btn-xs">Upload arm.reg</button>
+            <input id="input-arm-file" type="file" accept=".reg,.txt" class="hidden">
+          </div>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-head">
+            <h2>Reference Overlays</h2>
+            <span id="overlay-count" class="count-pill">0</span>
+          </div>
+          <div class="btn-row">
+            <button id="btn-browse-reg" type="button" class="btn btn-sm">Browse Server .reg</button>
+            <button id="btn-upload-overlay" type="button" class="btn btn-sm">Upload .reg</button>
+            <input id="input-overlay-file" type="file" accept=".reg,.txt" multiple class="hidden">
+          </div>
+          <div id="overlay-dropzone" class="dropzone">
+            Drop local .reg file here to add as read-only overlay
+          </div>
+          <div id="overlay-list" class="overlay-list"></div>
+        </section>
+      </aside>
+
+      <section class="canvas-stage" aria-label="Image canvas">
+        <div id="canvas-wrap" class="canvas-wrap">
+          <canvas id="main-canvas"></canvas>
+          <div id="canvas-banner" class="canvas-banner hidden"></div>
+          <div id="drop-scrim" class="drop-scrim hidden">
+            Drop .reg file to add as read-only reference overlay
+          </div>
+        </div>
+        <footer class="status-bar" aria-label="Cursor coordinates and viewport status">
+          <span id="status-xy">X: —  Y: —</span>
+          <span id="status-wcs">RA/Dec: —</span>
+          <span id="status-counts">Counts: —</span>
+          <span id="status-grid" class="status-right">Grid: —</span>
+          <span id="status-mode" class="badge badge-mode">—</span>
+        </footer>
+      </section>
+
+      <aside id="panel-right" class="panel panel-right" aria-label="Live quick-look diagnostics">
+        <div id="warnings-container" class="warnings-container"></div>
+
+        <section class="panel-section">
+          <div class="section-head">
+            <h2>Quick-Look Summary</h2>
+            <span id="summary-alpha-mode" class="badge badge-mode">2-D</span>
+          </div>
+          <div class="stat-grid">
+            <div class="stat-card">
+              <div class="stat-label">N_src</div>
+              <div id="stat-nsrc" class="stat-value">—</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">N_bkg</div>
+              <div id="stat-nbkg" class="stat-value">—</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">alpha</div>
+              <div id="stat-alpha" class="stat-value">—</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">N_net</div>
+              <div id="stat-nnet" class="stat-value">—</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">Sig (Li&amp;Ma)</div>
+              <div id="stat-sig" class="stat-value">—</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">Exposure</div>
+              <div id="stat-exp" class="stat-value">—</div>
+            </div>
+          </div>
+          <div id="stat-sig-note" class="stat-footnote">
+            Local quick-look significance (not a blind-search detection significance)
+          </div>
+        </section>
+
+        <section class="panel-section chart-section">
+          <div class="section-head">
+            <h2>Light Curve</h2>
+            <div class="chart-ctrls">
+              <label class="inline-ctrl">
+                <span>dt (s)</span>
+                <input
+                  id="lc-binsize"
+                  class="input-tiny"
+                  type="number"
+                  min="0.01"
+                  step="any"
+                  placeholder="auto"
+                  aria-label="Light curve bin size in seconds"
+                >
+              </label>
+            </div>
+          </div>
+          <div id="lc-readout" class="chart-readout">GTI-overlap exposure corrected</div>
+          <canvas id="chart-lc" class="chart-canvas"></canvas>
+        </section>
+
+        <section class="panel-section chart-section">
+          <div class="section-head">
+            <h2>PI Spectrum</h2>
+            <div class="chart-ctrls">
+              <label class="inline-ctrl">
+                <span>bins</span>
+                <select id="pi-nbins">
+                  <option value="24">24</option>
+                  <option value="48" selected>48</option>
+                  <option value="96">96</option>
+                </select>
+              </label>
+              <label class="checkbox-inline">
+                <input id="pi-logy" type="checkbox" checked>
+                <span>Log Y</span>
+              </label>
+            </div>
+          </div>
+          <div id="pi-readout" class="chart-readout">Source and scaled background counts</div>
+          <canvas id="chart-pi" class="chart-canvas"></canvas>
+        </section>
+
+        <section class="panel-section chart-section">
+          <div class="section-head">
+            <h2 id="radial-title">Radial Profile</h2>
+            <div class="chart-ctrls">
+              <label class="checkbox-inline">
+                <input id="radial-show-psf" type="checkbox" checked>
+                <span id="radial-psf-label">PSF</span>
+              </label>
+            </div>
+          </div>
+          <div id="radial-readout" class="chart-readout">Computed from raw filtered events</div>
+          <canvas id="chart-radial" class="chart-canvas"></canvas>
+        </section>
+      </aside>
+    </main>
+
+    <footer class="export-bar" aria-label="Export and exit controls">
+      <label class="path-field">
+        <span>Source</span>
+        <input id="export-regfile" type="text" spellcheck="false" autocomplete="off">
+      </label>
+      <label class="path-field">
+        <span>Background</span>
+        <input id="export-bkregfile" type="text" spellcheck="false" autocomplete="off">
+      </label>
+      <label class="inline-ctrl">
+        <span>Frame</span>
+        <select id="export-coord-sys">
+          <option value="physical" selected>physical</option>
+          <option value="icrs">icrs</option>
+          <option value="fk5">fk5</option>
+        </select>
+      </label>
+      <span id="save-state-pill" class="badge badge-neutral">Unsaved</span>
+      <div class="export-actions">
+        <button id="btn-save" type="button" class="btn">Save</button>
+        <button id="btn-complete" type="button" class="btn btn-primary">Save &amp; Finish</button>
+        <button id="btn-cancel" type="button" class="btn btn-danger">Cancel</button>
+      </div>
+    </footer>
+  </div>
+
+  <dialog id="browse-dialog" aria-labelledby="browse-title">
+    <div class="dialog-header">
+      <h2 id="browse-title">Browse Server .reg</h2>
+      <button
+        id="browse-close-x"
+        type="button"
+        class="btn btn-xs btn-ghost"
+        aria-label="Close dialog"
+      >Close</button>
+    </div>
+    <div class="browse-path-bar">
+      <button id="browse-up-btn" type="button" class="btn btn-xs">Up</button>
+      <span id="browse-current-dir" class="mono-path"></span>
+    </div>
+    <div id="browse-error" class="inline-error hidden"></div>
+    <ul id="browse-entries" class="browse-list"></ul>
+    <div class="dialog-footer">
+      <form method="dialog">
+        <button value="close" class="btn">Close</button>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog
+    id="confirm-canonicalize-dialog"
+    aria-labelledby="canon-title"
+    aria-describedby="canon-message"
+  >
+    <div class="dialog-header">
+      <h2 id="canon-title">Canonicalize Interleaved Regions?</h2>
+    </div>
+    <p id="canon-message" class="dialog-body">
+      One or more loaded region files use interleaved include/exclude order (+ / - / +) or a
+      leading exclusion. Converting to canonical includes-first order (all + shapes before all
+      - shapes) may change which events are selected.
+    </p>
+    <form method="dialog" class="dialog-footer">
+      <button value="cancel" class="btn" autofocus>Cancel</button>
+      <button value="confirm" class="btn btn-warn">Convert &amp; Continue</button>
+    </form>
+  </dialog>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
