@@ -68,17 +68,17 @@ def _parse_ds9_metadata(comment):
     color = ''
     for match in _METADATA_RE.finditer(comment):
         key = match.group(1).lower()
-        val = match.group(2).strip()
-        if len(val) >= 2 and (
-            (val[0] == '{' and val[-1] == '}')
-            or (val[0] == '"' and val[-1] == '"')
-            or (val[0] == "'" and val[-1] == "'")
+        attr_val = match.group(2).strip()
+        if len(attr_val) >= 2 and (
+            (attr_val[0] == '{' and attr_val[-1] == '}')
+            or (attr_val[0] == '"' and attr_val[-1] == '"')
+            or (attr_val[0] == "'" and attr_val[-1] == "'")
         ):
-            val = val[1:-1]
+            attr_val = attr_val[1:-1]
         if key == 'text':
-            label = val
+            label = attr_val
         elif key == 'color':
-            color = val
+            color = attr_val
 
     return (label, color)
 
@@ -479,7 +479,7 @@ def _format_sky_clause(kind, sky_params_deg, *, include=True, label='', color=''
             f'box({lon:.8f},{lat:.8f},{w_deg * 3600.0:.6f}",{h_deg * 3600.0:.6f}",{angle_deg:.6f})'
         )
     else:
-        coords = ','.join(f'{val:.8f}' for val in sky_params_deg)
+        coords = ','.join(f'{param:.8f}' for param in sky_params_deg)
         body = f'polygon({coords})'
 
     return f'{prefix}{body}{_format_metadata_suffix(label, color)}'
@@ -489,7 +489,7 @@ def _format_physical_clause(shape):
     """Format a DS9 physical-pixel clause for a ``RegionShape``."""
 
     prefix = '' if shape.include else '-'
-    coords = ','.join(f'{val:.6f}' for val in shape.params)
+    coords = ','.join(f'{param:.6f}' for param in shape.params)
 
     return f'{prefix}{shape.kind}({coords}){_format_metadata_suffix(shape.label, shape.color)}'
 

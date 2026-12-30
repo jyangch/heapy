@@ -1254,10 +1254,11 @@ class Event:
                 ``'pgstat'``, ``'cstat'``).
             min_sigma: Minimum signal-to-noise ratio per merged bin, or
                 ``None`` to skip this criterion.
-            min_evt: Minimum number of source counts per merged bin, or
+            min_evt: Minimum net counts required to complete a merged bin, or
                 ``None`` to skip this criterion.
-            max_bin: Maximum number of raw bins to merge, or ``None`` for
-                no limit.
+            max_bin: Number of raw bins that forces a merge, or ``None`` for
+                no limit. Any trailing remainder is folded into the last
+                accepted bin.
             savepath: Directory where output files are written.
             loglog: If ``True``, use logarithmic axes on both the time and
                 rate axes.
@@ -1575,6 +1576,11 @@ class Event:
 
     @staticmethod
     def _calc_poisson_binsize(counts, interval, prob):
+        """Estimate bin width for a target probability of at least one count.
+
+        Solves ``1 - exp(-rate * dt) = prob`` with ``rate = counts / interval``,
+        clamps to ``interval``, and rounds widths above 1 s up to whole seconds.
+        """
 
         rate = float(counts) / interval
 
@@ -1945,8 +1951,8 @@ class gbmTTE(Event):
         cand_gti = table.vstack(gti_list) if len(gti_list) > 1 else gti_list[0]
         cand_ebound = ebound_list[0]
 
-        # deduplicate only when merging overlapping files so real simultaneous
-        # single-file photons are preserved
+        # deduplicate globally across stacked multi-file tables; single-file
+        # reads skip deduplication so real simultaneous photons are preserved
         if len(file_list) > 1:
             cand_event = table.unique(cand_event, keys=['TIME', 'PHA'])
             cand_gti = table.unique(cand_gti, keys=['START', 'STOP'])

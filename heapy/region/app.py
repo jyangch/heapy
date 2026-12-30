@@ -238,7 +238,7 @@ class RegionSession:
         return os.path.splitext(name)[0]
 
     @staticmethod
-    def _empty_region_set():
+    def _make_empty_region_set():
         """Return an empty physical ``RegionSet``."""
 
         return RegionSet(shapes=(), coord_sys='physical')
@@ -247,10 +247,11 @@ class RegionSession:
         """Load an editable region file strictly rejecting unsupported shapes."""
 
         if path is None:
-            return self._empty_region_set()
+            return self._make_empty_region_set()
         abs_path = os.path.abspath(os.fspath(path))
+
         if not os.path.exists(abs_path):
-            return self._empty_region_set()
+            return self._make_empty_region_set()
 
         region_set = read_ds9_region_file(
             abs_path, event_wcs=self.dataset.event_wcs, allow_unsupported=False
@@ -269,7 +270,7 @@ class RegionSession:
         return region_set
 
     @staticmethod
-    def _public_overlay(entry):
+    def _build_public_overlay(entry):
         """Return a deep-copied public overlay dict excluding internal keys."""
 
         return {
@@ -294,7 +295,7 @@ class RegionSession:
                     existing['regions'] = region_set.to_dict()
                     existing['warnings'] = list(region_set.warnings)
 
-                    return self._public_overlay(existing)
+                    return self._build_public_overlay(existing)
 
         self._overlay_seq += 1
         entry = {
@@ -309,7 +310,7 @@ class RegionSession:
         }
         self.overlays.append(entry)
 
-        return self._public_overlay(entry)
+        return self._build_public_overlay(entry)
 
     def touch(self):
         """Record activity timestamp for idle-timeout tracking."""
@@ -360,7 +361,7 @@ class RegionSession:
         """Return JSON-serializable initialization metadata for the frontend."""
 
         with self.save_lock, self.state_lock:
-            overlays_pub = [self._public_overlay(item) for item in self.overlays]
+            overlays_pub = [self._build_public_overlay(item) for item in self.overlays]
             arm_regions = None if self.arm_set is None else self.arm_set.to_dict()
             last_saved = copy.deepcopy(self.last_saved_snapshot)
             meta = {
@@ -799,18 +800,18 @@ class RegionSession:
         if isinstance(raw_val, bool):
             raise ValueError(f'{label} must be a coordinate number or string, got bool')
         if isinstance(raw_val, (int, float, np.integer, np.floating)):
-            val = float(raw_val)
+            coord_deg = float(raw_val)
         elif isinstance(raw_val, str) and raw_val.strip():
-            val = float(_parse_sky_coord_token(raw_val.strip(), coord_sys, axis_index))
+            coord_deg = float(_parse_sky_coord_token(raw_val.strip(), coord_sys, axis_index))
         else:
             raise ValueError(f'{label} must be a non-empty coordinate number or string')
 
-        if not math.isfinite(val):
-            raise ValueError(f'{label} must be finite, got {val}')
-        if axis_index == 1 and (val < -90.0 or val > 90.0):
-            raise ValueError(f'{label} must lie in [-90, 90] deg, got {val}')
+        if not math.isfinite(coord_deg):
+            raise ValueError(f'{label} must be finite, got {coord_deg}')
+        if axis_index == 1 and (coord_deg < -90.0 or coord_deg > 90.0):
+            raise ValueError(f'{label} must lie in [-90, 90] deg, got {coord_deg}')
 
-        return val
+        return coord_deg
 
     @staticmethod
     def _parse_arcsec_input(raw_val, label):
@@ -819,28 +820,28 @@ class RegionSession:
         if isinstance(raw_val, bool):
             raise ValueError(f'{label} must be a positive number, got bool')
         if isinstance(raw_val, (int, float, np.integer, np.floating)):
-            val = float(raw_val)
+            size_arcsec = float(raw_val)
         elif isinstance(raw_val, str) and raw_val.strip():
-            tok = raw_val.strip()
-            if tok.endswith('"'):
-                val = float(tok[:-1])
-            elif tok.endswith("'"):
-                val = float(tok[:-1]) * 60.0
-            elif tok[-1].lower() == 'd':
-                val = float(tok[:-1]) * 3600.0
+            size_token = raw_val.strip()
+            if size_token.endswith('"'):
+                size_arcsec = float(size_token[:-1])
+            elif size_token.endswith("'"):
+                size_arcsec = float(size_token[:-1]) * 60.0
+            elif size_token[-1].lower() == 'd':
+                size_arcsec = float(size_token[:-1]) * 3600.0
             else:
-                val = float(tok)
+                size_arcsec = float(size_token)
         else:
             raise ValueError(f'{label} must be a positive number in arcsec')
 
-        if not math.isfinite(val) or val <= 0.0:
-            raise ValueError(f'{label} must be positive and finite, got {val}')
+        if not math.isfinite(size_arcsec) or size_arcsec <= 0.0:
+            raise ValueError(f'{label} must be positive and finite, got {size_arcsec}')
 
-        return val
+        return size_arcsec
 
     @staticmethod
     def _format_sky_shape_dict(kind, sky_params_deg):
-        """Convert degree DS9 sky params into a UI sky dict in arcsec."""
+        """Format sky coordinates in degrees and angular sizes in arcseconds."""
 
         if kind == 'circle':
             return {
@@ -1063,8 +1064,8 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
         if extra_headers:
-            for key, val in extra_headers.items():
-                self.send_header(key, val)
+            for key, header_val in extra_headers.items():
+                self.send_header(key, header_val)
         self.send_header('Connection', 'close')
         self.end_headers()
         self.wfile.write(data)
@@ -1082,9 +1083,9 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
         if isinstance(value, (int, np.integer)):
             return int(value)
         if isinstance(value, (float, np.floating)):
-            fval = float(value)
+            float_value = float(value)
 
-            return fval if math.isfinite(fval) else None
+            return float_value if math.isfinite(float_value) else None
         if isinstance(value, dict):
             return {
                 str(key): _RegionRequestHandler._sanitize_json_value(item)
@@ -1117,15 +1118,18 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
         if not isinstance(host_header, str):
             return (None, None)
         raw = host_header.strip()
+
         if not raw or any(ch in raw for ch in ('/', '\\', '@', ' ', '\t', '\r', '\n')):
             return (None, None)
 
         if raw.startswith('['):
             end = raw.find(']')
+
             if end < 0:
                 return (None, None)
             hostname = raw[1:end].lower()
             rest = raw[end + 1 :]
+
             if not rest:
                 return (hostname, None)
             if not rest.startswith(':'):
@@ -1142,6 +1146,7 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
         if not (port_str.isascii() and port_str.isdigit()):
             return (None, None)
         port_num = int(port_str)
+
         if port_num < 1 or port_num > 65535:
             return (None, None)
 
@@ -1253,6 +1258,7 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
         """Read request body up to ``max_bytes`` or raise ``_AppHTTPError(413)``."""
 
         raw_len = self.headers.get('Content-Length')
+
         if raw_len is None or raw_len == '':
             return b''
         try:
@@ -1287,7 +1293,7 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
 
         return decoded
 
-    def _accepts_gzip(self):
+    def _is_gzip_accepted(self):
         """Return ``True`` when the client advertises gzip response encoding."""
 
         header = self.headers.get('Accept-Encoding', '')
@@ -1312,7 +1318,7 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
         return False
 
     @staticmethod
-    def _to_pair_or_none(value, label):
+    def _parse_optional_pair(value, label):
         """Convert an optional 2-element list/tuple to a tuple or return ``None``."""
 
         if value is None:
@@ -1332,10 +1338,10 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
         try:
             result = compute_viewport_image(
                 self.server.session.dataset,
-                x_range=self._to_pair_or_none(payload.get('x_range'), 'x_range'),
-                y_range=self._to_pair_or_none(payload.get('y_range'), 'y_range'),
-                time_range=self._to_pair_or_none(payload.get('time_range'), 'time_range'),
-                pi_range=self._to_pair_or_none(payload.get('pi_range'), 'pi_range'),
+                x_range=self._parse_optional_pair(payload.get('x_range'), 'x_range'),
+                y_range=self._parse_optional_pair(payload.get('y_range'), 'y_range'),
+                time_range=self._parse_optional_pair(payload.get('time_range'), 'time_range'),
+                pi_range=self._parse_optional_pair(payload.get('pi_range'), 'pi_range'),
                 max_grid=payload.get('max_grid', 512),
                 bin_factor=payload.get('bin_factor', 'auto'),
             )
@@ -1361,7 +1367,7 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
             'vmax': float(counts.max()) if counts.size > 0 else 0.0,
         }
 
-        self._send_json(HTTPStatus.OK, body, use_gzip=self._accepts_gzip())
+        self._send_json(HTTPStatus.OK, body, use_gzip=self._is_gzip_accepted())
 
     def _handle_preview(self):
         """Compute quick-look diagnostics without mutating last saved snapshot."""
@@ -1405,8 +1411,8 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
                     session.dataset,
                     src_set,
                     bkg_set,
-                    time_range=self._to_pair_or_none(payload.get('time_range'), 'time_range'),
-                    pi_range=self._to_pair_or_none(payload.get('pi_range'), 'pi_range'),
+                    time_range=self._parse_optional_pair(payload.get('time_range'), 'time_range'),
+                    pi_range=self._parse_optional_pair(payload.get('pi_range'), 'pi_range'),
                     arm_set=arm_set,
                     apply_arm=payload.get('apply_arm', default_arm),
                     arm_cache=arm_cache,
@@ -1436,8 +1442,8 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
                 payload['x'],
                 payload['y'],
                 payload['radius'],
-                time_range=self._to_pair_or_none(payload.get('time_range'), 'time_range'),
-                pi_range=self._to_pair_or_none(payload.get('pi_range'), 'pi_range'),
+                time_range=self._parse_optional_pair(payload.get('time_range'), 'time_range'),
+                pi_range=self._parse_optional_pair(payload.get('pi_range'), 'pi_range'),
             )
         except (TypeError, ValueError) as exc:
             raise _AppHTTPError(HTTPStatus.BAD_REQUEST, str(exc)) from exc

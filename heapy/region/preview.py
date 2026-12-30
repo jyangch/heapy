@@ -33,7 +33,7 @@ MAX_VIEWPORT_GRID = 1024
 _DEFAULT_MAX_GRID = 512
 _WT_ANGLE_DRIFT_DEG = 2.0
 _WT_PERP_SHIFT_PX = 2.0
-_WT_SPEED_TOL = 0.15
+_WT_SCALE_TOL = 0.15
 _WT_PERP_RMS_WARN_PX = 3.0
 _WT_RADIAL_ANGLE_WARN_DEG = 5.0
 _WT_PA_WARN_DEG = 15.0
@@ -110,7 +110,7 @@ def _read_header_float(evt_header, prim_header, key):
 
 @dataclass(frozen=True)
 class WTStripSegment:
-    """One time-contiguous Swift-XRT WT 1-D readout strip segment.
+    """Represent Swift-XRT WT intervals sharing a common strip geometry.
 
     Attributes:
         t_start: Segment start time in absolute MET seconds.
@@ -249,7 +249,7 @@ class WTStripModel:
         }
 
 
-def _fit_det_strip(x_vals, y_vals, det_vals, det_window):
+def _fit_det_strip(x_vals, y_vals, det_vals, det_window, col_name='DETX'):
     """Fit a linear strip mapping ``det_vals -> (x, y)`` with quality checks."""
 
     valid = np.isfinite(det_vals)
@@ -261,38 +261,38 @@ def _fit_det_strip(x_vals, y_vals, det_vals, det_window):
     d_use = det_vals[valid].astype(np.float64, copy=False)
 
     d_mean = float(np.mean(d_use))
-    dd = d_use - d_mean
-    d_var = float(np.dot(dd, dd))
-    if d_var <= 0.0:
+    col_offset = d_use - d_mean
+    col_ss = float(np.dot(col_offset, col_offset))
+    if col_ss <= 0.0:
         return None, ()
 
     x_mean = float(np.mean(x_use))
     y_mean = float(np.mean(y_use))
-    vx = float(np.dot(dd, x_use - x_mean) / d_var)
-    vy = float(np.dot(dd, y_use - y_mean) / d_var)
-    speed = math.hypot(vx, vy)
-    if speed <= 0.0 or not math.isfinite(speed):
+    dx_dcol = float(np.dot(col_offset, x_use - x_mean) / col_ss)
+    dy_dcol = float(np.dot(col_offset, y_use - y_mean) / col_ss)
+    pix_per_col = math.hypot(dx_dcol, dy_dcol)
+    if pix_per_col <= 0.0 or not math.isfinite(pix_per_col):
         return None, ()
 
-    ux = vx / speed
-    uy = vy / speed
+    ux = dx_dcol / pix_per_col
+    uy = dy_dcol / pix_per_col
     d_lo, d_hi = det_window
     d_mid = 0.5 * (d_lo + d_hi)
-    origin_x = x_mean + vx * (d_mid - d_mean)
-    origin_y = y_mean + vy * (d_mid - d_mean)
-    half_len = 0.5 * speed * (d_hi - d_lo)
+    origin_x = x_mean + dx_dcol * (d_mid - d_mean)
+    origin_y = y_mean + dy_dcol * (d_mid - d_mean)
+    half_len = 0.5 * pix_per_col * (d_hi - d_lo)
 
     fit_warns = []
-    if abs(speed - 1.0) > _WT_SPEED_TOL:
+    if abs(pix_per_col - 1.0) > _WT_SCALE_TOL:
         fit_warns.append(
-            f'WT DETX strip fit slope speed ({speed:.3f} px/col) deviates from 1.0 px/col; '
+            f'WT {col_name} strip fit scale ({pix_per_col:.3f} px/col) deviates from 1.0 px/col; '
             'strip geometry may be degraded by settling/slewing or varying DETY'
         )
     perp_resid = (x_use - origin_x) * (-uy) + (y_use - origin_y) * ux
     perp_rms = float(np.sqrt(np.mean(perp_resid * perp_resid)))
     if perp_rms > _WT_PERP_RMS_WARN_PX:
         fit_warns.append(
-            f'WT DETX strip fit perpendicular RMS scatter ({perp_rms:.2f} px) exceeds '
+            f'WT {col_name} strip fit perpendicular RMS scatter ({perp_rms:.2f} px) exceeds '
             f'{_WT_PERP_RMS_WARN_PX:.1f} px; 1-D strip estimate may be degraded'
         )
 
@@ -333,7 +333,7 @@ def _fit_pca_strip(x_vals, y_vals):
     return ((x_mean, y_mean), (ux, uy), s_min, s_max)
 
 
-def _strips_are_compatible(fit_a, fit_b):
+def _is_strip_pair_compatible(fit_a, fit_b):
     """Return ``True`` when two strip fits agree within angle and shift tolerances."""
 
     (ox_a, oy_a), (ux_a, uy_a), _, _ = fit_a
@@ -385,6 +385,7 @@ def _build_wt_strip_model(x, y, time, gti, evt_hdu, prim_header, event_wcs):
 
     det_vals = None
     det_window = None
+    det_col_name = None
     source = 'pca_fallback'
 
     has_window = wm1stcol is not None and wmcolnum is not None and wmcolnum > 0.0
@@ -402,11 +403,13 @@ def _build_wt_strip_model(x, y, time, gti, evt_hdu, prim_header, event_wcs):
             if float(finite_det.max()) >= win_lo - 2.0 and float(finite_det.min()) <= win_hi + 2.0:
                 det_vals = raw_det
                 det_window = (win_lo, win_hi)
+                det_col_name = col_name
                 source = src_name
                 break
             if det_vals is None:
                 det_vals = raw_det
                 det_window = (float(finite_det.min()) - 0.5, float(finite_det.max()) + 0.5)
+                det_col_name = col_name
                 source = src_name
                 warn_list.append(
                     f'{col_name} values fall outside WM1STCOL/WMCOLNUM window; '
@@ -422,7 +425,9 @@ def _build_wt_strip_model(x, y, time, gti, evt_hdu, prim_header, event_wcs):
     def fit_subset(mask):
 
         if det_vals is not None:
-            return _fit_det_strip(x[mask], y[mask], det_vals[mask], det_window)
+            return _fit_det_strip(
+                x[mask], y[mask], det_vals[mask], det_window, col_name=det_col_name
+            )
 
         return _fit_pca_strip(x[mask], y[mask]), ()
 
@@ -436,7 +441,7 @@ def _build_wt_strip_model(x, y, time, gti, evt_hdu, prim_header, event_wcs):
             fit, fit_warns = fit_subset(mask)
             if fit is None:
                 continue
-            if groups and _strips_are_compatible(groups[-1]['ref_fit'], fit):
+            if groups and _is_strip_pair_compatible(groups[-1]['ref_fit'], fit):
                 groups[-1]['t_stop'] = t_stop
                 groups[-1]['exposure'] += exp_val
                 groups[-1]['mask'] |= mask
@@ -520,8 +525,8 @@ def _build_wt_strip_model(x, y, time, gti, evt_hdu, prim_header, event_wcs):
     return WTStripModel(segments=tuple(segments), source=source, warnings=tuple(warn_list))
 
 
-class _FilteredTableView:
-    """Minimal header/columns/data adapter holding finite-filtered detector rows."""
+class _DetectorColumnView:
+    """Minimal header/columns/data adapter holding finite-filtered DETX/RAWX rows."""
 
     def __init__(self, evt_hdu, row_mask):
 
@@ -572,6 +577,7 @@ class EventDataset:
 
         for header in (evt_header, prim_header):
             raw = header.get(key)
+
             if isinstance(raw, str) and raw.strip():
                 return raw.strip().upper()
 
@@ -622,6 +628,7 @@ class EventDataset:
             return None
 
         inst_upper = instrument.upper()
+
         if 'FXT' in inst_upper:
             return FXT_PSF_PARAMS
         if 'XRT' in inst_upper:
@@ -754,7 +761,7 @@ class EventDataset:
 
                 wt_strip = None
                 if is_wt and x_vals.size >= 2:
-                    det_hdu = _FilteredTableView(evt_hdu, finite_mask)
+                    det_hdu = _DetectorColumnView(evt_hdu, finite_mask)
                     wt_strip = _build_wt_strip_model(
                         x_vals, y_vals, time_vals, gti_arr, det_hdu, prim_hdr, event_wcs
                     )
@@ -998,7 +1005,7 @@ def encode_viewport_counts(counts):
     return base64.b64encode(gzip.compress(payload)).decode('ascii')
 
 
-def _segment_active_weight(seg, time_range):
+def _calc_segment_active_weight(seg, time_range):
     """Return exposure weight of ``seg`` intersected with ``time_range``."""
 
     if time_range is None:
@@ -1040,7 +1047,7 @@ def _evaluate_wt_segments(
     seg_lengths = []
 
     for seg in wt_strip.segments:
-        weight = _segment_active_weight(seg, t_range)
+        weight = _calc_segment_active_weight(seg, t_range)
         if weight <= 0.0:
             continue
 
@@ -1188,7 +1195,7 @@ def _evaluate_arm_excluded_mask(dataset, arm_set, cand_global, arm_cache):
     return excluded[cand_global]
 
 
-def _shape_anchor_points(shape):
+def _get_shape_anchor_points(shape):
     """Return representative interior/boundary sample points for a shape."""
 
     if shape.kind == 'polygon':
@@ -1240,7 +1247,7 @@ def _check_2d_geometric_overlap(src_set, bkg_set, extra_excludes=None):
                 ys_parts.append(np.array([0.5 * (iy0 + iy1)], dtype=np.float64))
 
             for shape in (s_shape, b_shape):
-                ax, ay = _shape_anchor_points(shape)
+                ax, ay = _get_shape_anchor_points(shape)
                 xs_parts.append(ax)
                 ys_parts.append(ay)
 
@@ -1344,12 +1351,12 @@ def _compute_light_curve(
             net_rate_err.append(None)
             continue
 
-        sc = float(src_counts[idx])
-        bc = float(bkg_counts[idx])
-        sr = sc / exp_val
-        sre = math.sqrt(sc) / exp_val
-        src_rate.append(sr)
-        src_rate_err.append(sre)
+        src_cts = float(src_counts[idx])
+        bkg_cts = float(bkg_counts[idx])
+        src_bin_rate = src_cts / exp_val
+        src_bin_err = math.sqrt(src_cts) / exp_val
+        src_rate.append(src_bin_rate)
+        src_rate_err.append(src_bin_err)
 
         if wt_rel_segments is not None:
             bin_w_src = 0.0
@@ -1371,20 +1378,20 @@ def _compute_light_curve(
             net_rate.append(None)
             net_rate_err.append(None)
         else:
-            br = (bc * bin_alpha) / exp_val
-            bre = (math.sqrt(bc) * bin_alpha) / exp_val
-            bkg_rate.append(br)
-            bkg_rate_err.append(bre)
-            net_rate.append(sr - br)
-            net_rate_err.append(math.hypot(sre, bre))
+            bkg_bin_rate = (bkg_cts * bin_alpha) / exp_val
+            bkg_bin_err = (math.sqrt(bkg_cts) * bin_alpha) / exp_val
+            bkg_rate.append(bkg_bin_rate)
+            bkg_rate_err.append(bkg_bin_err)
+            net_rate.append(src_bin_rate - bkg_bin_rate)
+            net_rate_err.append(math.hypot(src_bin_err, bkg_bin_err))
 
     return {
         't_edges': t_edges.tolist(),
         't_centers': t_centers.tolist(),
         't_half_widths': t_half_widths.tolist(),
         'exposure': exposures,
-        'src_counts': [int(val) for val in src_counts],
-        'bkg_counts': [int(val) for val in bkg_counts],
+        'src_counts': [int(count) for count in src_counts],
+        'bkg_counts': [int(count) for count in bkg_counts],
         'src_rate': src_rate,
         'src_rate_err': src_rate_err,
         'bkg_rate': bkg_rate,
@@ -1415,14 +1422,17 @@ def _compute_pi_spectrum(src_pi, bkg_pi, dataset, pi_range, pi_nbins, alpha):
         bkg_scaled = [None] * n_bins
         net_counts = [None] * n_bins
     else:
-        bkg_scaled = [float(val * alpha) for val in bkg_counts]
-        net_counts = [float(sc - bc * alpha) for sc, bc in zip(src_counts, bkg_counts, strict=True)]
+        bkg_scaled = [float(count * alpha) for count in bkg_counts]
+        net_counts = [
+            float(src_count - bkg_count * alpha)
+            for src_count, bkg_count in zip(src_counts, bkg_counts, strict=True)
+        ]
 
     return {
         'pi_edges': pi_edges.tolist(),
         'pi_centers': pi_centers.tolist(),
-        'src_counts': [int(val) for val in src_counts],
-        'bkg_counts': [int(val) for val in bkg_counts],
+        'src_counts': [int(count) for count in src_counts],
+        'bkg_counts': [int(count) for count in bkg_counts],
         'bkg_scaled': bkg_scaled,
         'net_counts': net_counts,
     }
@@ -1505,7 +1515,7 @@ def _compute_radial_profile(
             active_segs = [
                 seg
                 for seg in dataset.wt_strip.segments
-                if _segment_active_weight(seg, time_range) > 0.0
+                if _calc_segment_active_weight(seg, time_range) > 0.0
             ]
             if not active_segs:
                 active_segs = list(dataset.wt_strip.segments)
@@ -1578,7 +1588,7 @@ def _compute_radial_profile(
             'r_unit': r_unit,
             'r_edges': r_edges.tolist(),
             'r_centers': r_centers.tolist(),
-            'counts': [int(val) for val in counts],
+            'counts': [int(count) for count in counts],
             'density': density,
             'density_err': density_err,
             'src_r_in': src_r_in,
@@ -1623,7 +1633,7 @@ def _compute_radial_profile(
             if wing_counts > 0.0 and denom > 0.0:
                 norm = wing_counts / denom
                 psf_model = (norm * model_unit).tolist()
-                eff_psf_list = [float(val) for val in eff_psf]
+                eff_psf_list = [float(psf_value) for psf_value in eff_psf]
                 psf_r_norm = float(r_norm)
             elif warnings_out is not None:
                 warnings_out.append(
@@ -1637,7 +1647,7 @@ def _compute_radial_profile(
         'r_unit': r_unit,
         'r_edges': r_edges.tolist(),
         'r_centers': r_centers.tolist(),
-        'counts': [int(val) for val in counts],
+        'counts': [int(count) for count in counts],
         'density': density,
         'density_err': density_err,
         'src_r_in': src_r_in,

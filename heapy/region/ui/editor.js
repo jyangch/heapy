@@ -188,15 +188,15 @@ function makeNumericField(label, value, scaleArcsec, onChange, disabled) {
   input.disabled = disabled;
   const sub = scaleArcsec ? el('span', 'field-sub', `${(lastValid * scaleArcsec).toFixed(2)}"`) : null;
   input.addEventListener('change', () => {
-    const val = Number(input.value);
-    if (!Number.isFinite(val)) {
+    const numVal = Number(input.value);
+    if (!Number.isFinite(numVal)) {
       input.value = lastValid.toFixed(2);
       showToast(`${label} must be a finite number.`, 'warn');
       return;
     }
-    if (onChange(val)) {
-      lastValid = val;
-      if (sub && scaleArcsec) sub.textContent = `${(val * scaleArcsec).toFixed(2)}"`;
+    if (onChange(numVal)) {
+      lastValid = numVal;
+      if (sub && scaleArcsec) sub.textContent = `${(numVal * scaleArcsec).toFixed(2)}"`;
       markDirty();
       renderMainCanvas();
       if (state.interaction.selected) renderShapeList(state.interaction.selected.layer);
@@ -224,7 +224,7 @@ function makeTextField(label, initialVal, disabled, placeholder) {
 }
 
 function buildPixelShapeFields(shape, scale, locked) {
-  const p = shape.params;
+  const params = shape.params;
   const specs = {
     circle: [
       ['X (px)', 0, null, () => true],
@@ -234,8 +234,8 @@ function buildPixelShapeFields(shape, scale, locked) {
     annulus: [
       ['X (px)', 0, null, () => true],
       ['Y (px)', 1, null, () => true],
-      ['r_in (px)', 2, scale, (v) => v > 0 && v < p[3]],
-      ['r_out (px)', 3, scale, (v) => v > p[2]],
+      ['r_in (px)', 2, scale, (v) => v > 0 && v < params[3]],
+      ['r_out (px)', 3, scale, (v) => v > params[2]],
     ],
     ellipse: [
       ['X (px)', 0, null, () => true],
@@ -259,11 +259,11 @@ function buildPixelShapeFields(shape, scale, locked) {
     grid.appendChild(
       makeNumericField(
         label,
-        p[idx],
+        params[idx],
         fieldScale,
         (v) => {
           if (!isValid(v)) return false;
-          p[idx] = v;
+          params[idx] = v;
           return true;
         },
         locked
@@ -286,14 +286,14 @@ function buildPolygonPixelEditor(shape, locked) {
     input.value = lastValid.toFixed(2);
     input.disabled = locked;
     input.addEventListener('change', () => {
-      const val = Number(input.value);
-      if (!Number.isFinite(val)) {
+      const coordVal = Number(input.value);
+      if (!Number.isFinite(coordVal)) {
         input.value = lastValid.toFixed(2);
         showToast(`${axisLabel} must be a finite number.`, 'warn');
         return;
       }
-      lastValid = val;
-      shape.params[coordIdx] = val;
+      lastValid = coordVal;
+      shape.params[coordIdx] = coordVal;
       markDirty();
       renderMainCanvas();
       callbacks.schedulePreviewFetch();
@@ -327,9 +327,9 @@ function buildPolygonPixelEditor(shape, locked) {
   addV.type = 'button';
   addV.disabled = locked;
   addV.addEventListener('click', () => {
-    const n = shape.params.length;
-    const ax = (shape.params[n - 2] + shape.params[0]) * 0.5;
-    const ay = (shape.params[n - 1] + shape.params[1]) * 0.5;
+    const paramLen = shape.params.length;
+    const ax = (shape.params[paramLen - 2] + shape.params[0]) * 0.5;
+    const ay = (shape.params[paramLen - 1] + shape.params[1]) * 0.5;
     shape.params.push(ax, ay);
     markDirty();
     renderLayersAndEditor();
@@ -397,10 +397,10 @@ function buildSkyShapeForm(shape, sky, locked) {
   }[shape.kind] || [];
 
   const fieldEntries = extraFieldDefs.map(([label, key, asNum]) => {
-    const f = makeTextField(label, Number(sky[key]).toFixed(2), locked);
-    grid.appendChild(f.wrap);
-    triggerInputs.push(f.input);
-    return { key, asNum, input: f.input };
+    const field = makeTextField(label, Number(sky[key]).toFixed(2), locked);
+    grid.appendChild(field.wrap);
+    triggerInputs.push(field.input);
+    return { key, asNum, input: field.input };
   });
 
   return {
@@ -490,7 +490,7 @@ function renderSkyShapeEditor(shape, layer, locked) {
 
         const task = (async () => {
           try {
-            const res = await apiFetch('/api/convert_shape', {
+            const converted = await apiFetch('/api/convert_shape', {
               method: 'POST',
               body: {
                 request_id: submitReqId,
@@ -512,14 +512,14 @@ function renderSkyShapeEditor(shape, layer, locked) {
             }
             const liveSel = findSelectedShape();
             if (!liveSel || liveSel.shape._uid !== shapeUid) return false;
-            liveSel.shape.params = res.shape.params.map(Number);
-            setSkyWarnings(res.warnings || []);
+            liveSel.shape.params = converted.shape.params.map(Number);
+            setSkyWarnings(converted.warnings || []);
             markDirty();
             renderMainCanvas();
             renderShapeList(layer);
             callbacks.schedulePreviewFetch();
-            if (res.warnings && res.warnings.length > 0) {
-              showToast(res.warnings[0], 'warn', 5500);
+            if (converted.warnings && converted.warnings.length > 0) {
+              showToast(converted.warnings[0], 'warn', 5500);
             }
             return true;
           } catch (err) {
@@ -733,17 +733,17 @@ export function renderOverlaysList() {
       const ul = el('ul', 'overlay-shapes');
       const maxShown = Math.min(shapes.length, 40);
       for (let i = 0; i < maxShown; i += 1) {
-        const s = shapes[i];
+        const shape = shapes[i];
         const row = el('li', 'overlay-shape-row');
-        row.appendChild(el('span', 'overlay-shape-label', s.label || summarizeShape(s)));
+        row.appendChild(el('span', 'overlay-shape-label', shape.label || summarizeShape(shape)));
 
         const act = el('div', 'overlay-shape-actions');
         const jumpBtn = el('button', 'btn btn-xs btn-ghost', '↗ Jump');
         jumpBtn.type = 'button';
-        jumpBtn.addEventListener('click', () => jumpToShape(s));
+        jumpBtn.addEventListener('click', () => jumpToShape(shape));
         const useBtn = el('button', 'btn btn-xs', 'Use as Source');
         useBtn.type = 'button';
-        useBtn.addEventListener('click', () => adoptShapeAsSource(s));
+        useBtn.addEventListener('click', () => adoptShapeAsSource(shape));
         act.append(jumpBtn, useBtn);
         row.appendChild(act);
         ul.appendChild(row);
@@ -951,24 +951,24 @@ export async function openBrowseDialog(dir = null) {
       return;
     }
 
-    for (const d of data.dirs) {
+    for (const dirEntry of data.dirs) {
       const li = el('li', 'browse-item');
-      li.append(el('span', '', `${d.name}/`), el('span', 'browse-item-kind', 'DIR'));
-      li.addEventListener('click', () => openBrowseDialog(d.path));
+      li.append(el('span', '', `${dirEntry.name}/`), el('span', 'browse-item-kind', 'DIR'));
+      li.addEventListener('click', () => openBrowseDialog(dirEntry.path));
       dom.browseEntries.appendChild(li);
     }
-    for (const f of data.files) {
+    for (const fileEntry of data.files) {
       const li = el('li', 'browse-item');
-      li.append(el('span', '', f.name), el('span', 'browse-item-kind', `${f.size} B`));
+      li.append(el('span', '', fileEntry.name), el('span', 'browse-item-kind', `${fileEntry.size} B`));
       li.addEventListener('click', async () => {
         try {
           const loaded = await apiFetch('/api/overlay/load', {
             method: 'POST',
-            body: { path: f.path },
+            body: { path: fileEntry.path },
           });
           if (loaded.overlay) addOverlayEntry(loaded.overlay);
           dom.browseDialog.close('loaded');
-          showToast(`Loaded overlay ${f.name}.`, 'success');
+          showToast(`Loaded overlay ${fileEntry.name}.`, 'success');
         } catch (err) {
           dom.browseError.textContent = err.message;
           dom.browseError.classList.remove('hidden');

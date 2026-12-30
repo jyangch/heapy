@@ -1397,7 +1397,7 @@ def test_ep_image_wxt_does_not_force_fxt_psf_and_candidate_cwd_isolated(tmp_path
 
     wxt_img = epImage(str(wxt_evt), str(src), str(bkg))
     assert 'psf_params' not in wxt_img._get_selector_defaults()
-    assert 'psf_params' not in epImage._selector_defaults_from_init({})
+    assert 'psf_params' not in epImage._get_init_selector_defaults({})
 
     # Opening RegionSession with epImage defaults must disable PSF for WXT and enable for FXT.
     wxt_sess = RegionSession(str(wxt_evt), allow_browse_dir=str(tmp_path), output_dir=str(tmp_path))

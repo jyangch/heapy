@@ -628,6 +628,16 @@ def evaluate_region_mask(
     return out
 
 
+def _calc_polygon_area(xs, ys):
+    """Compute polygon area via origin-shifted shoelace formula."""
+
+    # shift origin to first vertex to reduce cancellation at large pixel coordinates
+    dx = xs - xs[0]
+    dy = ys - ys[0]
+
+    return 0.5 * abs(float(np.sum(dx * np.roll(dy, -1) - np.roll(dx, -1) * dy)))
+
+
 def _compute_shape_area(shape):
     """Return exact analytic area of a single ``RegionShape`` in square pixels."""
 
@@ -644,11 +654,8 @@ def _compute_shape_area(shape):
         return params[2] * params[3]
 
     verts = np.asarray(params, dtype=float).reshape(-1, 2)
-    # shift origin to first vertex to reduce cancellation at large pixel coordinates
-    dx = verts[:, 0] - verts[0, 0]
-    dy = verts[:, 1] - verts[0, 1]
 
-    return 0.5 * abs(float(np.sum(dx * np.roll(dy, -1) - np.roll(dx, -1) * dy)))
+    return _calc_polygon_area(verts[:, 0], verts[:, 1])
 
 
 def _sample_region_area(region_set, extra_excludes, bbox, grid_n):
@@ -675,7 +682,7 @@ def _sample_region_area(region_set, extra_excludes, bbox, grid_n):
     return hit_count * cell_area
 
 
-def _bboxes_overlap(box_a, box_b):
+def _has_bbox_overlap(box_a, box_b):
     """Return ``True`` when two ``(xmin, xmax, ymin, ymax)`` boxes intersect."""
 
     return (
@@ -703,7 +710,7 @@ def _group_overlapping_indices(bboxes):
             group.append(idx)
             cur_box = bboxes[idx]
             for other in range(len(bboxes)):
-                if not visited[other] and _bboxes_overlap(cur_box, bboxes[other]):
+                if not visited[other] and _has_bbox_overlap(cur_box, bboxes[other]):
                     visited[other] = True
                     stack.append(other)
         group.sort()
@@ -798,7 +805,7 @@ def estimate_region_area(
 
     use_sequential = region_set.has_interleaved_order
     if use_sequential and region_set.has_leading_exclude:
-        # Leading-exclusion complement regions are unbounded without an exposure map
+        # leading-exclusion complement regions are unbounded without an exposure map
         return (0.0, False)
     own_excludes = region_set.excludes
     ext_excludes = extra_excludes.excludes if extra_excludes is not None else ()
@@ -839,7 +846,7 @@ def estimate_region_area(
         comp_excludes = tuple(
             exc_shape
             for exc_shape, exc_box in zip(all_excludes, all_exclude_padded, strict=True)
-            if _bboxes_overlap(comp_padded, exc_box)
+            if _has_bbox_overlap(comp_padded, exc_box)
         )
 
         if len(comp_shapes) == 1 and not comp_excludes:
@@ -849,7 +856,7 @@ def estimate_region_area(
         if use_sequential:
             keep_indices = {include_shape_indices[idx] for idx in group}
             for exc_pos, exc_box in zip(own_exclude_shape_indices, own_exclude_padded, strict=True):
-                if _bboxes_overlap(comp_padded, exc_box):
+                if _has_bbox_overlap(comp_padded, exc_box):
                     keep_indices.add(exc_pos)
             ordered_own = tuple(
                 shape for pos, shape in enumerate(region_set.shapes) if pos in keep_indices
@@ -857,7 +864,7 @@ def estimate_region_area(
             comp_ext = tuple(
                 exc_shape
                 for exc_shape, exc_box in zip(ext_excludes, ext_exclude_padded, strict=True)
-                if _bboxes_overlap(comp_padded, exc_box)
+                if _has_bbox_overlap(comp_padded, exc_box)
             )
             comp_set = RegionSet(
                 shapes=ordered_own,

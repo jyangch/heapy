@@ -98,7 +98,7 @@ def _run_event_bblock(ts, time, cts, lbins, rbins, lowest, highest, p0, bkg_inte
             return np.array([lowest, highest], dtype=float), 'edges'
         return invoke_bblock(ts, None, None), 'edges'
 
-    # frombin keeps cts as float when NaN gap bins are present; pos_idx > 0
+    # frombin keeps cts as float when NaN gap bins are present; cts > 0
     # excludes NaN so surviving counts are integer-valued and safe to cast
     pos_idx = np.where(cts > 0)[0]
     if pos_idx.size < 2:
@@ -964,7 +964,7 @@ class pgSignal:
             self.sorting(sigma, mp=mp)
             self.polyfit(deg)
 
-        # pass 2: polynomial as background (composite instances enter here directly)
+        # pass 2 uses the fitted polynomial or the supplied fixed background
         self.bblock(p0)
         self.calsnr()
         self.sorting(sigma, mp=mp)

@@ -62,7 +62,7 @@ def main(argv=None):
 
     parser = _build_cli_parser()
     args = parser.parse_args(argv)
-    res = select_region(
+    selection = select_region(
         args.file,
         regfile=args.src,
         bkregfile=args.bkg,
@@ -75,9 +75,9 @@ def main(argv=None):
         allow_browse_dir=args.allow_browse_dir,
         output_dir=args.output_dir,
     )
-    if res['saved']:
-        print(f'Saved source: {res["regfile"]}')
-        print(f'Saved background: {res["bkregfile"]}')
+    if selection['saved']:
+        print(f'Saved source: {selection["regfile"]}')
+        print(f'Saved background: {selection["bkregfile"]}')
     else:
         print('Exited without saving region files.')
 

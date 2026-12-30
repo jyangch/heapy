@@ -306,32 +306,36 @@ function handleCanvasPointerDown(evt) {
 }
 
 function applyHandleDrag(drag, px, py) {
-  const s = drag.sel.shape;
-  const h = drag.handle;
-  const p = s.params;
-  if (h.type === 'radius') {
-    p[2] = Math.max(0.5, Math.hypot(px - p[0], py - p[1]));
-  } else if (h.type === 'r_in') {
-    p[2] = clamp(Math.hypot(px - p[0], py - p[1]), 0.5, Math.max(0.6, p[3] - 0.5));
-  } else if (h.type === 'r_out') {
-    p[3] = Math.max(p[2] + 0.5, Math.hypot(px - p[0], py - p[1]));
-  } else if (h.type === 'rx') {
-    const [lx] = rotateWorldToLocal(px - p[0], py - p[1], p[4]);
-    p[2] = Math.max(0.5, Math.abs(lx));
-  } else if (h.type === 'ry') {
-    const [, ly] = rotateWorldToLocal(px - p[0], py - p[1], p[4]);
-    p[3] = Math.max(0.5, Math.abs(ly));
-  } else if (h.type === 'rotate') {
-    let ang = Math.atan2(py - p[1], px - p[0]) * RAD_TO_DEG;
-    if (s.kind === 'box') ang -= 90;
-    p[4] = ((ang % 360) + 360) % 360;
-  } else if (h.type === 'box_corner') {
-    const [lx, ly] = rotateWorldToLocal(px - p[0], py - p[1], p[4]);
-    p[2] = Math.max(1, Math.abs(lx) * 2);
-    p[3] = Math.max(1, Math.abs(ly) * 2);
-  } else if (h.type === 'vertex') {
-    p[h.idx * 2] = px;
-    p[h.idx * 2 + 1] = py;
+  const shape = drag.sel.shape;
+  const handle = drag.handle;
+  const params = shape.params;
+  if (handle.type === 'radius') {
+    params[2] = Math.max(0.5, Math.hypot(px - params[0], py - params[1]));
+  } else if (handle.type === 'r_in') {
+    params[2] = clamp(
+      Math.hypot(px - params[0], py - params[1]),
+      0.5,
+      Math.max(0.6, params[3] - 0.5)
+    );
+  } else if (handle.type === 'r_out') {
+    params[3] = Math.max(params[2] + 0.5, Math.hypot(px - params[0], py - params[1]));
+  } else if (handle.type === 'rx') {
+    const [lx] = rotateWorldToLocal(px - params[0], py - params[1], params[4]);
+    params[2] = Math.max(0.5, Math.abs(lx));
+  } else if (handle.type === 'ry') {
+    const [, ly] = rotateWorldToLocal(px - params[0], py - params[1], params[4]);
+    params[3] = Math.max(0.5, Math.abs(ly));
+  } else if (handle.type === 'rotate') {
+    let ang = Math.atan2(py - params[1], px - params[0]) * RAD_TO_DEG;
+    if (shape.kind === 'box') ang -= 90;
+    params[4] = ((ang % 360) + 360) % 360;
+  } else if (handle.type === 'box_corner') {
+    const [lx, ly] = rotateWorldToLocal(px - params[0], py - params[1], params[4]);
+    params[2] = Math.max(1, Math.abs(lx) * 2);
+    params[3] = Math.max(1, Math.abs(ly) * 2);
+  } else if (handle.type === 'vertex') {
+    params[handle.idx * 2] = px;
+    params[handle.idx * 2 + 1] = py;
   }
 }
 
@@ -910,10 +914,10 @@ function bindChartEvents() {
     draw: drawLightCurveChart,
     format: (meta, xVal) => {
       const idx = findNearestIndex(meta.lc.t_centers, xVal);
-      const r = meta.useNet ? meta.lc.net_rate[idx] : meta.lc.src_rate[idx];
-      const e = meta.useNet ? meta.lc.net_rate_err[idx] : meta.lc.src_rate_err[idx];
+      const rate = meta.useNet ? meta.lc.net_rate[idx] : meta.lc.src_rate[idx];
+      const rateErr = meta.useNet ? meta.lc.net_rate_err[idx] : meta.lc.src_rate_err[idx];
       const exp = meta.lc.exposure[idx];
-      const rateStr = r === null ? 'gap' : `${fmtNum(r, 3)}±${fmtNum(e, 3)}`;
+      const rateStr = rate === null ? 'gap' : `${fmtNum(rate, 3)}±${fmtNum(rateErr, 3)}`;
       return {
         idx,
         text: `t=${fmtNum(meta.lc.t_centers[idx], 1)}s  rate=${rateStr}  exp=${fmtNum(exp, 1)}s`,
@@ -929,12 +933,13 @@ function bindChartEvents() {
     draw: drawPISpectrumChart,
     format: (meta, xVal) => {
       const idx = findNearestIndex(meta.spec.pi_centers, xVal);
-      const bs = meta.spec.bkg_scaled[idx];
+      const bkgScaled = meta.spec.bkg_scaled[idx];
       return {
         idx,
         text:
           `PI=${fmtNum(meta.spec.pi_centers[idx], 0)}  ` +
-          `src=${meta.spec.src_counts[idx]}  bkg=${bs === null ? 'n/a' : fmtNum(bs, 2)}`,
+          `src=${meta.spec.src_counts[idx]}  ` +
+          `bkg=${bkgScaled === null ? 'n/a' : fmtNum(bkgScaled, 2)}`,
       };
     },
   });
@@ -947,12 +952,13 @@ function bindChartEvents() {
     draw: drawRadialChart,
     format: (meta, xVal) => {
       const idx = findNearestIndex(meta.rad.r_centers, xVal);
-      const d = meta.rad.density[idx];
+      const density = meta.rad.density[idx];
       return {
         idx,
         text:
           `r=${fmtNum(meta.rad.r_centers[idx], 1)}${meta.rad.r_unit}  ` +
-          `SB=${d === null ? 'n/a' : d.toExponential(2)}  cts=${meta.rad.counts[idx]}`,
+          `SB=${density === null ? 'n/a' : density.toExponential(2)}  ` +
+          `cts=${meta.rad.counts[idx]}`,
       };
     },
   });

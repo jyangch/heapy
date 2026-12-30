@@ -35,15 +35,15 @@ function getOverlayCanvas() {
 function buildColormapLUT(stops) {
   const lut = new Uint8Array(256 * 3);
   for (let i = 0; i < 256; i += 1) {
-    const t = i / 255;
+    const norm = i / 255;
     let seg = 0;
-    while (seg < stops.length - 2 && t > stops[seg + 1][0]) seg += 1;
+    while (seg < stops.length - 2 && norm > stops[seg + 1][0]) seg += 1;
     const [t0, r0, g0, b0] = stops[seg];
     const [t1, r1, g1, b1] = stops[seg + 1];
-    const f = t1 > t0 ? (t - t0) / (t1 - t0) : 0;
-    lut[i * 3] = Math.round(r0 + (r1 - r0) * f);
-    lut[i * 3 + 1] = Math.round(g0 + (g1 - g0) * f);
-    lut[i * 3 + 2] = Math.round(b0 + (b1 - b0) * f);
+    const frac = t1 > t0 ? (norm - t0) / (t1 - t0) : 0;
+    lut[i * 3] = Math.round(r0 + (r1 - r0) * frac);
+    lut[i * 3 + 1] = Math.round(g0 + (g1 - g0) * frac);
+    lut[i * 3 + 2] = Math.round(b0 + (b1 - b0) * frac);
   }
   return lut;
 }
@@ -91,25 +91,25 @@ export function gaussianSmooth2D(src, nx, ny, sigma) {
   }
   for (let i = 0; i < kernel.length; i += 1) kernel[i] /= ksum;
 
-  const tmp = new Float32Array(nx * ny);
+  const horizPass = new Float32Array(nx * ny);
   for (let y = 0; y < ny; y += 1) {
     const rowOff = y * nx;
     for (let x = 0; x < nx; x += 1) {
       let acc = 0;
-      for (let k = -radius; k <= radius; k += 1) {
-        const sx = clamp(x + k, 0, nx - 1);
-        acc += src[rowOff + sx] * kernel[k + radius];
+      for (let offset = -radius; offset <= radius; offset += 1) {
+        const sx = clamp(x + offset, 0, nx - 1);
+        acc += src[rowOff + sx] * kernel[offset + radius];
       }
-      tmp[rowOff + x] = acc;
+      horizPass[rowOff + x] = acc;
     }
   }
   const dst = new Float32Array(nx * ny);
   for (let y = 0; y < ny; y += 1) {
     for (let x = 0; x < nx; x += 1) {
       let acc = 0;
-      for (let k = -radius; k <= radius; k += 1) {
-        const sy = clamp(y + k, 0, ny - 1);
-        acc += tmp[sy * nx + x] * kernel[k + radius];
+      for (let offset = -radius; offset <= radius; offset += 1) {
+        const sy = clamp(y + offset, 0, ny - 1);
+        acc += horizPass[sy * nx + x] * kernel[offset + radius];
       }
       dst[y * nx + x] = acc;
     }
@@ -118,28 +118,28 @@ export function gaussianSmooth2D(src, nx, ny, sigma) {
 }
 
 export function computeClipBounds(data, clipMode) {
-  const n = data.length;
-  if (n === 0) return [0, 1];
+  const count = data.length;
+  if (count === 0) return [0, 1];
   let minVal = Infinity;
   let maxVal = -Infinity;
-  for (let i = 0; i < n; i += 1) {
-    const v = data[i];
-    if (v < minVal) minVal = v;
-    if (v > maxVal) maxVal = v;
+  for (let i = 0; i < count; i += 1) {
+    const sampleVal = data[i];
+    if (sampleVal < minVal) minVal = sampleVal;
+    if (sampleVal > maxVal) maxVal = sampleVal;
   }
   if (!Number.isFinite(maxVal) || maxVal <= minVal) {
     return [0, Math.max(1, minVal + 1)];
   }
   if (clipMode === 'minmax') return [minVal, maxVal];
 
-  const step = Math.max(1, Math.floor(n / 20000));
+  const step = Math.max(1, Math.floor(count / 20000));
   const samples = [];
   const positive = [];
-  for (let i = 0; i < n; i += step) {
-    const v = data[i];
-    if (Number.isFinite(v)) {
-      samples.push(v);
-      if (v > 0) positive.push(v);
+  for (let i = 0; i < count; i += step) {
+    const sampleVal = data[i];
+    if (Number.isFinite(sampleVal)) {
+      samples.push(sampleVal);
+      if (sampleVal > 0) positive.push(sampleVal);
     }
   }
   samples.sort((a, b) => a - b);
@@ -150,20 +150,20 @@ export function computeClipBounds(data, clipMode) {
       samples.length > 0 && samples[Math.floor(samples.length * 0.9)] === 0 && positive.length > 10
         ? positive.sort((a, b) => a - b)
         : samples;
-    const m = pool.length;
-    if (m < 4) return [minVal, maxVal];
-    const loIdx = Math.floor(0.1 * m);
-    const hiIdx = Math.floor(0.9 * m);
-    const median = pool[Math.floor(0.5 * m)];
-    const x0 = 0.5 * m;
+    const poolLen = pool.length;
+    if (poolLen < 4) return [minVal, maxVal];
+    const loIdx = Math.floor(0.1 * poolLen);
+    const hiIdx = Math.floor(0.9 * poolLen);
+    const median = pool[Math.floor(0.5 * poolLen)];
+    const x0 = 0.5 * poolLen;
     const slope = (pool[hiIdx] - pool[loIdx]) / Math.max(1, hiIdx - loIdx);
     const contrast = 0.25;
     let z1 = median + (slope / contrast) * (0 - x0);
-    let z2 = median + (slope / contrast) * (m - 1 - x0);
+    let z2 = median + (slope / contrast) * (poolLen - 1 - x0);
     z1 = Math.max(minVal, z1);
     z2 = Math.min(maxVal, z2);
     if (z2 <= z1) {
-      const pHi = pool[Math.min(m - 1, Math.floor(0.99 * m))];
+      const pHi = pool[Math.min(poolLen - 1, Math.floor(0.99 * poolLen))];
       return [minVal, pHi > minVal ? pHi : maxVal];
     }
     return [z1, z2];
@@ -179,11 +179,11 @@ export function computeClipBounds(data, clipMode) {
 }
 
 export function applyStretch(normVal, stretch) {
-  const t = clamp(normVal, 0, 1);
-  if (stretch === 'sqrt') return Math.sqrt(t);
-  if (stretch === 'log') return Math.log10(1 + 1000 * t) / Math.log10(1001);
-  if (stretch === 'asinh') return Math.asinh(10 * t) / Math.asinh(10);
-  return t;
+  const clamped = clamp(normVal, 0, 1);
+  if (stretch === 'sqrt') return Math.sqrt(clamped);
+  if (stretch === 'log') return Math.log10(1 + 1000 * clamped) / Math.log10(1001);
+  if (stretch === 'asinh') return Math.asinh(10 * clamped) / Math.asinh(10);
+  return clamped;
 }
 
 export function renderImageOffscreen() {
@@ -210,45 +210,45 @@ export function renderImageOffscreen() {
       const rawNorm = (smoothed[srcOff + col] - vmin) / span;
       const stretched = applyStretch(rawNorm, state.display.stretch);
       const lutIdx = clamp(Math.round(stretched * 255), 0, 255) * 3;
-      const p = dstOff + col * 4;
-      rgba[p] = lut[lutIdx];
-      rgba[p + 1] = lut[lutIdx + 1];
-      rgba[p + 2] = lut[lutIdx + 2];
-      rgba[p + 3] = 255;
+      const rgbaOff = dstOff + col * 4;
+      rgba[rgbaOff] = lut[lutIdx];
+      rgba[rgbaOff + 1] = lut[lutIdx + 1];
+      rgba[rgbaOff + 2] = lut[lutIdx + 2];
+      rgba[rgbaOff + 3] = 255;
     }
   }
   ctx.putImageData(imageData, 0, 0);
 }
 
 function traceShapePath(ctx, shape) {
-  const p = shape.params;
+  const params = shape.params;
   if (shape.kind === 'circle') {
-    const [cx, cy] = physToCanvas(p[0], p[1]);
-    const r = p[2] * pixelsPerPhys();
+    const [cx, cy] = physToCanvas(params[0], params[1]);
+    const radius = params[2] * pixelsPerPhys();
     ctx.beginPath();
-    ctx.arc(cx, cy, Math.max(0.5, r), 0, Math.PI * 2);
+    ctx.arc(cx, cy, Math.max(0.5, radius), 0, Math.PI * 2);
   } else if (shape.kind === 'annulus') {
-    const [cx, cy] = physToCanvas(p[0], p[1]);
-    const s = pixelsPerPhys();
+    const [cx, cy] = physToCanvas(params[0], params[1]);
+    const pxScale = pixelsPerPhys();
     ctx.beginPath();
-    ctx.arc(cx, cy, Math.max(0.5, p[3] * s), 0, Math.PI * 2);
-    ctx.moveTo(cx + Math.max(0.5, p[2] * s), cy);
-    ctx.arc(cx, cy, Math.max(0.5, p[2] * s), 0, Math.PI * 2, true);
+    ctx.arc(cx, cy, Math.max(0.5, params[3] * pxScale), 0, Math.PI * 2);
+    ctx.moveTo(cx + Math.max(0.5, params[2] * pxScale), cy);
+    ctx.arc(cx, cy, Math.max(0.5, params[2] * pxScale), 0, Math.PI * 2, true);
   } else if (shape.kind === 'ellipse') {
-    const [cx, cy] = physToCanvas(p[0], p[1]);
-    const s = pixelsPerPhys();
+    const [cx, cy] = physToCanvas(params[0], params[1]);
+    const pxScale = pixelsPerPhys();
     ctx.beginPath();
     ctx.ellipse(
       cx,
       cy,
-      Math.max(0.5, p[2] * s),
-      Math.max(0.5, p[3] * s),
-      -p[4] * DEG_TO_RAD,
+      Math.max(0.5, params[2] * pxScale),
+      Math.max(0.5, params[3] * pxScale),
+      -params[4] * DEG_TO_RAD,
       0,
       Math.PI * 2
     );
   } else if (shape.kind === 'box') {
-    const corners = boxWorldCorners(p);
+    const corners = boxWorldCorners(params);
     ctx.beginPath();
     corners.forEach(([wx, wy], idx) => {
       const [rx, ry] = physToCanvas(wx, wy);
@@ -256,10 +256,10 @@ function traceShapePath(ctx, shape) {
       else ctx.lineTo(rx, ry);
     });
     ctx.closePath();
-  } else if (shape.kind === 'polygon' && p.length >= 6) {
+  } else if (shape.kind === 'polygon' && params.length >= 6) {
     ctx.beginPath();
-    for (let i = 0; i < p.length; i += 2) {
-      const [vx, vy] = physToCanvas(p[i], p[i + 1]);
+    for (let i = 0; i < params.length; i += 2) {
+      const [vx, vy] = physToCanvas(params[i], params[i + 1]);
       if (i === 0) ctx.moveTo(vx, vy);
       else ctx.lineTo(vx, vy);
     }
@@ -268,15 +268,15 @@ function traceShapePath(ctx, shape) {
 }
 
 function getStaticOverlayCacheKey() {
-  const v = state.view;
+  const view = state.view;
   return [
-    v.w,
-    v.h,
-    v.dpr,
-    v.x0.toFixed(4),
-    v.y0.toFixed(4),
-    v.x1.toFixed(4),
-    v.y1.toFixed(4),
+    view.w,
+    view.h,
+    view.dpr,
+    view.x0.toFixed(4),
+    view.y0.toFixed(4),
+    view.x1.toFixed(4),
+    view.y1.toFixed(4),
     state.overlays.staticVersion,
     state.arm.visible ? 1 : 0,
   ].join('|');
@@ -482,13 +482,13 @@ export function renderMainCanvas() {
   ctx.drawImage(ovCanvas, 0, 0, ovCanvas.width, ovCanvas.height, 0, 0, w, h);
 
   const selected = state.interaction.selected;
-  for (const s of state.regions.bkgShapes) {
-    const sel = Boolean(selected && selected.layer === 'bkg' && selected.uid === s._uid);
-    drawActiveShape(ctx, s, 'bkg', sel);
+  for (const shape of state.regions.bkgShapes) {
+    const isSel = Boolean(selected && selected.layer === 'bkg' && selected.uid === shape._uid);
+    drawActiveShape(ctx, shape, 'bkg', isSel);
   }
-  for (const s of state.regions.srcShapes) {
-    const sel = Boolean(selected && selected.layer === 'src' && selected.uid === s._uid);
-    drawActiveShape(ctx, s, 'src', sel);
+  for (const shape of state.regions.srcShapes) {
+    const isSel = Boolean(selected && selected.layer === 'src' && selected.uid === shape._uid);
+    drawActiveShape(ctx, shape, 'src', isSel);
   }
 
   drawPolygonDraft(ctx);

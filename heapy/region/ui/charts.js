@@ -48,18 +48,21 @@ export function renderWarnings(diagWarnings) {
 export function renderDiagnostics() {
   const diag = state.preview;
   if (!diag) return;
-  const s = diag.summary;
+  const summary = diag.summary;
   const isWT = diag.mode === 'wt_1d';
   dom.summaryAlphaMode.textContent = isWT ? 'WT 1-D' : '2-D';
   dom.statusMode.textContent = isWT ? 'WT 1-D' : '2-D Imaging';
-  dom.statNsrc.textContent = String(s.n_src);
-  dom.statNbkg.textContent = String(s.n_bkg);
-  dom.statAlpha.textContent = s.alpha === null ? 'N/A' : fmtNum(s.alpha, 4);
+  dom.statNsrc.textContent = String(summary.n_src);
+  dom.statNbkg.textContent = String(summary.n_bkg);
+  dom.statAlpha.textContent = summary.alpha === null ? 'N/A' : fmtNum(summary.alpha, 4);
   dom.statNnet.textContent =
-    s.n_net === null ? 'N/A' : `${fmtNum(s.n_net, 1)} ± ${fmtNum(s.n_net_err, 1)}`;
-  dom.statSig.textContent = s.significance === null ? 'N/A' : `${fmtNum(s.significance, 2)} σ`;
-  dom.statExp.textContent = `${fmtNum(s.exposure, 1)} s`;
-  dom.statSigNote.textContent = s.significance_note || 'Local quick-look significance';
+    summary.n_net === null
+      ? 'N/A'
+      : `${fmtNum(summary.n_net, 1)} ± ${fmtNum(summary.n_net_err, 1)}`;
+  dom.statSig.textContent =
+    summary.significance === null ? 'N/A' : `${fmtNum(summary.significance, 2)} σ`;
+  dom.statExp.textContent = `${fmtNum(summary.exposure, 1)} s`;
+  dom.statSigNote.textContent = summary.significance_note || 'Local quick-look significance';
 
   if (isWT) {
     dom.radialTitle.textContent = '1-D Strip Profile';
@@ -115,9 +118,9 @@ function drawAxes(ctx, w, h, pad, xMin, xMax, yMin, yMax, xLabel, yLabel, yFmt) 
   ctx.textAlign = 'right';
   ctx.textBaseline = 'middle';
   for (let i = 0; i <= 3; i += 1) {
-    const f = i / 3;
-    const yVal = yMin + f * (yMax - yMin);
-    const py = pad.t + ph - f * ph;
+    const frac = i / 3;
+    const yVal = yMin + frac * (yMax - yMin);
+    const py = pad.t + ph - frac * ph;
     ctx.strokeStyle = 'rgba(255,255,255,0.05)';
     ctx.beginPath();
     ctx.moveTo(pad.l, py);
@@ -129,9 +132,9 @@ function drawAxes(ctx, w, h, pad, xMin, xMax, yMin, yMax, xLabel, yLabel, yFmt) 
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
   for (let i = 0; i <= 3; i += 1) {
-    const f = i / 3;
-    const xVal = xMin + f * (xMax - xMin);
-    const px = pad.l + f * pw;
+    const frac = i / 3;
+    const xVal = xMin + frac * (xMax - xMin);
+    const px = pad.l + frac * pw;
     ctx.fillText(Math.abs(xVal) >= 100 ? xVal.toFixed(0) : xVal.toFixed(1), px, pad.t + ph + 3);
   }
   ctx.fillStyle = theme.textMuted;
@@ -149,13 +152,13 @@ function drawPolylineWithGaps(ctx, xVals, yVals, tx, ty, strokeStyle, lineWidth,
   ctx.beginPath();
   let penDown = false;
   for (let i = 0; i < yVals.length; i += 1) {
-    const v = yVals[i];
-    if (v === null || !Number.isFinite(v)) {
+    const yVal = yVals[i];
+    if (yVal === null || !Number.isFinite(yVal)) {
       penDown = false;
       continue;
     }
     const px = tx(xVals[i]);
-    const py = ty(v);
+    const py = ty(yVal);
     if (!penDown) {
       ctx.moveTo(px, py);
       penDown = true;
@@ -173,14 +176,14 @@ function drawStepSeries(ctx, edges, values, tx, ty, strokeStyle) {
   ctx.beginPath();
   let started = false;
   for (let i = 0; i < values.length; i += 1) {
-    const val = values[i];
-    if (val === null || !Number.isFinite(val)) {
+    const binVal = values[i];
+    if (binVal === null || !Number.isFinite(binVal)) {
       started = false;
       continue;
     }
     const x0 = tx(edges[i]);
     const x1 = tx(edges[i + 1]);
-    const y = ty(val);
+    const y = ty(binVal);
     if (!started) {
       ctx.moveTo(x0, y);
       started = true;
@@ -193,13 +196,13 @@ function drawStepSeries(ctx, edges, values, tx, ty, strokeStyle) {
 }
 
 export function findNearestIndex(values, target) {
-  let best = 0;
+  let nearestIdx = 0;
   for (let i = 1; i < values.length; i += 1) {
-    if (Math.abs(values[i] - target) < Math.abs(values[best] - target)) {
-      best = i;
+    if (Math.abs(values[i] - target) < Math.abs(values[nearestIdx] - target)) {
+      nearestIdx = i;
     }
   }
-  return best;
+  return nearestIdx;
 }
 
 export function drawLightCurveChart() {
@@ -224,14 +227,14 @@ export function drawLightCurveChart() {
   let yMin = 0;
   let yMax = 0.01;
   for (let i = 0; i < series.length; i += 1) {
-    const v = series[i];
-    const e = errs[i] || 0;
-    if (v !== null && Number.isFinite(v)) {
-      yMin = Math.min(yMin, v - e);
-      yMax = Math.max(yMax, v + e);
+    const rateVal = series[i];
+    const rateErr = errs[i] || 0;
+    if (rateVal !== null && Number.isFinite(rateVal)) {
+      yMin = Math.min(yMin, rateVal - rateErr);
+      yMax = Math.max(yMax, rateVal + rateErr);
     }
-    const bv = lc.bkg_rate[i];
-    if (bv !== null && Number.isFinite(bv)) yMax = Math.max(yMax, bv);
+    const bkgVal = lc.bkg_rate[i];
+    if (bkgVal !== null && Number.isFinite(bkgVal)) yMax = Math.max(yMax, bkgVal);
   }
   const yPad = (yMax - yMin) * 0.12 || 0.1;
   yMax += yPad;
@@ -267,20 +270,20 @@ export function drawLightCurveChart() {
   drawPolylineWithGaps(ctx, lc.t_centers, series, tx, ty, theme.srcColor, 1.4);
 
   for (let i = 0; i < series.length; i += 1) {
-    const v = series[i];
-    if (v === null || !Number.isFinite(v)) continue;
-    const e = errs[i] || 0;
+    const rateVal = series[i];
+    if (rateVal === null || !Number.isFinite(rateVal)) continue;
+    const rateErr = errs[i] || 0;
     const px = tx(lc.t_centers[i]);
     const isHover = i === state.charts.lcHoverIdx;
     ctx.strokeStyle = isHover ? theme.textOnPrimary : 'rgba(54, 211, 153, 0.8)';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(px, ty(v - e));
-    ctx.lineTo(px, ty(v + e));
+    ctx.moveTo(px, ty(rateVal - rateErr));
+    ctx.lineTo(px, ty(rateVal + rateErr));
     ctx.stroke();
     ctx.fillStyle = isHover ? theme.warnText : theme.srcColor;
     ctx.beginPath();
-    ctx.arc(px, ty(v), isHover ? 3 : 1.8, 0, Math.PI * 2);
+    ctx.arc(px, ty(rateVal), isHover ? 3 : 1.8, 0, Math.PI * 2);
     ctx.fill();
   }
 
@@ -362,9 +365,9 @@ export function drawRadialChart() {
 
   let yMax = 1e-4;
   for (let i = 0; i < rad.density.length; i += 1) {
-    const d = rad.density[i];
-    const e = rad.density_err[i] || 0;
-    if (d !== null && Number.isFinite(d)) yMax = Math.max(yMax, d + e);
+    const density = rad.density[i];
+    const densityErr = rad.density_err[i] || 0;
+    if (density !== null && Number.isFinite(density)) yMax = Math.max(yMax, density + densityErr);
     if (rad.psf_model && rad.psf_model[i] !== null) yMax = Math.max(yMax, rad.psf_model[i]);
   }
   yMax *= 1.15;
@@ -373,12 +376,12 @@ export function drawRadialChart() {
 
   drawAxes(ctx, w, h, pad, xMin, xMax, 0, yMax, `r (${rad.r_unit})`, rad.unit);
 
-  for (const [val, label, color] of [
+  for (const [radiusVal, label, color] of [
     [rad.src_r_in, 'r_in', theme.chartMarker],
     [rad.src_r_out, 'r_out', theme.srcColor],
   ]) {
-    if (val === null || val === undefined || !Number.isFinite(val)) continue;
-    const vx = tx(val);
+    if (radiusVal === null || radiusVal === undefined || !Number.isFinite(radiusVal)) continue;
+    const vx = tx(radiusVal);
     if (vx < pad.l || vx > pad.l + pw) continue;
     ctx.strokeStyle = color;
     ctx.setLineDash([4, 3]);
@@ -399,20 +402,20 @@ export function drawRadialChart() {
   }
 
   for (let i = 0; i < rad.density.length; i += 1) {
-    const d = rad.density[i];
-    if (d === null || !Number.isFinite(d)) continue;
-    const e = rad.density_err[i] || 0;
+    const density = rad.density[i];
+    if (density === null || !Number.isFinite(density)) continue;
+    const densityErr = rad.density_err[i] || 0;
     const px = tx(rad.r_centers[i]);
     const isHover = i === state.charts.radialHoverIdx;
     ctx.strokeStyle = isHover ? theme.textOnPrimary : 'rgba(56, 189, 248, 0.85)';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(px, ty(Math.max(0, d - e)));
-    ctx.lineTo(px, ty(d + e));
+    ctx.moveTo(px, ty(Math.max(0, density - densityErr)));
+    ctx.lineTo(px, ty(density + densityErr));
     ctx.stroke();
     ctx.fillStyle = isHover ? theme.warnText : theme.bkgColor;
     ctx.beginPath();
-    ctx.arc(px, ty(d), isHover ? 3 : 2, 0, Math.PI * 2);
+    ctx.arc(px, ty(density), isHover ? 3 : 2, 0, Math.PI * 2);
     ctx.fill();
   }
 
@@ -426,8 +429,8 @@ export function wireChartHover(canvas, config) {
     if (!meta) return;
     const rect = canvas.getBoundingClientRect();
     const x = evt.clientX - rect.left;
-    const f = clamp((x - meta.pad.l) / meta.pw, 0, 1);
-    const xVal = meta.xMin + f * (meta.xMax - meta.xMin);
+    const frac = clamp((x - meta.pad.l) / meta.pw, 0, 1);
+    const xVal = meta.xMin + frac * (meta.xMax - meta.xMin);
     const { idx, text } = format(meta, xVal);
     state.charts[hoverField] = idx;
     draw();

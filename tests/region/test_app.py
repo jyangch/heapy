@@ -1293,18 +1293,18 @@ def test_wcs_meta_canonical_axes_convert_shape_api_and_favicon(tmp_path):
         port = server.server_port
         headers = {'X-Heapy-Token': session.token}
 
-        # P2-1: /favicon.ico returns 204 instead of 404.
+        # /favicon.ico returns 204 instead of 404.
         fav_status, _, _ = _http_request(port, 'GET', '/favicon.ico')
         assert fav_status == 204
 
-        # P1-4A: /api/meta normalizes crpix to [X, Y] and crval to [RA, Dec].
+        # /api/meta normalizes crpix to [X, Y] and crval to [RA, Dec].
         status, _, raw = _http_request(port, 'GET', '/api/meta', headers=headers)
         assert status == 200
         meta = json.loads(raw.decode('utf-8'))
         assert meta['wcs']['crpix'] == pytest.approx([250.0, 300.0])
         assert meta['wcs']['crval'] == pytest.approx([75.0, -8.0])
 
-        # P1-8B: /api/convert_shape round-trips circle with HMS/DMS + arcsec and polygon/box.
+        # /api/convert_shape round-trips circle with HMS/DMS + arcsec and polygon/box.
         status, _, raw = _http_request(
             port,
             'POST',

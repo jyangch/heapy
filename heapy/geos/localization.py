@@ -528,7 +528,7 @@ class gbmHealPix(HealPix):
             return 67.5
 
     def _calc_earth_mask(self):
-        """Return active positive-probability pixel indices and their Earth-occultation mask."""
+        """Return active positive-probability indices and Earth-occultation mask."""
 
         active_idx = np.flatnonzero(self.prob > 0.0)
         if active_idx.size == 0:

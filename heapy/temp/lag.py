@@ -527,7 +527,7 @@ class Lag:
             lo = np.array([-np.inf, 0.0, tau_lo, sigma_lo, 0.0, tau_lo, sigma_lo], dtype=float)
             hi = np.array([np.inf, np.inf, tau_hi, sigma_hi, np.inf, tau_hi, sigma_hi], dtype=float)
         else:
-            # pseudo_voigt
+            # pseudo_voigt parameter order: [const, amp, mu, sigma, eta]
             p0 = np.array([c_min, amp0, mu0, sigma0, 0.5], dtype=float)
             lo = np.array([-np.inf, 0.0, tau_lo, sigma_lo, 0.0], dtype=float)
             hi = np.array([np.inf, np.inf, tau_hi, sigma_hi, 1.0], dtype=float)

@@ -347,7 +347,7 @@ def calc_mcilwain_l(latitude, longitude):
 
 
 def _rotate_frame_vectors(vec_arr, dcm):
-    """Rotate 3-D unit vectors by direction-cosine matrices under 1:N, N:1, or N:N broadcast."""
+    """Rotate 3-D unit vectors by DCM arrays under 1:N, N:1, or N:N broadcast."""
 
     num_pos = vec_arr.shape[0]
     num_quat = dcm.shape[0]
@@ -366,7 +366,7 @@ def _rotate_frame_vectors(vec_arr, dcm):
 
 
 def _wrap_azimuth(angle_rad, deg):
-    """Wrap an azimuth/RA angle to [0, 2*pi) or [0, 360) guarding IEEE-754 boundary rounding."""
+    """Wrap an azimuth/RA angle to [0, 2*pi) or [0, 360) safely."""
 
     wrapped = angle_rad % (2.0 * np.pi)
     wrapped = np.where(wrapped >= 2.0 * np.pi, 0.0, wrapped)

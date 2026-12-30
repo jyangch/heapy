@@ -11,7 +11,13 @@ from astropy.wcs.wcs import FITSFixedWarning
 import numpy as np
 
 from ..util.tools import validate_scalar
-from .geometry import SUPPORTED_SHAPES, RegionShape, _to_float_array_pair, _validate_shape_params
+from .geometry import (
+    SUPPORTED_SHAPES,
+    RegionShape,
+    _calc_polygon_area,
+    _to_float_array_pair,
+    _validate_shape_params,
+)
 
 _DISTORTION_PIX_WARN = 0.5
 _DISTORTION_REL_AREA_WARN = 0.01
@@ -40,7 +46,7 @@ def _resolve_sky_frame_spec(frame):
     raise ValueError(f'unsupported sky coordinate frame {frame!r}')
 
 
-def _tangent_offset_arcsec(lon0_deg, lat0_deg, lon_deg, lat_deg):
+def _project_tangent_arcsec(lon0_deg, lat0_deg, lon_deg, lat_deg):
     """Project sky coordinates onto the orthographic tangent plane in arcsec.
 
     Returns ``(east_arcsec, north_arcsec)`` relative to ``(lon0_deg, lat0_deg)``,
@@ -98,7 +104,7 @@ def _compute_local_jacobian(event_wcs, x, y, *, frame=None, delta=0.5):
     xs = np.array([x0, x0 + step, x0 - step, x0, x0], dtype=float)
     ys = np.array([y0, y0, y0, y0 + step, y0 - step], dtype=float)
     lons, lats = event_wcs.pix_to_world(xs, ys, frame=frame)
-    east, north = _tangent_offset_arcsec(lons[0], lats[0], lons[1:], lats[1:])
+    east, north = _project_tangent_arcsec(lons[0], lats[0], lons[1:], lats[1:])
 
     inv_span = 1.0 / (2.0 * step)
     jac = np.array(
@@ -352,14 +358,14 @@ def _read_header_equinox(header):
         if raw is None or isinstance(raw, bool):
             continue
         if isinstance(raw, (int, float)):
-            val = float(raw)
-            if math.isfinite(val):
-                return val
+            equinox = float(raw)
+            if math.isfinite(equinox):
+                return equinox
 
     return None
 
 
-def _default_equinox(radesys):
+def _get_default_equinox(radesys):
     """Return standard default equinox for a celestial reference system."""
 
     if radesys == 'FK5':
@@ -378,7 +384,7 @@ def _resolve_header_radesys_and_equinox(header, wcs):
 
     if radesys_hdr in _RADESYS_VALUES:
         radesys_out = radesys_hdr
-        fallback_eq = _default_equinox(radesys_out)
+        fallback_eq = _get_default_equinox(radesys_out)
         equinox_out = eq_hdr if (eq_hdr is not None and fallback_eq is not None) else fallback_eq
     elif eq_hdr is not None:
         radesys_out = 'FK4' if eq_hdr < 1984.0 else 'FK5'
@@ -387,7 +393,7 @@ def _resolve_header_radesys_and_equinox(header, wcs):
         radesys_wcs = str(wcs.wcs.radesys).strip().upper()
         if radesys_wcs in _RADESYS_VALUES:
             radesys_out = radesys_wcs
-            default_eq = _default_equinox(radesys_out)
+            default_eq = _get_default_equinox(radesys_out)
             if default_eq is None:
                 equinox_out = None
             elif math.isfinite(wcs.wcs.equinox):
@@ -458,7 +464,7 @@ def build_event_wcs(header, x_col, y_col):
             radesys_out, equinox_out = _resolve_header_radesys_and_equinox(header, wcs)
             native_frame = radesys_out.lower()
 
-    colax = [int(val) for val in wcs.wcs.colax]
+    colax = [int(column_index) for column_index in wcs.wcs.colax]
     if x_idx in colax and y_idx in colax:
         x_axis = colax.index(x_idx)
         y_axis = colax.index(y_idx)
@@ -489,7 +495,7 @@ def build_event_wcs(header, x_col, y_col):
     return ewcs
 
 
-def _wn_jacobian(jac_en):
+def _en_to_wn_jacobian(jac_en):
     """Convert an ``(east, north)`` Jacobian to DS9 ``(west, north)`` axes."""
 
     return np.array(
@@ -526,16 +532,7 @@ def _transform_ellipse_cov(rx, ry, angle_deg, mat):
     return (major, minor, angle_out)
 
 
-def _shoelace_area(xs, ys):
-    """Compute polygon area with origin shift to avoid cancellation."""
-
-    dx = xs - xs[0]
-    dy = ys - ys[0]
-
-    return 0.5 * abs(float(np.sum(dx * np.roll(dy, -1) - np.roll(dx, -1) * dy)))
-
-
-def _box_corners(cx, cy, width, height, angle_deg):
+def _calc_box_corners(cx, cy, width, height, angle_deg):
     """Return the four corners of a rotated box in cyclic order."""
 
     rot = _rotation_matrix(angle_deg)
@@ -546,7 +543,7 @@ def _box_corners(cx, cy, width, height, angle_deg):
     return local @ rot.T + np.array([cx, cy], dtype=float)
 
 
-def _min_box_corner_error(ref_corners, test_corners):
+def _calc_min_box_corner_error(ref_corners, test_corners):
     """Return smallest max corner separation across dihedral box symmetries."""
 
     best_err = math.inf
@@ -628,7 +625,7 @@ def _sample_sky_ellipse_to_pix(lon0, lat0, rx_arcsec, ry_arcsec, angle_deg, fram
 def _sample_sky_box_corners_to_pix(lon0, lat0, w_arcsec, h_arcsec, angle_deg, frame, event_wcs):
     """Project the four corners of a DS9 sky box to physical pixels."""
 
-    corners_wn = _box_corners(0.0, 0.0, w_arcsec, h_arcsec, angle_deg)
+    corners_wn = _calc_box_corners(0.0, 0.0, w_arcsec, h_arcsec, angle_deg)
     lons, lats = _offset_sky_point(lon0, lat0, -corners_wn[:, 0], corners_wn[:, 1])
     px, py = event_wcs.world_to_pix(lons, lats, frame=frame)
 
@@ -696,14 +693,14 @@ def _evaluate_polygon_curvature(lon_arr, lat_arr, px_arr, py_arr, frame, event_w
         if edge_err > max_err:
             max_err = edge_err
 
-    base_area = _shoelace_area(px_arr, py_arr)
+    base_area = _calc_polygon_area(px_arr, py_arr)
     dense_x = np.empty(2 * n_verts, dtype=float)
     dense_y = np.empty(2 * n_verts, dtype=float)
     dense_x[0::2] = px_arr
     dense_x[1::2] = mx
     dense_y[0::2] = py_arr
     dense_y[1::2] = my
-    curved_area = _shoelace_area(dense_x, dense_y)
+    curved_area = _calc_polygon_area(dense_x, dense_y)
     if not (math.isfinite(base_area) and math.isfinite(curved_area)):
         return (math.inf, math.inf)
     rel_area = abs(curved_area - base_area) / base_area if base_area > 0.0 else 0.0
@@ -734,7 +731,7 @@ def _measure_shape_distortion(
         )
         max_err = float(np.max(np.abs(np.hypot(bx - cx, by - cy) - r_px)))
         ref_area = math.pi * r_px * r_px
-        rel_area = abs(_shoelace_area(bx, by) - ref_area) / ref_area
+        rel_area = abs(_calc_polygon_area(bx, by) - ref_area) / ref_area
     elif kind == 'annulus':
         r_in_px, r_out_px = phys_params[2], phys_params[3]
         r_in_arcsec, r_out_arcsec = sky_sizes_arcsec
@@ -748,7 +745,7 @@ def _measure_shape_distortion(
         err_out = float(np.max(np.abs(np.hypot(ox - cx, oy - cy) - r_out_px)))
         max_err = max(err_in, err_out)
         ref_area = math.pi * (r_out_px * r_out_px - r_in_px * r_in_px)
-        mapped_area = _shoelace_area(ox, oy) - _shoelace_area(ix, iy)
+        mapped_area = _calc_polygon_area(ox, oy) - _calc_polygon_area(ix, iy)
         rel_area = abs(mapped_area - ref_area) / ref_area
     elif kind == 'ellipse':
         rx_px, ry_px, angle_px = phys_params[2], phys_params[3], phys_params[4]
@@ -759,17 +756,17 @@ def _measure_shape_distortion(
         dists = _point_to_ellipse_dists(bx, by, cx, cy, rx_px, ry_px, angle_px)
         max_err = float(np.max(dists))
         ref_area = math.pi * rx_px * ry_px
-        rel_area = abs(_shoelace_area(bx, by) - ref_area) / ref_area
+        rel_area = abs(_calc_polygon_area(bx, by) - ref_area) / ref_area
     else:
         w_px, h_px, angle_px = phys_params[2], phys_params[3], phys_params[4]
         w_arcsec, h_arcsec, angle_sky = sky_sizes_arcsec
-        ref_corners = _box_corners(cx, cy, w_px, h_px, angle_px)
+        ref_corners = _calc_box_corners(cx, cy, w_px, h_px, angle_px)
         mapped_corners = _sample_sky_box_corners_to_pix(
             lon0, lat0, w_arcsec, h_arcsec, angle_sky, frame_norm, event_wcs
         )
-        max_err = _min_box_corner_error(ref_corners, mapped_corners)
+        max_err = _calc_min_box_corner_error(ref_corners, mapped_corners)
         ref_area = w_px * h_px
-        mapped_area = _shoelace_area(mapped_corners[:, 0], mapped_corners[:, 1])
+        mapped_area = _calc_polygon_area(mapped_corners[:, 0], mapped_corners[:, 1])
         rel_area = abs(mapped_area - ref_area) / ref_area
 
     return _make_distortion_diag(max_err, rel_area, kind, frame_norm)
@@ -835,7 +832,7 @@ def shape_sky_to_physical(kind, sky_params, frame, event_wcs):
     if not (math.isfinite(cx) and math.isfinite(cy)):
         raise ValueError(f'non-finite pixel center from sky coordinates ({lon0}, {lat0})')
 
-    jac_wn = _wn_jacobian(_compute_local_jacobian(event_wcs, cx, cy, frame=frame_norm))
+    jac_wn = _en_to_wn_jacobian(_compute_local_jacobian(event_wcs, cx, cy, frame=frame_norm))
     det_wn = float(np.linalg.det(jac_wn))
     if abs(det_wn) == 0.0 or not math.isfinite(det_wn):
         raise ValueError(f'singular local WCS Jacobian at ({cx}, {cy})')
@@ -929,7 +926,7 @@ def shape_physical_to_sky_params(shape, coord_sys, event_wcs):
     if not (math.isfinite(lon0) and math.isfinite(lat0)):
         raise ValueError(f'non-finite sky center from physical coordinates ({cx}, {cy})')
 
-    jac_wn = _wn_jacobian(_compute_local_jacobian(event_wcs, cx, cy, frame=frame_norm))
+    jac_wn = _en_to_wn_jacobian(_compute_local_jacobian(event_wcs, cx, cy, frame=frame_norm))
     det_wn = float(np.linalg.det(jac_wn))
     if abs(det_wn) == 0.0 or not math.isfinite(det_wn):
         raise ValueError(f'singular local WCS Jacobian at ({cx}, {cy})')

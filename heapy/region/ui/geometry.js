@@ -72,9 +72,9 @@ export function physicalToWCS(px, py) {
   if (rho < 1e-12) {
     return { ra: ((wcs.crval[0] % 360) + 360) % 360, dec: wcs.crval[1] };
   }
-  const c = Math.atan(rho);
-  const sinC = Math.sin(c);
-  const cosC = Math.cos(c);
+  const angDist = Math.atan(rho);
+  const sinC = Math.sin(angDist);
+  const cosC = Math.cos(angDist);
   const sinDec0 = Math.sin(dec0);
   const cosDec0 = Math.cos(dec0);
   const decRad = Math.asin(clamp(cosC * sinDec0 + (northRad * sinC * cosDec0) / rho, -1, 1));
@@ -86,13 +86,13 @@ export function physicalToWCS(px, py) {
 export function formatHMS(raDeg) {
   const wrappedDeg = ((raDeg % 360) + 360) % 360;
   const totalCentiSec = Math.round(wrappedDeg * 240 * 100) % (24 * 3600 * 100);
-  const h = Math.floor(totalCentiSec / 360000);
-  const m = Math.floor((totalCentiSec % 360000) / 6000);
-  const s = (totalCentiSec % 6000) / 100;
+  const hours = Math.floor(totalCentiSec / 360000);
+  const minutes = Math.floor((totalCentiSec % 360000) / 6000);
+  const seconds = (totalCentiSec % 6000) / 100;
   return (
-    `${String(h).padStart(2, '0')}:` +
-    `${String(m).padStart(2, '0')}:` +
-    `${s.toFixed(2).padStart(5, '0')}`
+    `${String(hours).padStart(2, '0')}:` +
+    `${String(minutes).padStart(2, '0')}:` +
+    `${seconds.toFixed(2).padStart(5, '0')}`
   );
 }
 
@@ -100,13 +100,13 @@ export function formatDMS(decDeg) {
   const clamped = clamp(decDeg, -90, 90);
   const totalDeciSec = Math.round(Math.abs(clamped) * 3600 * 10);
   const sign = clamped < 0 && totalDeciSec > 0 ? '-' : '+';
-  const d = Math.floor(totalDeciSec / 36000);
-  const m = Math.floor((totalDeciSec % 36000) / 600);
-  const s = (totalDeciSec % 600) / 10;
+  const degrees = Math.floor(totalDeciSec / 36000);
+  const arcmin = Math.floor((totalDeciSec % 36000) / 600);
+  const arcsec = (totalDeciSec % 600) / 10;
   return (
-    `${sign}${String(d).padStart(2, '0')}:` +
-    `${String(m).padStart(2, '0')}:` +
-    `${s.toFixed(1).padStart(4, '0')}`
+    `${sign}${String(degrees).padStart(2, '0')}:` +
+    `${String(arcmin).padStart(2, '0')}:` +
+    `${arcsec.toFixed(1).padStart(4, '0')}`
   );
 }
 
@@ -160,54 +160,57 @@ export function findSelectedShape() {
 }
 
 export function summarizeShape(shape) {
-  const p = shape.params;
+  const params = shape.params;
   if (shape.kind === 'circle') {
-    return `circle(${p[0].toFixed(1)}, ${p[1].toFixed(1)}, ${p[2].toFixed(1)})`;
+    return `circle(${params[0].toFixed(1)}, ${params[1].toFixed(1)}, ${params[2].toFixed(1)})`;
   }
   if (shape.kind === 'annulus') {
-    return `annulus(${p[0].toFixed(1)}, ${p[1].toFixed(1)}, ${p[2].toFixed(1)}, ${p[3].toFixed(1)})`;
+    return (
+      `annulus(${params[0].toFixed(1)}, ${params[1].toFixed(1)}, ` +
+      `${params[2].toFixed(1)}, ${params[3].toFixed(1)})`
+    );
   }
   if (shape.kind === 'ellipse') {
     return (
-      `ellipse(${p[0].toFixed(1)}, ${p[1].toFixed(1)}, ` +
-      `${p[2].toFixed(1)}, ${p[3].toFixed(1)}, ${p[4].toFixed(0)}°)`
+      `ellipse(${params[0].toFixed(1)}, ${params[1].toFixed(1)}, ` +
+      `${params[2].toFixed(1)}, ${params[3].toFixed(1)}, ${params[4].toFixed(0)}°)`
     );
   }
   if (shape.kind === 'box') {
     return (
-      `box(${p[0].toFixed(1)}, ${p[1].toFixed(1)}, ` +
-      `${p[2].toFixed(1)}, ${p[3].toFixed(1)}, ${p[4].toFixed(0)}°)`
+      `box(${params[0].toFixed(1)}, ${params[1].toFixed(1)}, ` +
+      `${params[2].toFixed(1)}, ${params[3].toFixed(1)}, ${params[4].toFixed(0)}°)`
     );
   }
-  return `polygon(${p.length / 2} pts)`;
+  return `polygon(${params.length / 2} pts)`;
 }
 
 export function shapeCenter(shape) {
-  const p = shape.params;
-  if (shape.kind === 'polygon' && p.length >= 2) {
+  const params = shape.params;
+  if (shape.kind === 'polygon' && params.length >= 2) {
     let sx = 0;
     let sy = 0;
-    const n = p.length / 2;
-    for (let i = 0; i < p.length; i += 2) {
-      sx += p[i];
-      sy += p[i + 1];
+    const nVerts = params.length / 2;
+    for (let i = 0; i < params.length; i += 2) {
+      sx += params[i];
+      sy += params[i + 1];
     }
-    return [sx / n, sy / n];
+    return [sx / nVerts, sy / nVerts];
   }
-  return [p[0], p[1]];
+  return [params[0], params[1]];
 }
 
 export function shapeRadiusHint(shape) {
-  const p = shape.params;
-  if (shape.kind === 'circle') return p[2];
-  if (shape.kind === 'annulus') return p[3];
-  if (shape.kind === 'ellipse') return Math.max(p[2], p[3]);
-  if (shape.kind === 'box') return 0.5 * Math.hypot(p[2], p[3]);
-  if (shape.kind === 'polygon' && p.length >= 6) {
+  const params = shape.params;
+  if (shape.kind === 'circle') return params[2];
+  if (shape.kind === 'annulus') return params[3];
+  if (shape.kind === 'ellipse') return Math.max(params[2], params[3]);
+  if (shape.kind === 'box') return 0.5 * Math.hypot(params[2], params[3]);
+  if (shape.kind === 'polygon' && params.length >= 6) {
     const [cx, cy] = shapeCenter(shape);
     let maxR = 10;
-    for (let i = 0; i < p.length; i += 2) {
-      maxR = Math.max(maxR, Math.hypot(p[i] - cx, p[i + 1] - cy));
+    for (let i = 0; i < params.length; i += 2) {
+      maxR = Math.max(maxR, Math.hypot(params[i] - cx, params[i + 1] - cy));
     }
     return maxR;
   }
@@ -215,15 +218,15 @@ export function shapeRadiusHint(shape) {
 }
 
 export function translateShape(shape, dx, dy) {
-  const p = shape.params;
+  const params = shape.params;
   if (shape.kind === 'polygon') {
-    for (let i = 0; i < p.length; i += 2) {
-      p[i] += dx;
-      p[i + 1] += dy;
+    for (let i = 0; i < params.length; i += 2) {
+      params[i] += dx;
+      params[i + 1] += dy;
     }
   } else {
-    p[0] += dx;
-    p[1] += dy;
+    params[0] += dx;
+    params[1] += dy;
   }
 }
 
@@ -282,40 +285,40 @@ export function createShapeFromDrag(kind, x0, y0, x1, y1) {
 }
 
 export function getShapeHandles(shape) {
-  const p = shape.params;
+  const params = shape.params;
   const handles = [];
   if (shape.kind === 'circle') {
-    handles.push({ type: 'radius', x: p[0] + p[2], y: p[1] });
+    handles.push({ type: 'radius', x: params[0] + params[2], y: params[1] });
   } else if (shape.kind === 'annulus') {
-    handles.push({ type: 'r_in', x: p[0] + p[2], y: p[1] });
-    handles.push({ type: 'r_out', x: p[0] - p[3], y: p[1] });
+    handles.push({ type: 'r_in', x: params[0] + params[2], y: params[1] });
+    handles.push({ type: 'r_out', x: params[0] - params[3], y: params[1] });
   } else if (shape.kind === 'ellipse') {
-    const [rxX, rxY] = rotateLocalToWorld(p[2], 0, p[4]);
-    const [ryX, ryY] = rotateLocalToWorld(0, p[3], p[4]);
-    const knobDist = p[2] + 18 / Math.max(0.05, pixelsPerPhys());
-    const [rotX, rotY] = rotateLocalToWorld(knobDist, 0, p[4]);
-    handles.push({ type: 'rx', x: p[0] + rxX, y: p[1] + rxY });
-    handles.push({ type: 'ry', x: p[0] + ryX, y: p[1] + ryY });
-    handles.push({ type: 'rotate', x: p[0] + rotX, y: p[1] + rotY });
+    const [rxX, rxY] = rotateLocalToWorld(params[2], 0, params[4]);
+    const [ryX, ryY] = rotateLocalToWorld(0, params[3], params[4]);
+    const knobDist = params[2] + 18 / Math.max(0.05, pixelsPerPhys());
+    const [rotX, rotY] = rotateLocalToWorld(knobDist, 0, params[4]);
+    handles.push({ type: 'rx', x: params[0] + rxX, y: params[1] + rxY });
+    handles.push({ type: 'ry', x: params[0] + ryX, y: params[1] + ryY });
+    handles.push({ type: 'rotate', x: params[0] + rotX, y: params[1] + rotY });
   } else if (shape.kind === 'box') {
-    boxWorldCorners(p).forEach(([wx, wy], idx) => {
+    boxWorldCorners(params).forEach(([wx, wy], idx) => {
       handles.push({ type: 'box_corner', idx, x: wx, y: wy });
     });
-    const knobDist = 0.5 * p[3] + 18 / Math.max(0.05, pixelsPerPhys());
-    const [rotX, rotY] = rotateLocalToWorld(0, knobDist, p[4]);
-    handles.push({ type: 'rotate', x: p[0] + rotX, y: p[1] + rotY });
-  } else if (shape.kind === 'polygon' && p.length >= 6) {
-    const n = p.length / 2;
-    for (let i = 0; i < n; i += 1) {
-      handles.push({ type: 'vertex', idx: i, x: p[i * 2], y: p[i * 2 + 1] });
+    const knobDist = 0.5 * params[3] + 18 / Math.max(0.05, pixelsPerPhys());
+    const [rotX, rotY] = rotateLocalToWorld(0, knobDist, params[4]);
+    handles.push({ type: 'rotate', x: params[0] + rotX, y: params[1] + rotY });
+  } else if (shape.kind === 'polygon' && params.length >= 6) {
+    const nVerts = params.length / 2;
+    for (let i = 0; i < nVerts; i += 1) {
+      handles.push({ type: 'vertex', idx: i, x: params[i * 2], y: params[i * 2 + 1] });
     }
-    for (let i = 0; i < n; i += 1) {
-      const j = (i + 1) % n;
+    for (let i = 0; i < nVerts; i += 1) {
+      const j = (i + 1) % nVerts;
       handles.push({
         type: 'edge_mid',
         idx: i,
-        x: 0.5 * (p[i * 2] + p[j * 2]),
-        y: 0.5 * (p[i * 2 + 1] + p[j * 2 + 1]),
+        x: 0.5 * (params[i * 2] + params[j * 2]),
+        y: 0.5 * (params[i * 2 + 1] + params[j * 2 + 1]),
       });
     }
   }
@@ -324,8 +327,8 @@ export function getShapeHandles(shape) {
 
 export function pointInPolygon(px, py, params) {
   let inside = false;
-  const n = params.length / 2;
-  for (let i = 0, j = n - 1; i < n; j = i, i += 1) {
+  const nVerts = params.length / 2;
+  for (let i = 0, j = nVerts - 1; i < nVerts; j = i, i += 1) {
     const xi = params[i * 2];
     const yi = params[i * 2 + 1];
     const xj = params[j * 2];
@@ -338,27 +341,27 @@ export function pointInPolygon(px, py, params) {
 }
 
 export function hitTestShape(shape, px, py) {
-  const p = shape.params;
+  const params = shape.params;
   const tolPhys = 6 / Math.max(0.05, pixelsPerPhys());
   if (shape.kind === 'circle') {
-    return Math.hypot(px - p[0], py - p[1]) <= p[2] + tolPhys;
+    return Math.hypot(px - params[0], py - params[1]) <= params[2] + tolPhys;
   }
   if (shape.kind === 'annulus') {
-    const d = Math.hypot(px - p[0], py - p[1]);
-    return d >= Math.max(0, p[2] - tolPhys) && d <= p[3] + tolPhys;
+    const dist = Math.hypot(px - params[0], py - params[1]);
+    return dist >= Math.max(0, params[2] - tolPhys) && dist <= params[3] + tolPhys;
   }
   if (shape.kind === 'ellipse') {
-    const [lx, ly] = rotateWorldToLocal(px - p[0], py - p[1], p[4]);
-    const rx = p[2] + tolPhys;
-    const ry = p[3] + tolPhys;
+    const [lx, ly] = rotateWorldToLocal(px - params[0], py - params[1], params[4]);
+    const rx = params[2] + tolPhys;
+    const ry = params[3] + tolPhys;
     return (lx * lx) / (rx * rx) + (ly * ly) / (ry * ry) <= 1;
   }
   if (shape.kind === 'box') {
-    const [lx, ly] = rotateWorldToLocal(px - p[0], py - p[1], p[4]);
-    return Math.abs(lx) <= 0.5 * p[2] + tolPhys && Math.abs(ly) <= 0.5 * p[3] + tolPhys;
+    const [lx, ly] = rotateWorldToLocal(px - params[0], py - params[1], params[4]);
+    return Math.abs(lx) <= 0.5 * params[2] + tolPhys && Math.abs(ly) <= 0.5 * params[3] + tolPhys;
   }
-  if (shape.kind === 'polygon' && p.length >= 6) {
-    return pointInPolygon(px, py, p);
+  if (shape.kind === 'polygon' && params.length >= 6) {
+    return pointInPolygon(px, py, params);
   }
   return false;
 }
@@ -367,10 +370,10 @@ export function hitTestHandle(cx, cy) {
   const sel = findSelectedShape();
   if (!sel || isLayerLocked(sel.layer)) return null;
   const handles = getShapeHandles(sel.shape);
-  for (const h of handles) {
-    const [hx, hy] = physToCanvas(h.x, h.y);
+  for (const handle of handles) {
+    const [hx, hy] = physToCanvas(handle.x, handle.y);
     if (Math.hypot(cx - hx, cy - hy) <= HANDLE_HIT_PX) {
-      return { sel, handle: h };
+      return { sel, handle };
     }
   }
   return null;

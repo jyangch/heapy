@@ -192,7 +192,7 @@ class batPipe:
             print(stdout)
             print(stderr)
 
-    def _run_batbinevt(self, std=False):
+    def _run_batbinevt_dpi(self, std=False):
 
         commands = [
             'batbinevt',
@@ -267,7 +267,7 @@ class batPipe:
         if need_run:
             try:
                 self._run_bateconvert()
-                self._run_batbinevt()
+                self._run_batbinevt_dpi()
                 self._run_bathotpix()
                 self._run_batmaskwtevt()
             except Exception:
@@ -662,7 +662,7 @@ class batPipe:
 
     @property
     def gs_p0(self):
-        """Return the Bayesian-block prior probability for signal classification (default 0.05)."""
+        """Return the Bayesian-block prior probability (default 0.05)."""
 
         return getattr(self, '_gs_p0', 0.05)
 
@@ -673,7 +673,7 @@ class batPipe:
 
     @property
     def gs_sigma(self):
-        """Return the significance threshold for pulse detection in sigma units (default 3)."""
+        """Return the pulse-detection significance threshold in sigma (default 3)."""
 
         return getattr(self, '_gs_sigma', 3)
 
@@ -852,8 +852,9 @@ class batPipe:
                 does not already exist.
             sig: When ``True``, run Bayesian block signal classification via
                 ``lc_gs`` and save its results under ``savepath/ggsignal``.
-            std: When ``True``, print the stdout and stderr of each HEASOFT
-                subprocess to the console.
+            std: When ``True``, force light curve re-extraction and print
+                HEASOFT subprocess output. Successful re-extraction
+                invalidates cached signal and rebinning results.
             show: When ``True``, display the figure interactively.
             ploter: Plotting backend -- ``'plotly'`` or ``'matplotlib'``.
 
@@ -942,8 +943,9 @@ class batPipe:
                 to ``timezero``. Auto-selected when ``None``.
             savepath: Directory where duration products are written. Created
                 if it does not already exist.
-            std: When ``True``, print the stdout and stderr of each HEASOFT
-                subprocess to the console.
+            std: When ``True``, force light curve re-extraction and print
+                HEASOFT subprocess output. Successful re-extraction
+                invalidates cached signal and rebinning results.
         """
 
         savepath = os.path.abspath(savepath)
@@ -985,18 +987,20 @@ class batPipe:
                 All valid bins are used when ``None``.
             min_sigma: Minimum signal-to-noise ratio per rebinned bin. Ignored
                 when ``None``.
-            min_evt: Minimum number of net counts per rebinned bin. Ignored
-                when ``None``.
-            max_bin: Maximum number of original bins to merge into one. Ignored
-                when ``None``.
+            min_evt: Minimum net counts required to complete a rebinned bin.
+                Ignored when ``None``.
+            max_bin: Number of original bins that forces a merge. Any trailing
+                remainder is folded into the last accepted bin. Ignored when
+                ``None``.
             savepath: Directory where output files are written. Created if it
                 does not already exist.
             loglog: When ``True``, render both axes of the output plot on a
                 logarithmic scale.
             step: When ``True``, overlay a step-function representation of
                 the rebinned light curve.
-            std: When ``True``, print the stdout and stderr of each HEASOFT
-                subprocess to the console.
+            std: When ``True``, force light curve re-extraction and print
+                HEASOFT subprocess output. Successful re-extraction
+                invalidates cached signal and rebinning results.
             show: When ``True``, display the figure interactively.
             ploter: Plotting backend -- ``'plotly'`` or ``'matplotlib'``.
 
@@ -1121,7 +1125,10 @@ class batPipe:
         ]
 
     def _run_batbinevt_spectrum(self, std=False):
-        """Run ``batbinevt``, ``batphasyserr``, and ``batupdatephakw`` for ``self.specfile``."""
+        """Extract and calibrate ``self.specfile`` with BAT HEASOFT tools.
+
+        Runs ``batbinevt``, ``batphasyserr``, and ``batupdatephakw`` in sequence.
+        """
 
         if self.auxfile is None:
             raise ValueError('auxfile is required to extract BAT spectra')

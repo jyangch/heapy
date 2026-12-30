@@ -122,6 +122,7 @@ class Image:
 
     @staticmethod
     def _run_xselect(commands, cwd=None):
+        """Run an ``xselect`` session with ``commands`` followed by ``exit/no``."""
 
         return run_headas_command(
             'xselect', input_text='\n'.join(commands) + '\nexit\nno\n', cwd=cwd
@@ -136,7 +137,7 @@ class Image:
 
         return os.path.abspath(self._bkregfile)
 
-    def _effective_bkregfile(self, bkregfile, arm=None, armregfile=_UNSET):
+    def _get_effective_bkregfile(self, bkregfile, arm=None, armregfile=_UNSET):
         """Return the xselect background region argument for the given inputs."""
 
         return os.path.abspath(bkregfile)
@@ -439,7 +440,7 @@ class Image:
         base_dir = os.path.dirname(self.file)
         cand_reg_abs = os.path.abspath(regfile)
         cand_bkg_abs = os.path.abspath(bkregfile)
-        cand_bkreg_arg = self._effective_bkregfile(cand_bkg_abs, arm=arm, armregfile=armregfile)
+        cand_bkreg_arg = self._get_effective_bkregfile(cand_bkg_abs, arm=arm, armregfile=armregfile)
         live_targets = self._get_live_product_paths()
 
         with tempfile.TemporaryDirectory(prefix='heapy_xsel_') as tmpdir:
@@ -581,13 +582,13 @@ class Image:
         return merged
 
     @classmethod
-    def _selector_defaults_from_init(cls, init_kwargs):
+    def _get_init_selector_defaults(cls, init_kwargs):
         """Return default select_region kwargs inferred from class init kwargs."""
 
         return {'psf_params': cls._PSF_PARAMS}
 
     @classmethod
-    def _merge_selector_result_into_init(cls, res, init_kwargs):
+    def _merge_selector_result_into_init(cls, selection, init_kwargs):
         """Merge selector output state into subclass constructor kwargs."""
 
         return dict(init_kwargs)
@@ -622,32 +623,32 @@ class Image:
         """
 
         kwargs = cls._merge_selector_kwargs(
-            cls._selector_defaults_from_init(init_kwargs),
+            cls._get_init_selector_defaults(init_kwargs),
             selector_kwargs,
             reserved=cls._RESERVED_SELECTOR_KWARGS,
         )
         if overlays is not None:
             kwargs['overlays'] = overlays
 
-        res = region_app.select_region(file, regfile=regfile, bkregfile=bkregfile, **kwargs)
-        if not res.get('saved'):
+        selection = region_app.select_region(file, regfile=regfile, bkregfile=bkregfile, **kwargs)
+        if not selection.get('saved'):
             raise RuntimeError('region selection was cancelled before saving')
 
-        merged_init = cls._merge_selector_result_into_init(res, init_kwargs)
+        merged_init = cls._merge_selector_result_into_init(selection, init_kwargs)
 
-        return cls(file, res['regfile'], res['bkregfile'], **merged_init)
+        return cls(file, selection['regfile'], selection['bkregfile'], **merged_init)
 
     def _get_selector_defaults(self):
         """Return default select_region kwargs for editing this instance."""
 
         return {'psf_params': self._PSF_PARAMS, 'timezero': self.timezero}
 
-    def _validate_selector_result(self, res):
+    def _validate_selector_result(self, selection):
         """Validate selector output before re-extracting edited regions."""
 
         return None
 
-    def _post_edit_warning(self):
+    def _get_post_edit_warning(self):
         """Return an optional warning message after a committed region edit."""
 
         return None
@@ -687,6 +688,7 @@ class Image:
         """Choose a rollback snapshot path avoiding active target paths."""
 
         candidate = os.path.join(events_dir, base_name)
+
         if os.path.realpath(candidate) not in avoid_realpaths:
             return candidate
 
@@ -694,6 +696,7 @@ class Image:
         index = 1
         while True:
             candidate = os.path.join(events_dir, f'{stem}_{index}{ext}')
+
             if os.path.realpath(candidate) not in avoid_realpaths:
                 return candidate
             index += 1
@@ -794,20 +797,22 @@ class Image:
         if overlays is not None:
             kwargs['overlays'] = overlays
 
-        res = region_app.select_region(
+        selection = region_app.select_region(
             self.file, regfile=old_reg_abs, bkregfile=old_bkg_abs, **kwargs
         )
-        if not res.get('saved'):
+        if not selection.get('saved'):
             return False
 
-        new_reg_abs = os.path.abspath(res['regfile'])
-        new_bkg_abs = os.path.abspath(res['bkregfile'])
+        new_reg_abs = os.path.abspath(selection['regfile'])
+        new_bkg_abs = os.path.abspath(selection['bkregfile'])
         new_arm = (
-            bool(res['arm']) if (hasattr(self, '_arm') and res.get('arm') is not None) else None
+            bool(selection['arm'])
+            if (hasattr(self, '_arm') and selection.get('arm') is not None)
+            else None
         )
 
         try:
-            self._validate_selector_result(res)
+            self._validate_selector_result(selection)
             self._extract_region_candidate(new_reg_abs, new_bkg_abs, arm=new_arm)
         except Exception as exc:
             preserved = self._bind_rollback_snapshots(
@@ -834,7 +839,7 @@ class Image:
             )
             raise
 
-        warning_msg = self._post_edit_warning()
+        warning_msg = self._get_post_edit_warning()
         if warning_msg:
             warnings.warn(warning_msg, UserWarning, stacklevel=2)
 
@@ -1299,7 +1304,7 @@ class Image:
 
     @memoized_property()
     def bkg_ts(self):
-        """Return filtered background-region event times in seconds relative to ``timezero``."""
+        """Return filtered background event times in seconds relative to ``timezero``."""
 
         return np.array(self.bkg_event['TIME'], dtype=float) - self.timezero
 
@@ -1841,8 +1846,10 @@ class Image:
                 light curve range.
             min_sigma: Minimum signal-to-noise ratio per merged bin, or
                 ``None`` to skip.
-            min_evt: Minimum source counts per merged bin, or ``None``.
-            max_bin: Maximum number of raw bins to merge, or ``None``.
+            min_evt: Minimum net counts required to complete a merged bin, or
+                ``None`` to skip.
+            max_bin: Number of raw bins that forces a merge, or ``None``. Any
+                trailing remainder is folded into the last accepted bin.
             savepath: Directory where output files are written.
             loglog: If ``True``, use logarithmic axes on both axes.
             step: If ``True``, overlay a step-function representation.
@@ -1966,6 +1973,7 @@ class Image:
 
     @staticmethod
     def _run_ximage(commands, cwd=None):
+        """Run an ``ximage`` session piped with newline-joined ``commands``."""
 
         return run_headas_command('ximage', input_text='\n'.join(commands), cwd=cwd)
 
@@ -2464,18 +2472,19 @@ class epImage(Image):
 
         self._init_xselect()
 
-    def _effective_bkregfile(self, bkregfile, arm=None, armregfile=Image._UNSET):
+    def _get_effective_bkregfile(self, bkregfile, arm=None, armregfile=Image._UNSET):
         """Return the xselect background region argument including ARM when enabled."""
 
         use_arm = self._arm if arm is None else bool(arm)
         eff_armreg = self._armregfile if armregfile is self._UNSET else armregfile
+
         if use_arm and eff_armreg:
             return f'"{os.path.abspath(bkregfile)} {os.path.abspath(eff_armreg)}"'
 
         return os.path.abspath(bkregfile)
 
     @classmethod
-    def _selector_defaults_from_init(cls, init_kwargs):
+    def _get_init_selector_defaults(cls, init_kwargs):
         """Return default select_region kwargs inferred from epImage init kwargs."""
 
         return {
@@ -2484,33 +2493,33 @@ class epImage(Image):
         }
 
     @staticmethod
-    def _validate_selector_arm_result(res, armregfile):
+    def _validate_selector_arm_result(selection, armregfile):
         """Reject saved ARM toggles backed by uploaded or missing server files."""
 
-        if not res.get('arm'):
+        if not selection.get('arm'):
             return
 
-        eff_armreg = res.get('armregfile', armregfile)
-        if res.get('arm_uploaded') or eff_armreg is None:
+        eff_armreg = selection.get('armregfile', armregfile)
+        if selection.get('arm_uploaded') or eff_armreg is None:
             raise RuntimeError(
                 'cannot apply browser-uploaded or missing arm.reg to xselect; '
                 'supply a server-side armregfile path or uncheck ARM'
             )
 
     @classmethod
-    def _merge_selector_result_into_init(cls, res, init_kwargs):
+    def _merge_selector_result_into_init(cls, selection, init_kwargs):
         """Propagate saved ARM toggle state into epImage constructor kwargs."""
 
-        cls._validate_selector_arm_result(res, init_kwargs.get('armregfile'))
+        cls._validate_selector_arm_result(selection, init_kwargs.get('armregfile'))
         merged = dict(init_kwargs)
-        merged['arm'] = bool(res.get('arm', merged.get('arm', False)))
+        merged['arm'] = bool(selection.get('arm', merged.get('arm', False)))
 
         return merged
 
-    def _validate_selector_result(self, res):
+    def _validate_selector_result(self, selection):
         """Validate ARM backing file before re-extracting edited epImage regions."""
 
-        self._validate_selector_arm_result(res, self._armregfile)
+        self._validate_selector_arm_result(selection, self._armregfile)
 
     def _get_selector_defaults(self):
         """Return default select_region kwargs including ARM state for epImage."""
@@ -2521,7 +2530,7 @@ class epImage(Image):
             'arm': self.arm,
         }
 
-    def _post_edit_warning(self):
+    def _get_post_edit_warning(self):
         """Warn when an existing ARF may no longer match the updated region."""
 
         if self._arffile is not None:
@@ -2599,13 +2608,15 @@ class epImage(Image):
                 selector_kwargs,
                 reserved=cls._RESERVED_SELECTOR_KWARGS,
             )
-            res = region_app.select_region(file, regfile=target_reg, bkregfile=target_bkg, **kwargs)
-            if not res.get('saved'):
+            selection = region_app.select_region(
+                file, regfile=target_reg, bkregfile=target_bkg, **kwargs
+            )
+            if not selection.get('saved'):
                 raise RuntimeError('region selection was cancelled before saving')
-            cls._validate_selector_arm_result(res, armregfile)
-            regfile = res['regfile']
-            bkregfile = res['bkregfile']
-            arm = bool(res.get('arm', False))
+            cls._validate_selector_arm_result(selection, armregfile)
+            regfile = selection['regfile']
+            bkregfile = selection['bkregfile']
+            arm = bool(selection.get('arm', False))
 
         return cls(file, regfile, bkregfile, armregfile, arm, rmffile, arffile)
 
@@ -2675,11 +2686,13 @@ class epImage(Image):
                 selector_kwargs,
                 reserved=('file', 'regfile', 'bkregfile'),
             )
-            res = region_app.select_region(file, regfile=target_reg, bkregfile=target_bkg, **kwargs)
-            if not res.get('saved'):
+            selection = region_app.select_region(
+                file, regfile=target_reg, bkregfile=target_bkg, **kwargs
+            )
+            if not selection.get('saved'):
                 raise RuntimeError('region selection was cancelled before saving')
-            regfile = res['regfile']
-            bkregfile = res['bkregfile']
+            regfile = selection['regfile']
+            bkregfile = selection['bkregfile']
 
         return cls(file, regfile, bkregfile, rmffile=rmffile, arffile=arffile)
 
@@ -2853,7 +2866,7 @@ class swiftImage(Image):
         clear_memoized_property(self, 'lc_exps')
 
     @classmethod
-    def _selector_defaults_from_init(cls, init_kwargs):
+    def _get_init_selector_defaults(cls, init_kwargs):
         """Disable 2-D PC PSF overlay when Swift/XRT init mode is WT."""
 
         mode = init_kwargs.get('mode')
@@ -2911,11 +2924,13 @@ class swiftImage(Image):
                 selector_kwargs,
                 reserved=('file', 'regfile', 'bkregfile'),
             )
-            res = region_app.select_region(file, regfile=target_reg, bkregfile=target_bkg, **kwargs)
-            if not res.get('saved'):
+            selection = region_app.select_region(
+                file, regfile=target_reg, bkregfile=target_bkg, **kwargs
+            )
+            if not selection.get('saved'):
                 raise RuntimeError('region selection was cancelled before saving')
-            regfile = res['regfile']
-            bkregfile = res['bkregfile']
+            regfile = selection['regfile']
+            bkregfile = selection['bkregfile']
 
         return cls(file, regfile, bkregfile, attfile, xhdfile, mode)
 

@@ -66,6 +66,7 @@ def _write_evt_fits(
     tstart=0.0,
     wcs_cards=None,
     detx=None,
+    rawx=None,
     extra_cards=None,
     x_tnull=None,
     include_pi=True,
@@ -81,6 +82,8 @@ def _write_evt_fits(
         cols.append(fits.Column(name='PI', format='J', array=np.asarray(pi, dtype=np.int32)))
     if detx is not None:
         cols.append(fits.Column(name='DETX', format='E', array=np.asarray(detx, dtype=np.float32)))
+    if rawx is not None:
+        cols.append(fits.Column(name='RAWX', format='E', array=np.asarray(rawx, dtype=np.float32)))
 
     evt_hdu = fits.BinTableHDU.from_columns(cols, name='EVENTS')
     evt_hdr = evt_hdu.header
@@ -833,8 +836,30 @@ def test_wt_detx_quality_warning_and_pa_pnt_all_segments_and_multigti_radial(tmp
     bad_ds = EventDataset.from_fits(bad_path)
     assert bad_ds.wt_strip is not None
     joined = ' '.join(bad_ds.wt_strip.warnings)
-    assert 'speed' in joined.lower()
+    assert 'detx' in joined.lower()
+    assert 'scale' in joined.lower()
     assert 'rms' in joined.lower()
+
+    rawx_bad_path = _write_evt_fits(
+        tmp_path / 'wt_slewing_rawx.evt',
+        x=xs,
+        y=ys,
+        time=ts,
+        pi=np.full(n_evt, 150, dtype=np.int32),
+        gti=[[0.0, 100.0]],
+        instrument='XRT',
+        telescope='SWIFT',
+        datamode='WINDOWED',
+        wcs_cards=_make_tan_wcs_cols(500.5, 500.5, 2.36),
+        rawx=detx,
+        extra_cards=[('WM1STCOL', 199), ('WMCOLNUM', 200), ('PA_PNT', 45.0)],
+    )
+    rawx_bad_ds = EventDataset.from_fits(rawx_bad_path)
+    assert rawx_bad_ds.wt_strip is not None
+    rawx_joined = ' '.join(rawx_bad_ds.wt_strip.warnings)
+    assert 'rawx' in rawx_joined.lower()
+    assert 'detx' not in rawx_joined.lower()
+    assert 'scale' in rawx_joined.lower()
 
     # PA_PNT check must catch mismatch on segment 1 even when segment 0 aligns with PA_PNT=0
     n_g = 120

@@ -354,7 +354,7 @@ class pgMVT(MVT):
         MVT.__init__(self, sig.net, sig.net_err, bins=sig.bins)
 
     def calculate(self, **kwargs):
-        """Run the background fit (if needed), then compute the Haar MVT; see ``MVT.calculate``."""
+        """Fit background if needed, then compute Haar MVT (see ``MVT.calculate``)."""
 
         if not hasattr(self, 'rate'):
             self.find_background()

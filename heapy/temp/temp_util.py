@@ -482,11 +482,12 @@ def box_smooth_batch(arr2d, M):
 
 
 def calculate_ccf_batch(mc_xncts, mc_yncts):
-    """Calculate the cross-correlation function for a batch of Monte Carlo realisations.
+    """Calculate cross-correlation functions for a Monte Carlo batch.
 
     Args:
         mc_xncts: Monte Carlo realisations of the x-axis data.
         mc_yncts: Monte Carlo realisations of the y-axis data.
+
     Returns:
         Cross-correlation function for the batch.
     """
@@ -495,8 +496,8 @@ def calculate_ccf_batch(mc_xncts, mc_yncts):
     nfft = next_fast_len(2 * nbin - 1)
 
     X_rev = rfft(mc_xncts[:, ::-1].copy(), n=nfft, axis=1)
-    Y = rfft(mc_yncts, n=nfft, axis=1)
-    all_ccfs = irfft(Y * X_rev, n=nfft, axis=1)[:, : 2 * nbin - 1]
+    Y_fft = rfft(mc_yncts, n=nfft, axis=1)
+    all_ccfs = irfft(Y_fft * X_rev, n=nfft, axis=1)[:, : 2 * nbin - 1]
 
     norms = np.sqrt(np.sum(mc_xncts**2, axis=1) * np.sum(mc_yncts**2, axis=1))
     zero_mask = norms == 0
@@ -530,7 +531,7 @@ def is_same_dt(dt_a, dt_b, time_scale=1.0):
 
 
 def is_same_time_grid(time_a, time_b, dt):
-    """Return whether two time-center grids align within bin-scale floating-point precision."""
+    """Return whether two time-center grids align within bin-scale tolerance."""
 
     arr_a = np.asarray(time_a, dtype=float)
     arr_b = np.asarray(time_b, dtype=float)

@@ -437,9 +437,9 @@ def build_rebin_step_xy(rebin_list, rates, *, log_x=False):
 
     xs = []
     ys = []
-    for k in range(len(edges)):
-        left, right = float(edges[k, 0]), float(edges[k, 1])
-        if has_gap[k] and xs:
+    for i in range(len(edges)):
+        left, right = float(edges[i, 0]), float(edges[i, 1])
+        if has_gap[i] and xs:
             xs.append(np.nan)
             ys.append(np.nan)
         if log_x:
@@ -452,7 +452,7 @@ def build_rebin_step_xy(rebin_list, rates, *, log_x=False):
                 center = 0.5 * (left + right)
                 left = min(0.5 * center, 0.5 * right) if center > 0.0 else 0.5 * right
         xs.extend((left, right))
-        ys.extend((rate_arr[k], rate_arr[k]))
+        ys.extend((rate_arr[i], rate_arr[i]))
 
     return np.asarray(xs, dtype=float), np.asarray(ys, dtype=float)
 
@@ -480,14 +480,14 @@ def build_rebin_line_xy(rebin_list, times, rates, rates_err):
     xs = []
     ys = []
     yerrs = []
-    for k in range(len(time_arr)):
-        if has_gap[k]:
+    for i in range(len(time_arr)):
+        if has_gap[i]:
             xs.append(np.nan)
             ys.append(np.nan)
             yerrs.append(np.nan)
-        xs.append(time_arr[k])
-        ys.append(rate_arr[k])
-        yerrs.append(err_arr[k])
+        xs.append(time_arr[i])
+        ys.append(rate_arr[i])
+        yerrs.append(err_arr[i])
 
     return (
         np.asarray(xs, dtype=float),
@@ -500,15 +500,15 @@ def _sanitize_json_data(obj):
     """Return a strict-JSON copy of ``obj`` with non-finite floats as ``None``."""
 
     if isinstance(obj, dict):
-        return {key: _sanitize_json_data(val) for key, val in obj.items()}
+        return {key: _sanitize_json_data(item) for key, item in obj.items()}
     if isinstance(obj, np.ndarray):
         return _sanitize_json_data(obj.tolist())
     if isinstance(obj, (list, tuple)):
         return [_sanitize_json_data(item) for item in obj]
     if isinstance(obj, (float, np.floating)):
-        val = float(obj)
+        float_val = float(obj)
 
-        return None if not math.isfinite(val) else val
+        return None if not math.isfinite(float_val) else float_val
     if isinstance(obj, np.integer):
         return int(obj)
     if isinstance(obj, np.bool_):

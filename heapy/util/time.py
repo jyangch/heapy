@@ -23,7 +23,7 @@ _MISSION_UTC_EPOCHS = {
 
 
 def _met_to_utc(met, mission):
-    """Convert mission elapsed seconds to an ISO UTC string using a UTC reference epoch."""
+    """Convert mission elapsed seconds to an ISO UTC string."""
 
     ref_utc = Time(_MISSION_UTC_EPOCHS[mission], format='isot', scale='utc')
 
@@ -31,7 +31,7 @@ def _met_to_utc(met, mission):
 
 
 def _utc_to_met(utc, mission, utc_format='isot'):
-    """Convert a UTC timestamp to mission elapsed seconds relative to a UTC reference epoch."""
+    """Convert a UTC timestamp to mission elapsed seconds."""
 
     ref_utc = Time(_MISSION_UTC_EPOCHS[mission], format='isot', scale='utc')
     now_utc = Time(utc, format=utc_format, scale='utc')

@@ -17,7 +17,7 @@ from heapy.data.retrieve import (
 
 
 def test_retrieve_uses_heapy_data_dir_and_drops_pandas(tmp_path, monkeypatch):
-    """Verify default datapath honors HEAPY_DATA_DIR/~/Data and retrieve.py does not import pandas."""
+    """Verify default datapath honors HEAPY_DATA_DIR/~/Data without pandas."""
 
     assert not hasattr(rtv_mod, 'pd')
 
@@ -40,7 +40,7 @@ def test_retrieve_uses_heapy_data_dir_and_drops_pandas(tmp_path, monkeypatch):
 
 
 def test_grid_cross_midnight_gecam_burst_and_t1_t2_validation(tmp_path):
-    """Verify gridRetrieve spans midnight, gecamRetrieve parses GRB240101A, and t1 > t2 fails."""
+    """Verify midnight grid spans, GECAM burst parsing, and t1 > t2 errors."""
 
     for day in ('01', '02'):
         day_dir = tmp_path / 'grid' / '2024' / '01' / day
@@ -144,7 +144,7 @@ def test_ep_wxt_ds9_header_parsing_and_swift_atomic_decompression(tmp_path):
 
 
 def test_wxt_ds9_parser_handles_exclusions_semicolons_and_rejects_sky_coords(tmp_path):
-    """Verify DS9 region parser skips exclusions, keeps pixel coord_sys, and rejects sky coords."""
+    """Verify WXT DS9 parser skips exclusions and rejects sky coordinates."""
 
     reg_excl = tmp_path / 'excl_bk.reg'
     reg_excl.write_text('physical\n-circle(100.0, 200.0, 25)\nannulus(512.5, 480.25, 134, 268)\n')
@@ -165,12 +165,12 @@ def test_wxt_ds9_parser_handles_exclusions_semicolons_and_rejects_sky_coords(tmp
 
 
 def test_burst_yymm_parsing_and_gbm_utc_dets_validation(tmp_path):
-    """Verify burst ID date parsing, NaN window rejection, and GBM detector normalization."""
+    """Verify burst date parsing, NaN window checks, and GBM det normalization."""
 
-    assert Retrieve._extract_burst_yymm('GRB20240101A') == ('2024', '01')
-    assert Retrieve._extract_burst_yymm('GRB240101A') == ('2024', '01')
-    assert Retrieve._extract_burst_yymm('bn180703949') == ('2018', '07')
-    assert Retrieve._extract_burst_yymm('bn200405123') == ('2020', '04')
+    assert Retrieve._extract_burst_year_month('GRB20240101A') == ('2024', '01')
+    assert Retrieve._extract_burst_year_month('GRB240101A') == ('2024', '01')
+    assert Retrieve._extract_burst_year_month('bn180703949') == ('2018', '07')
+    assert Retrieve._extract_burst_year_month('bn200405123') == ('2020', '04')
 
     with pytest.raises(ValueError, match='finite'):
         gbmRetrieve.from_utc(

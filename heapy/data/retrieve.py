@@ -58,21 +58,23 @@ class Retrieve:
         return os.path.join(base, *subparts)
 
     @staticmethod
-    def _extract_burst_yymm(burstid):
+    def _extract_burst_year_month(burstid):
         """Extract ``(year, month)`` strings from a burst identifier."""
 
         if not isinstance(burstid, str):
             raise TypeError(f'burstid must be str, got {type(burstid).__name__}')
 
-        match4 = re.search(
+        match_yyyy = re.search(
             r'(?<!\d)((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)', burstid
         )
-        if match4 is not None:
-            return match4.group(1), match4.group(2)
 
-        match2 = re.search(r'(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])', burstid)
-        if match2 is not None:
-            return '20' + match2.group(1), match2.group(2)
+        if match_yyyy is not None:
+            return match_yyyy.group(1), match_yyyy.group(2)
+
+        match_yy = re.search(r'(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])', burstid)
+
+        if match_yy is not None:
+            return '20' + match_yy.group(1), match_yy.group(2)
 
         raise ValueError(f'cannot extract YYMMDD date from burstid: {burstid!r}')
 
@@ -185,7 +187,7 @@ class gbmRetrieve(Retrieve):
         if datapath is None:
             datapath = cls._resolve_default_datapath('fermi', 'data', 'gbm', 'bursts')
 
-        year, _ = cls._extract_burst_yymm(burstid)
+        year, _ = cls._extract_burst_year_month(burstid)
 
         local_dir = datapath + '/' + year + '/' + burstid + '/current'
         if not os.path.isdir(local_dir):
@@ -345,7 +347,7 @@ class gecamRetrieve(Retrieve):
         if datapath is None:
             datapath = cls._resolve_default_datapath('gecam', 'bursts')
 
-        year, month = cls._extract_burst_yymm(burstid)
+        year, month = cls._extract_burst_year_month(burstid)
         ff = FileFinder(local_dir=f'{datapath}/{year}/{month}/{burstid}')
 
         rtv_res = {
@@ -542,7 +544,7 @@ class epRetrieve(Retrieve):
 
     @classmethod
     def _write_wxt_src_region(cls, bkreg_path, reg_path):
-        """Synthesize a 67-pixel circular WXT source region from a DS9 background region file.
+        """Synthesize a 67-pixel circular WXT source region from ``bkreg_path``.
 
         Strips inline ``#`` comments, splits semicolon-separated clauses, skips
         exclusion clauses (leading ``-`` or ``exclude``), extracts the center of the
@@ -611,9 +613,9 @@ class epRetrieve(Retrieve):
 
         Returns:
             An ``epRetrieve`` instance whose ``rtv_res`` dictionary contains
-            ``'obsid'``, ``'srcid'``, ``'evt'``, ``'rmf'``, ``'arf'``,
-            ``'armreg'``, ``'reg'``, and ``'bkreg'`` (each a file path or
-            ``None``).
+            metadata (``'obsid'``, ``'srcid'``) and retrieved file paths or
+            ``None`` (``'evt'``, ``'rmf'``, ``'arf'``, ``'armreg'``, ``'reg'``,
+            and ``'bkreg'``).
         """
 
         if datapath is None:
@@ -660,8 +662,9 @@ class epRetrieve(Retrieve):
 
         Returns:
             An ``epRetrieve`` instance whose ``rtv_res`` dictionary contains
-            ``'obsid'``, ``'module'``, ``'evt'``, ``'rmf'``, ``'arf'``,
-            ``'reg'``, and ``'bkreg'`` (each a file path or ``None``).
+            metadata (``'obsid'``, ``'module'``) and retrieved file paths or
+            ``None`` (``'evt'``, ``'rmf'``, ``'arf'``, ``'reg'``, and
+            ``'bkreg'``).
         """
 
         if datapath is None:
@@ -706,9 +709,9 @@ class epRetrieve(Retrieve):
 
         Returns:
             An ``epRetrieve`` instance whose ``rtv_res`` dictionary contains
-            ``'obsid'``, ``'module'``, ``'src_evt'``, ``'bkg_evt'``,
-            ``'src_spec'``, ``'bkg_spec'``, ``'rmf'``, and ``'arf'`` (each a
-            file path or ``None``).
+            metadata (``'obsid'``, ``'module'``) and retrieved file paths or
+            ``None`` (``'src_evt'``, ``'bkg_evt'``, ``'src_spec'``,
+            ``'bkg_spec'``, ``'rmf'``, and ``'arf'``).
         """
 
         if datapath is None:
@@ -777,10 +780,10 @@ class swiftRetrieve(Retrieve):
                 Defaults to ``$HEAPY_DATA_DIR/swift`` or ``~/Data/swift``.
 
         Returns:
-            A ``swiftRetrieve`` instance whose ``rtv_res`` dictionary
-            contains ``'obsid'``, ``'mode'``, ``'evt'``, ``'reg'``,
-            ``'bkreg'``, ``'xhd'``, and ``'att'`` (each a file path or
-            ``None``).
+            A ``swiftRetrieve`` instance whose ``rtv_res`` dictionary contains
+            metadata (``'obsid'``, ``'mode'``) and retrieved file paths or
+            ``None`` (``'evt'``, ``'reg'``, ``'bkreg'``, ``'xhd'``, and
+            ``'att'``).
 
         Raises:
             ValueError: If ``mode`` is not ``'wt'`` or ``'pc'``.
@@ -837,9 +840,10 @@ class swiftRetrieve(Retrieve):
                 Defaults to ``$HEAPY_DATA_DIR/swift`` or ``~/Data/swift``.
 
         Returns:
-            A ``swiftRetrieve`` instance whose ``rtv_res`` dictionary
-            contains ``'obsid'``, ``'ufevt'``, ``'caldb'``, ``'detmask'``,
-            ``'att'``, and ``'aux'`` (each a file path or ``None``).
+            A ``swiftRetrieve`` instance whose ``rtv_res`` dictionary contains
+            ``'obsid'`` metadata and retrieved file paths or ``None``
+            (``'ufevt'``, ``'caldb'``, ``'detmask'``, ``'att'``, and
+            ``'aux'``).
         """
 
         if datapath is None:

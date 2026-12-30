@@ -281,7 +281,7 @@ class gbmGeometry:
         return self._sun_occulted
 
     def _validate_met(self, met):
-        """Validate query MET values against poshist coverage with MET-scaled ULP tolerance."""
+        """Validate query MET values against poshist coverage with ULP tolerance."""
 
         met_arr = np.asarray(met, dtype=float)
         is_scalar = met_arr.ndim == 0

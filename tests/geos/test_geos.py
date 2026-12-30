@@ -294,7 +294,7 @@ def test_gbm_geometry_from_utc_lazy_skymap_and_detector_validation(monkeypatch):
     assert calls['skip_tte'] is True
     assert calls['datapath'] == '/tmp/gbm'
 
-    # gbmSkyMap lazy import must keep cartopy unloaded in a clean interpreter process (P1-7)
+    # gbmSkyMap lazy import must keep cartopy unloaded in a clean interpreter process
     proc = subprocess.run(
         [
             sys.executable,
@@ -338,7 +338,7 @@ def test_geos_review_regressions_ndarray_clevels_warnings_ulp_and_rollback(tmp_p
     )
     ghpx = gbmHealPix(str(geo_fits))
 
-    # P0-9 & P1-6: ndarray clevels works and save() suppresses Cartopy Tissot warnings
+    # ndarray clevels works and save() suppresses Cartopy Tissot warnings
     sm = gbmSkyMap()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
@@ -348,7 +348,7 @@ def test_geos_review_regressions_ndarray_clevels_warnings_ulp_and_rollback(tmp_p
     assert out_pdf.exists()
     assert not any('Approximating coordinate system' in str(w.message) for w in caught)
 
-    # P1-6: gbmHealPix.file setter rollback on failure preserves existing prob and pointings
+    # gbmHealPix.file setter rollback on failure preserves existing prob and pointings
     orig_prob = ghpx.prob.copy()
     with pytest.raises(FileNotFoundError):
         ghpx.file = str(tmp_path / 'missing_hpx.fit')
@@ -356,7 +356,7 @@ def test_geos_review_regressions_ndarray_clevels_warnings_ulp_and_rollback(tmp_p
     assert np.array_equal(ghpx.prob, orig_prob)
     assert ghpx.n0_pointing == (10.0, 20.0)
 
-    # P1-6: short high-MET poshist accepts nextafter(t_min, -inf); cross-file vstack emits no MergeConflict
+    # short high-MET poshist accepts nextafter(t_min, -inf); cross-file vstack emits no MergeConflict
     p1 = tmp_path / 'pos1.fit'
     p2 = tmp_path / 'pos2.fit'
     met0, _mets = _write_tricky_poshist(p1)
@@ -395,7 +395,7 @@ def test_geos_review_regressions_ndarray_clevels_warnings_ulp_and_rollback(tmp_p
         geom_pair = gbmGeometry([str(p1), str(p2)])
     assert not any('MergeConflictWarning' in w.category.__name__ for w in caught_v)
 
-    # P1-6: gbmGeometry.file setter rollback on failure preserves existing state
+    # gbmGeometry.file setter rollback on failure preserves existing state
     orig_met = geom_pair.met.copy()
     with pytest.raises(FileNotFoundError):
         geom_pair.file = str(tmp_path / 'missing_pos.fit')
