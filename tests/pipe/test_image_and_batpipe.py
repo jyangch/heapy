@@ -507,7 +507,7 @@ def test_pipe_subprocess_returncode_env_and_batpipe_empty_rate(tmp_path, monkeyp
     pipe._lc_binsize = 0.1
     pipe.general_savepath = str(tmp_path)
 
-    def fake_empty_lc(std=False):
+    def fake_empty_lc(std=False, outfile=None):
 
         hdu = fits.BinTableHDU.from_columns(
             [
@@ -520,7 +520,7 @@ def test_pipe_subprocess_returncode_env_and_batpipe_empty_rate(tmp_path, monkeyp
         hdu.header['NGOODPIX'] = 1000
         hdu.header['TIMEPIXR'] = 0.0
         hdu.header['TIMEDEL'] = 0.1
-        fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(pipe.lcfile, overwrite=True)
+        fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(outfile or pipe.lcfile, overwrite=True)
 
     pipe._run_batbinevt_curve = fake_empty_lc
     with pytest.raises(ValueError, match='empty'):
@@ -540,7 +540,7 @@ def test_batpipe_extract_curve_respects_timepixr(tmp_path, timepixr, raw_offset)
     assert np.isclose(pipe.lc_tstart, 1000.0)
     assert np.isclose(pipe.lc_tstop, 1000.3)
 
-    def fake_batbinevt_curve(std=False):
+    def fake_batbinevt_curve(std=False, outfile=None):
 
         times = np.array([1000.0, 1000.1, 1000.2]) + raw_offset
         rates = np.array([10.0, 20.0, 30.0])
@@ -554,7 +554,7 @@ def test_batpipe_extract_curve_respects_timepixr(tmp_path, timepixr, raw_offset)
         hdu.header['NGOODPIX'] = 1000
         hdu.header['TIMEPIXR'] = timepixr
         hdu.header['TIMEDEL'] = 0.1
-        fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(pipe.lcfile, overwrite=True)
+        fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(outfile or pipe.lcfile, overwrite=True)
 
     pipe._run_batbinevt_curve = fake_batbinevt_curve
     pipe._extract_curve()
@@ -576,7 +576,7 @@ def test_batpipe_subms_ulp_tolerance_and_duplicate_time_guard(tmp_path):
     pipe._lc_binsize = 1e-4
     pipe.general_savepath = str(tmp_path)
 
-    def fake_subms_lc(std=False):
+    def fake_subms_lc(std=False, outfile=None):
 
         t_met = np.float64(755748935.0) + np.arange(50, dtype=np.float64) * 1e-4
         t_met[10] = np.nextafter(t_met[10], -np.inf)
@@ -595,7 +595,7 @@ def test_batpipe_subms_ulp_tolerance_and_duplicate_time_guard(tmp_path):
         hdu.header['NGOODPIX'] = 1000
         hdu.header['TIMEPIXR'] = 0.0
         hdu.header['TIMEDEL'] = 1e-4
-        fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(pipe.lcfile, overwrite=True)
+        fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(outfile or pipe.lcfile, overwrite=True)
 
     pipe._run_batbinevt_curve = fake_subms_lc
     pipe._extract_curve()
@@ -604,7 +604,7 @@ def test_batpipe_subms_ulp_tolerance_and_duplicate_time_guard(tmp_path):
     gs = pipe.lc_gs
     assert np.all(np.isfinite(gs.edges))
 
-    def fake_dup_time_lc(std=False):
+    def fake_dup_time_lc(std=False, outfile=None):
 
         t_met = np.array([t0, t0, t0 + 1e-4], dtype=np.float64)
         hdu = fits.BinTableHDU.from_columns(
@@ -618,7 +618,7 @@ def test_batpipe_subms_ulp_tolerance_and_duplicate_time_guard(tmp_path):
         hdu.header['NGOODPIX'] = 1000
         hdu.header['TIMEPIXR'] = 0.0
         hdu.header['TIMEDEL'] = 1e-7
-        fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(pipe.lcfile, overwrite=True)
+        fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(outfile or pipe.lcfile, overwrite=True)
 
     pipe._run_batbinevt_curve = fake_dup_time_lc
     with pytest.raises(ValueError, match='duplicate or non-positive-width'):
@@ -639,7 +639,7 @@ def test_batpipe_rebin_tranges_step_private_wrappers_and_immutable_params(tmp_pa
     pipe._energy_filter = [15.0, 350.0]
     pipe.general_savepath = str(tmp_path)
 
-    def fake_highmet_lc(std=False):
+    def fake_highmet_lc(std=False, outfile=None):
 
         t_met = np.float64(t0) + np.arange(-0.3, 0.7 - 1e-9, 0.1, dtype=np.float64)
         hdu = fits.BinTableHDU.from_columns(
@@ -653,7 +653,7 @@ def test_batpipe_rebin_tranges_step_private_wrappers_and_immutable_params(tmp_pa
         hdu.header['NGOODPIX'] = 1000
         hdu.header['TIMEPIXR'] = 0.0
         hdu.header['TIMEDEL'] = 0.1
-        fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(pipe.lcfile, overwrite=True)
+        fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(outfile or pipe.lcfile, overwrite=True)
 
     hm_uf = tmp_path / 'hm_uf.evt'
     _write_bat_ufevt(hm_uf, tstart=t0 - 1.0, tstop=t0 + 2.0, trigtime=t0)

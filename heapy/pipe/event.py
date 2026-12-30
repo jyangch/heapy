@@ -13,6 +13,7 @@ Example:
     tte.extract_curve(savepath='./curve')
 """
 
+import copy
 import os
 from types import MappingProxyType
 import warnings
@@ -41,6 +42,10 @@ from ..util.time import (
 from ..util.tools import clear_memoized_property, memoized_property, validate_scalar
 from .filter import Filter
 from .pipe_util import (
+    ExposureRebinCurveResult,
+    build_rebin_grid,
+    calc_met_ulp_tol,
+    clear_curve_result,
     finalize_plotly_fig,
     format_slice_names,
     normalize_rebin_tranges,
@@ -79,6 +84,28 @@ def _check_matching_ebounds(ebounds_list):
             raise ValueError('EBOUNDS tables differ across input files')
 
 
+def _parse_bs_ignore(new_bs_ignore):
+    """Validate and copy background-fit ignore intervals into nested float pairs."""
+
+    if new_bs_ignore is None:
+        return None
+
+    if not isinstance(new_bs_ignore, (list, tuple)):
+        raise ValueError('bs_ignore is expected to be list or None')
+
+    if len(new_bs_ignore) == 0:
+        return []
+
+    if (
+        len(new_bs_ignore) == 2
+        and not isinstance(new_bs_ignore[0], (list, tuple))
+        and not isinstance(new_bs_ignore[1], (list, tuple))
+    ):
+        return [parse_range('bs_ignore', new_bs_ignore)]
+
+    return [parse_range('bs_ignore', pair) for pair in new_bs_ignore]
+
+
 class Event:
     """Base class for reading and processing photon event FITS files.
 
@@ -95,6 +122,18 @@ class Event:
     """
 
     colors = LIGHT_COLORS
+    _UNSET = object()
+    _BS_DERIVED_PROPS = (
+        'lc_bkg_rate',
+        'lc_bkg_rate_err',
+        'lc_bkg_cts',
+        'lc_bkg_cts_err',
+        'lc_net_rate',
+        'lc_net_rate_err',
+        'lc_net_cts',
+        'lc_net_cts_err',
+        'lc_net_ccts',
+    )
 
     def __init__(self, file, random_seed=450001):
         """Initialize Event and read the FITS file.
@@ -115,43 +154,67 @@ class Event:
 
         self._read()
 
-    def _read(self):
+    def _on_event_reload(self):
 
         clear_memoized_property(self)
+        clear_curve_result(self, ExposureRebinCurveResult)
 
-        if self.file is not None:
-            with fits.open(self.file) as hdu:
-                self._event = _read_fits_table(hdu['EVENTS'])
-                self._ebound = _read_fits_table(hdu['EBOUNDS'])
-                self._gti = _read_fits_table(hdu['GTI'])
-                hdr_ch = hdu['EBOUNDS'].header.get(
-                    'CHANTYPE', hdu['EVENTS'].header.get('CHANTYPE', None)
-                )
+    def _read(self):
 
-            colnames = set(self._event.colnames)
-            if isinstance(hdr_ch, str) and hdr_ch.upper() in ('PHA', 'PI'):
-                cand_ch = hdr_ch.upper()
-                if cand_ch in colnames:
-                    self._chantype = cand_ch
-                elif 'PHA' in colnames:
-                    self._chantype = 'PHA'
-                elif 'PI' in colnames:
-                    self._chantype = 'PI'
-                else:
-                    self._chantype = cand_ch
-            elif 'PI' in colnames and 'PHA' not in colnames:
-                self._chantype = 'PI'
+        if self._file is None:
+            self._on_event_reload()
+
+            return
+
+        with fits.open(self._file) as hdu:
+            cand_event = _read_fits_table(hdu['EVENTS'])
+            cand_ebound = _read_fits_table(hdu['EBOUNDS'])
+            cand_gti = _read_fits_table(hdu['GTI'])
+            hdr_ch = hdu['EBOUNDS'].header.get(
+                'CHANTYPE', hdu['EVENTS'].header.get('CHANTYPE', None)
+            )
+
+        colnames = set(cand_event.colnames)
+        if isinstance(hdr_ch, str) and hdr_ch.upper() in ('PHA', 'PI'):
+            cand_ch = hdr_ch.upper()
+            if cand_ch in colnames:
+                cand_chantype = cand_ch
+            elif 'PHA' in colnames:
+                cand_chantype = 'PHA'
+            elif 'PI' in colnames:
+                cand_chantype = 'PI'
             else:
-                self._chantype = 'PHA'
+                cand_chantype = cand_ch
+        elif 'PI' in colnames and 'PHA' not in colnames:
+            cand_chantype = 'PI'
+        else:
+            cand_chantype = 'PHA'
 
-            self._filter = Filter(self._event)
-            self._filter_info = {'time': None, 'energy': None, 'tag': None}
+        cand_filter = Filter(cand_event)
 
-    def _sample_ch_energy(self, count, emin, emax):
+        self._event = cand_event
+        self._ebound = cand_ebound
+        self._gti = cand_gti
+        self._chantype = cand_chantype
+        self._filter = cand_filter
+        self._filter_info = {'time': None, 'energy': None, 'tag': None}
+        self._time_filter = None
+        self._on_event_reload()
 
-        return emin + (emax - emin) * self._rng.random(count)
+    def _clone_rng(self):
 
-    def _ch_to_energy(self, pi, ch, e1, e2):
+        cand_rng = np.random.Generator(type(self._rng.bit_generator)())
+        cand_rng.bit_generator.state = copy.deepcopy(self._rng.bit_generator.state)
+
+        return cand_rng
+
+    def _sample_ch_energy(self, count, emin, emax, *, rng=None):
+
+        active_rng = self._rng if rng is None else rng
+
+        return emin + (emax - emin) * active_rng.random(count)
+
+    def _ch_to_energy(self, pi, ch, e1, e2, *, rng=None):
 
         pi = np.asarray(pi, dtype=int)
         ch = np.asarray(ch, dtype=int)
@@ -180,7 +243,17 @@ class Event:
         e1_selected = e1[indices]
         e2_selected = e2[indices]
 
-        return self._sample_ch_energy(len(pi), e1_selected, e2_selected)
+        return self._sample_ch_energy(len(pi), e1_selected, e2_selected, rng=rng)
+
+    def _reload_with_attr(self, attr_name, new_value):
+
+        old_value = getattr(self, attr_name)
+        setattr(self, attr_name, new_value)
+        try:
+            self._read()
+        except BaseException:
+            setattr(self, attr_name, old_value)
+            raise
 
     @property
     def file(self):
@@ -190,9 +263,7 @@ class Event:
     @file.setter
     def file(self, new_file):
 
-        self._file = new_file
-
-        self._read()
+        self._reload_with_attr('_file', new_file)
 
     @property
     def event(self):
@@ -270,7 +341,7 @@ class Event:
 
         return None
 
-    def _update_filter(self, filter_info=None):
+    def _update_filter(self, filter_info=None, *, time_filter=_UNSET, timezero=_UNSET):
 
         target_info = self._filter_info if filter_info is None else filter_info
         cand_filter = Filter(self._event)
@@ -279,7 +350,12 @@ class Event:
 
         self._filter_info = dict(target_info)
         self._filter = cand_filter
+        if time_filter is not self._UNSET:
+            self._time_filter = time_filter
+        if timezero is not self._UNSET:
+            self._timezero = timezero
         clear_memoized_property(self)
+        clear_curve_result(self, ExposureRebinCurveResult)
 
     def _utc_to_met(self, utc):
         """Convert a UTC string to mission elapsed time (MET) seconds.
@@ -338,6 +414,7 @@ class Event:
         self._filter = Filter(self._event)
 
         clear_memoized_property(self)
+        clear_curve_result(self, ExposureRebinCurveResult)
 
     def filter_time(self, t1t2=None, timezero=None):
         """Apply a reversible time filter to the event table.
@@ -379,10 +456,7 @@ class Event:
 
         cand_info = dict(self._filter_info)
         cand_info['time'] = expr
-        self._update_filter(cand_info)
-
-        self._time_filter = t1t2
-        self._timezero = timezero
+        self._update_filter(cand_info, time_filter=t1t2, timezero=timezero)
 
     def filter_energy(self, e1e2=None):
         """Apply a reversible energy filter to the event table.
@@ -447,20 +521,26 @@ class Event:
         return self._filter_info
 
     @memoized_property()
-    def time_filter(self):
-        """Return the active time-filter window ``[t1, t2]`` in seconds.
-
-        When no time filter has been set, returns the full span of the
-        event table relative to ``timezero``.
-        """
+    def _time_filter_bounds(self):
 
         if self._filter_info['time'] is None:
-            return [
-                np.min(self._event['TIME']) - self.timezero,
-                np.max(self._event['TIME']) - self.timezero,
-            ]
+            return (
+                float(np.min(self._event['TIME']) - self.timezero),
+                float(np.max(self._event['TIME']) - self.timezero),
+            )
         else:
-            return self._time_filter
+            return tuple(self._time_filter)
+
+    @property
+    def time_filter(self):
+        """Return a copy of the active time-filter window ``[t1, t2]`` in seconds.
+
+        When no time filter has been set, returns the full span of the
+        event table relative to ``timezero``. Mutating the returned list
+        does not modify this instance; use :meth:`filter_time` to update it.
+        """
+
+        return list(self._time_filter_bounds)
 
     @memoized_property()
     def _ts(self):
@@ -538,55 +618,42 @@ class Event:
 
     @property
     def lc_t1t2(self):
-        """Return the light curve time window ``[t1, t2]`` in seconds.
+        """Return a copy of the light curve time window ``[t1, t2]`` in seconds.
 
         Falls back to ``time_filter`` when ``_lc_t1t2`` has not been set
-        or is ``None``.
+        or is ``None``. Mutating the returned list does not modify this
+        instance; assign via the ``lc_t1t2`` setter to update it.
         """
 
-        try:
-            _ = self._lc_t1t2
-        except AttributeError:
-            return self.time_filter
+        if getattr(self, '_lc_t1t2', None) is not None:
+            return list(self._lc_t1t2)
         else:
-            if self._lc_t1t2 is not None:
-                return self._lc_t1t2
-            else:
-                return self.time_filter
+            return self.time_filter
 
     @lc_t1t2.setter
     def lc_t1t2(self, new_lc_t1t2):
 
-        if isinstance(new_lc_t1t2, (list, type(None))):
-            self._lc_t1t2 = new_lc_t1t2
-        else:
-            raise ValueError('lc_t1t2 is expected to be list or None')
+        self._lc_t1t2 = parse_range('lc_t1t2', new_lc_t1t2, allow_none=True)
+        clear_curve_result(self, ExposureRebinCurveResult)
 
     @property
     def spec_t1t2(self):
-        """Return the spectrum extraction time window ``[t1, t2]`` in seconds.
+        """Return a copy of the spectrum extraction window ``[t1, t2]`` in seconds.
 
         Falls back to ``time_filter`` when ``_spec_t1t2`` has not been set
-        or is ``None``.
+        or is ``None``. Mutating the returned list does not modify this
+        instance; assign via the ``spec_t1t2`` setter to update it.
         """
 
-        try:
-            _ = self._spec_t1t2
-        except AttributeError:
-            return self.time_filter
+        if getattr(self, '_spec_t1t2', None) is not None:
+            return list(self._spec_t1t2)
         else:
-            if self._spec_t1t2 is not None:
-                return self._spec_t1t2
-            else:
-                return self.time_filter
+            return self.time_filter
 
     @spec_t1t2.setter
     def spec_t1t2(self, new_spec_t1t2):
 
-        if isinstance(new_spec_t1t2, (list, type(None))):
-            self._spec_t1t2 = new_spec_t1t2
-        else:
-            raise ValueError('spec_t1t2 is expected to be list or None')
+        self._spec_t1t2 = parse_range('spec_t1t2', new_spec_t1t2, allow_none=True)
 
     @property
     def lc_interval(self):
@@ -624,12 +691,18 @@ class Event:
         self._lc_binsize = validate_scalar(
             'lc_binsize', new_lc_binsize, float, allow_none=True, gt=0.0
         )
+        clear_curve_result(self, ExposureRebinCurveResult)
 
     @property
     def lc_params(self):
         """Return the light-curve cache key as ``(lc_t1t2, lc_binsize)``."""
 
         return (self.lc_t1t2, self.lc_binsize)
+
+    @property
+    def _lc_cache_params(self):
+
+        return (*self.lc_params, self.timezero)
 
     @property
     def spec_binsize(self):
@@ -661,7 +734,7 @@ class Event:
 
         return (self.spec_t1t2, self.spec_binsize)
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_ts(self):
         """Return event times within the light curve window in seconds."""
 
@@ -677,7 +750,7 @@ class Event:
 
         return self._ts[idx]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_pha(self):
         """Return PHA channel indices for events within the light curve window."""
 
@@ -772,13 +845,13 @@ class Event:
 
         return np.clip(binsize - dead_time, 0.0, binsize)
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_bins(self):
         """Return the light curve bin edges array in seconds."""
 
         return np.arange(self.lc_t1t2[0], self.lc_t1t2[1] + 1e-9 * self.lc_binsize, self.lc_binsize)
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_bin_list(self):
         """Return light curve bin boundaries as an (N, 2) array in seconds."""
 
@@ -786,19 +859,19 @@ class Event:
 
         return np.vstack((lbins, rbins)).T
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_exps(self):
         """Return light curve bin exposures in seconds (no dead-time correction)."""
 
         return self.calc_exposure(self.lc_bin_list, dead=False)
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_time(self):
         """Return light curve bin center times in seconds."""
 
         return np.mean(self.lc_bin_list, axis=1)
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_time_err(self):
         """Return half-widths of light curve bins in seconds."""
 
@@ -806,25 +879,25 @@ class Event:
 
         return (rbins - lbins) / 2
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_src_cts(self):
         """Return source counts per light curve bin."""
 
         return np.histogram(self.lc_ts, bins=self.lc_bins)[0]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_src_cts_err(self):
         """Return Poisson 1-sigma uncertainties on source counts per bin."""
 
         return np.sqrt(self.lc_src_cts)
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_src_rate(self):
         """Return source count rate per light curve bin in counts per second."""
 
         return self.lc_src_cts / self.lc_exps
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_src_rate_err(self):
         """Return 1-sigma uncertainties on source count rate in counts per second."""
 
@@ -832,30 +905,27 @@ class Event:
 
     @property
     def bs_ignore(self):
-        """Return the background-fit ignore intervals, or ``None`` if unset.
+        """Return a copy of the background-fit ignore intervals, or ``None``.
 
         Each element of the list is a ``[t1, t2]`` interval (in seconds
         relative to ``timezero``) that will be excluded from the polynomial
-        background fit.
+        background fit. Mutating the returned list or its inner pairs does
+        not modify this instance; assign via the ``bs_ignore`` setter to
+        update it.
         """
 
-        try:
-            _ = self._bs_ignore
-        except AttributeError:
+        raw_ignore = getattr(self, '_bs_ignore', None)
+
+        if raw_ignore is None:
             return None
-        else:
-            if self._bs_ignore is not None:
-                return self._bs_ignore
-            else:
-                return None
+
+        return [list(item) if isinstance(item, (list, tuple)) else item for item in raw_ignore]
 
     @bs_ignore.setter
     def bs_ignore(self, new_bs_ignore):
 
-        if isinstance(new_bs_ignore, (list, type(None))):
-            self._bs_ignore = new_bs_ignore
-        else:
-            raise ValueError('bs_ignore is expected to be list or None')
+        self._bs_ignore = _parse_bs_ignore(new_bs_ignore)
+        clear_curve_result(self, ExposureRebinCurveResult)
 
     @property
     def bs_p0(self):
@@ -872,6 +942,7 @@ class Event:
     def bs_p0(self, new_bs_p0):
 
         self._bs_p0 = validate_scalar('bs_p0', new_bs_p0, float, gt=0.0, lt=1.0)
+        clear_curve_result(self, ExposureRebinCurveResult)
 
     @property
     def bs_sigma(self):
@@ -888,6 +959,7 @@ class Event:
     def bs_sigma(self, new_bs_sigma):
 
         self._bs_sigma = validate_scalar('bs_sigma', new_bs_sigma, float, gt=0.0)
+        clear_curve_result(self, ExposureRebinCurveResult)
 
     @property
     def bs_deg(self):
@@ -907,6 +979,7 @@ class Event:
     def bs_deg(self, new_bs_deg):
 
         self._bs_deg = validate_scalar('bs_deg', new_bs_deg, int, allow_none=True, ge=0)
+        clear_curve_result(self, ExposureRebinCurveResult)
 
     @property
     def lc_bs_params(self):
@@ -921,75 +994,101 @@ class Event:
             self.bs_deg,
         )
 
+    @property
+    def _lc_bs_cache_params(self):
+
+        return (*self.lc_bs_params, self.timezero)
+
+    def _fit_lc_bs(self):
+
+        bs = pgSignal(self.lc_ts, self.lc_bins, self.lc_exps, self.bs_ignore)
+        bs.loop(p0=self.bs_p0, sigma=self.bs_sigma, deg=self.bs_deg)
+
+        return bs
+
     def calc_autobs(self):
         """Run automatic polynomial background estimation for the light curve.
 
         Fits a polynomial background to the light curve using ``pgSignal``,
         whose ``loop()`` internally runs the drpls-seeded then
-        polynomial-seeded two-pass sequence. The result is stored in
-        ``_lc_bs`` and retrieved via the ``lc_bs`` property.
+        polynomial-seeded two-pass sequence. On success, updates ``_lc_bs``
+        and ``lc_bs``, invalidates all background- and net-derived light
+        curve caches, and clears any stale rebinned light curve results.
         """
 
-        self._lc_bs = pgSignal(self.lc_ts, self.lc_bins, self.lc_exps, self.bs_ignore)
-        self._lc_bs.loop(p0=self.bs_p0, sigma=self.bs_sigma, deg=self.bs_deg)
+        bs = self._fit_lc_bs()
+        self._lc_bs = bs
+        clear_memoized_property(self, 'lc_bs', *self._BS_DERIVED_PROPS)
+        clear_curve_result(self, ExposureRebinCurveResult)
+        self._pending_lc_bs = bs
+        try:
+            _ = self.lc_bs
+        finally:
+            vars(self).pop('_pending_lc_bs', None)
 
-    @memoized_property(lambda self: self.lc_bs_params)
+    @memoized_property(lambda self: self._lc_bs_cache_params)
     def lc_bs(self):
         """Return the ``pgSignal`` background-fit result, computing it if needed."""
 
-        self.calc_autobs()
+        pending = vars(self).pop('_pending_lc_bs', None)
 
-        return self._lc_bs
+        if pending is not None:
+            return pending
 
-    @memoized_property(lambda self: self.lc_bs_params)
+        bs = self._fit_lc_bs()
+        self._lc_bs = bs
+
+        return bs
+
+    @memoized_property(lambda self: self._lc_bs_cache_params)
     def lc_bkg_rate(self):
         """Return background count rate at light curve bin centers in counts per second."""
 
         return self.lc_bs.bak
 
-    @memoized_property(lambda self: self.lc_bs_params)
+    @memoized_property(lambda self: self._lc_bs_cache_params)
     def lc_bkg_rate_err(self):
         """Return 1-sigma uncertainty on background rate in counts per second."""
 
         return self.lc_bs.bak_err
 
-    @memoized_property(lambda self: self.lc_bs_params)
+    @memoized_property(lambda self: self._lc_bs_cache_params)
     def lc_bkg_cts(self):
         """Return background counts per light curve bin."""
 
         return self.lc_bkg_rate * self.lc_exps
 
-    @memoized_property(lambda self: self.lc_bs_params)
+    @memoized_property(lambda self: self._lc_bs_cache_params)
     def lc_bkg_cts_err(self):
         """Return 1-sigma uncertainty on background counts per light curve bin."""
 
         return self.lc_bkg_rate_err * self.lc_exps
 
-    @memoized_property(lambda self: self.lc_bs_params)
+    @memoized_property(lambda self: self._lc_bs_cache_params)
     def lc_net_rate(self):
         """Return background-subtracted net count rate in counts per second."""
 
         return self.lc_src_rate - self.lc_bkg_rate
 
-    @memoized_property(lambda self: self.lc_bs_params)
+    @memoized_property(lambda self: self._lc_bs_cache_params)
     def lc_net_rate_err(self):
         """Return 1-sigma uncertainty on net count rate in counts per second."""
 
         return np.sqrt(self.lc_src_rate_err**2 + self.lc_bkg_rate_err**2)
 
-    @memoized_property(lambda self: self.lc_bs_params)
+    @memoized_property(lambda self: self._lc_bs_cache_params)
     def lc_net_cts(self):
         """Return net (background-subtracted) counts per light curve bin."""
 
         return self.lc_net_rate * self.lc_exps
 
-    @memoized_property(lambda self: self.lc_bs_params)
+    @memoized_property(lambda self: self._lc_bs_cache_params)
     def lc_net_cts_err(self):
         """Return 1-sigma uncertainty on net counts per light curve bin."""
 
         return self.lc_net_rate_err * self.lc_exps
 
-    @memoized_property(lambda self: self.lc_bs_params)
+    @memoized_property(lambda self: self._lc_bs_cache_params)
     def lc_net_ccts(self):
         """Return cumulative net counts over the light curve bins."""
 
@@ -1175,25 +1274,25 @@ class Event:
         check_ploter(ploter)
         savepath = os.path.abspath(savepath)
 
-        if not os.path.exists(savepath):
-            os.makedirs(savepath)
+        if len(self.lc_bin_list) == 0:
+            raise ValueError('no light curve bins available to rebin')
 
         default_span = [
             float(np.min(self.lc_bin_list[:, 0])),
             float(np.max(self.lc_bin_list[:, 1])),
         ]
         tranges = normalize_rebin_tranges(tranges, default_span=default_span)
+        tol = max(1e-6 * self.lc_binsize, calc_met_ulp_tol(self.timezero))
 
-        lc_rebin_list, lc_src_rects, lc_src_rects_err, lc_bkg_rebcts, lc_bkg_rebcts_err = (
-            [],
-            [],
-            [],
-            [],
-            [],
-        )
+        rebin_lists, src_rects_list, src_rects_err_list = [], [], []
+        bkg_rebcts_list, bkg_rebcts_err_list = [], []
 
         for trange in tranges:
-            idx = (self.lc_bin_list[:, 0] >= trange[0]) & (self.lc_bin_list[:, 1] <= trange[1])
+            idx = (self.lc_bin_list[:, 0] >= trange[0] - tol) & (
+                self.lc_bin_list[:, 1] <= trange[1] + tol
+            )
+            if not np.any(idx):
+                continue
 
             new_bins, new_cts, new_cts_err, new_bcts, new_bcts_err = rebin(
                 self.lc_bin_list[idx],
@@ -1208,29 +1307,50 @@ class Event:
                 backscale=1,
             )
 
-            lc_rebin_list.append(new_bins)
-            lc_src_rects.append(new_cts)
-            lc_src_rects_err.append(new_cts_err)
-            lc_bkg_rebcts.append(new_bcts)
-            lc_bkg_rebcts_err.append(new_bcts_err)
+            rebin_lists.append(new_bins)
+            src_rects_list.append(new_cts)
+            src_rects_err_list.append(new_cts_err)
+            bkg_rebcts_list.append(new_bcts)
+            bkg_rebcts_err_list.append(new_bcts_err)
 
-        self.lc_rebin_list = np.vstack(lc_rebin_list)
-        self.lc_src_rects = np.hstack(lc_src_rects)
-        self.lc_src_rects_err = np.hstack(lc_src_rects_err)
-        self.lc_bkg_rebcts = np.hstack(lc_bkg_rebcts)
-        self.lc_bkg_rebcts_err = np.hstack(lc_bkg_rebcts_err)
+        if not rebin_lists:
+            raise ValueError('no light curve bins fall within the selected tranges')
 
-        self.lc_retime = np.mean(self.lc_rebin_list, axis=1)
-        self.lc_rebinsize = self.lc_rebin_list[:, 1] - self.lc_rebin_list[:, 0]
-        self.lc_retime_err = self.lc_rebinsize / 2
-        self.lc_reexps = self.calc_exposure(self.lc_rebin_list, dead=False)
-        self.lc_net_rects = self.lc_src_rects - self.lc_bkg_rebcts
-        self.lc_net_rects_err = np.sqrt(self.lc_src_rects_err**2 + self.lc_bkg_rebcts_err**2)
-        self.lc_net_rerate = self.lc_net_rects / self.lc_reexps
-        self.lc_net_rerate_err = self.lc_net_rects_err / self.lc_reexps
+        lc_rebin_list = np.vstack(rebin_lists)
+        lc_src_rects = np.hstack(src_rects_list)
+        lc_src_rects_err = np.hstack(src_rects_err_list)
+        lc_bkg_rebcts = np.hstack(bkg_rebcts_list)
+        lc_bkg_rebcts_err = np.hstack(bkg_rebcts_err_list)
 
-        self.lc_retime_step = self.lc_rebin_list.flatten()
-        self.lc_net_rerate_step = np.repeat(self.lc_net_rerate, 2)
+        lc_retime, lc_rebinsize, lc_retime_err, lc_retime_step = build_rebin_grid(lc_rebin_list)
+        lc_reexps = self.calc_exposure(lc_rebin_list, dead=False)
+        lc_net_rects = lc_src_rects - lc_bkg_rebcts
+        lc_net_rects_err = np.sqrt(lc_src_rects_err**2 + lc_bkg_rebcts_err**2)
+        lc_net_rerate = lc_net_rects / lc_reexps
+        lc_net_rerate_err = lc_net_rects_err / lc_reexps
+        lc_net_rerate_step = np.repeat(lc_net_rerate, 2)
+
+        result = ExposureRebinCurveResult(
+            lc_rebin_list=lc_rebin_list,
+            lc_reexps=lc_reexps,
+            lc_src_rects=lc_src_rects,
+            lc_src_rects_err=lc_src_rects_err,
+            lc_bkg_rebcts=lc_bkg_rebcts,
+            lc_bkg_rebcts_err=lc_bkg_rebcts_err,
+            lc_retime=lc_retime,
+            lc_rebinsize=lc_rebinsize,
+            lc_retime_err=lc_retime_err,
+            lc_net_rects=lc_net_rects,
+            lc_net_rects_err=lc_net_rects_err,
+            lc_net_rerate=lc_net_rerate,
+            lc_net_rerate_err=lc_net_rerate_err,
+            lc_retime_step=lc_retime_step,
+            lc_net_rerate_step=lc_net_rerate_step,
+        )
+        self.__dict__.update(vars(result))
+
+        if not os.path.exists(savepath):
+            os.makedirs(savepath)
 
         plot_pipe_rebin_curve(
             self.lc_rebin_list,
@@ -1786,17 +1906,17 @@ class gbmTTE(Event):
 
     def _read(self):
 
-        clear_memoized_property(self)
+        file_list = [self._file] if isinstance(self._file, str) else list(self._file)
+        if not file_list:
+            raise ValueError('file cannot be empty')
 
-        if isinstance(self._file, str):
-            self._file = [self._file]
-
+        cand_rng = self._clone_rng()
         det_list = []
         event_list = []
         ebound_list = []
         gti_list = []
 
-        for file_path in self._file:
+        for file_path in file_list:
             with fits.open(file_path) as hdu:
                 det = hdu['PRIMARY'].header['DETNAM']
                 event = _read_fits_table(hdu['EVENTS'])
@@ -1807,7 +1927,7 @@ class gbmTTE(Event):
             ch = np.array(ebound['CHANNEL']).astype(int)
             emin = np.array(ebound['E_MIN'], dtype=float)
             emax = np.array(ebound['E_MAX'], dtype=float)
-            energy = self._ch_to_energy(pha, ch, emin, emax)
+            energy = self._ch_to_energy(pha, ch, emin, emax, rng=cand_rng)
             event['ENERGY'] = energy * units.keV
             event['DEAD_TIME'] = (pha == 127) * 10.0 + (pha < 127) * 2.6
 
@@ -1819,25 +1939,36 @@ class gbmTTE(Event):
         if len(set(det_list)) != 1:
             raise ValueError('currently unsupported for data from different detectors')
         _check_matching_ebounds(ebound_list)
-        self._det = next(iter(set(det_list)))
+        cand_det = next(iter(set(det_list)))
 
-        self._event = table.vstack(event_list) if len(event_list) > 1 else event_list[0]
-        self._gti = table.vstack(gti_list) if len(gti_list) > 1 else gti_list[0]
-        self._ebound = ebound_list[0]
+        cand_event = table.vstack(event_list) if len(event_list) > 1 else event_list[0]
+        cand_gti = table.vstack(gti_list) if len(gti_list) > 1 else gti_list[0]
+        cand_ebound = ebound_list[0]
 
         # deduplicate only when merging overlapping files so real simultaneous
         # single-file photons are preserved
-        if len(self._file) > 1:
-            self._event = table.unique(self._event, keys=['TIME', 'PHA'])
-            self._gti = table.unique(self._gti, keys=['START', 'STOP'])
+        if len(file_list) > 1:
+            cand_event = table.unique(cand_event, keys=['TIME', 'PHA'])
+            cand_gti = table.unique(cand_gti, keys=['START', 'STOP'])
 
-        self._event.sort('TIME')
-        self._gti.sort('START')
+        cand_event.sort('TIME')
+        cand_gti.sort('START')
 
-        self._filter = Filter(self._event)
+        cand_filter = Filter(cand_event)
+        pos_list, pos_t1t2_list = self._load_posfiles(self._posfile)
+
+        self._file = file_list
+        self._det = cand_det
+        self._event = cand_event
+        self._gti = cand_gti
+        self._ebound = cand_ebound
+        self._filter = cand_filter
         self._filter_info = {'time': None, 'pha': None, 'energy': None, 'tag': None}
-
-        self._posfile, self._pos_t1t2_list = self._load_posfiles(self._posfile)
+        self._time_filter = None
+        self._posfile = pos_list
+        self._pos_t1t2_list = pos_t1t2_list
+        self._rng = cand_rng
+        self._on_event_reload()
 
     @classmethod
     def from_utc(cls, utc, det, t1=-200, t2=500, datapath=None):
@@ -2052,16 +2183,16 @@ class gecamEVT(Event):
 
     def _read(self):
 
-        clear_memoized_property(self)
+        file_list = [self._file] if isinstance(self._file, str) else list(self._file)
+        if not file_list:
+            raise ValueError('file cannot be empty')
 
-        if isinstance(self._file, str):
-            self._file = [self._file]
-
+        cand_rng = self._clone_rng()
         event_list = []
         ebound_list = []
         gti_list = []
 
-        for file_path in self._file:
+        for file_path in file_list:
             with fits.open(file_path) as hdu:
                 event = _read_fits_table(hdu[f'EVENTS{self.det}'])
                 ebound = _read_fits_table(hdu['EBOUNDS'])
@@ -2074,7 +2205,7 @@ class gecamEVT(Event):
             ch = np.array(ebound['CHANNEL']).astype(int)
             emin = np.array(ebound['E_MIN'], dtype=float)
             emax = np.array(ebound['E_MAX'], dtype=float)
-            energy = self._ch_to_energy(pi, ch, emin, emax)
+            energy = self._ch_to_energy(pi, ch, emin, emax, rng=cand_rng)
             event['ENERGY'] = energy * units.keV
 
             event_list.append(event)
@@ -2083,19 +2214,28 @@ class gecamEVT(Event):
 
         _check_matching_ebounds(ebound_list)
 
-        self._event = table.vstack(event_list) if len(event_list) > 1 else event_list[0]
-        self._gti = table.vstack(gti_list) if len(gti_list) > 1 else gti_list[0]
-        self._ebound = ebound_list[0]
+        cand_event = table.vstack(event_list) if len(event_list) > 1 else event_list[0]
+        cand_gti = table.vstack(gti_list) if len(gti_list) > 1 else gti_list[0]
+        cand_ebound = ebound_list[0]
 
-        if len(self._file) > 1:
-            self._event = table.unique(self._event, keys=['TIME', 'PI', 'GAIN_TYPE'])
-            self._gti = table.unique(self._gti, keys=['START', 'STOP'])
+        if len(file_list) > 1:
+            cand_event = table.unique(cand_event, keys=['TIME', 'PI', 'GAIN_TYPE'])
+            cand_gti = table.unique(cand_gti, keys=['START', 'STOP'])
 
-        self._event.sort('TIME')
-        self._gti.sort('START')
+        cand_event.sort('TIME')
+        cand_gti.sort('START')
 
-        self._filter = Filter(self._event)
+        cand_filter = Filter(cand_event)
+
+        self._file = file_list
+        self._event = cand_event
+        self._gti = cand_gti
+        self._ebound = cand_ebound
+        self._filter = cand_filter
         self._filter_info = {'time': None, 'pi': None, 'energy': None, 'tag': None}
+        self._time_filter = None
+        self._rng = cand_rng
+        self._on_event_reload()
 
     @classmethod
     def from_utc(cls, utc, det, gain_type, t1=-200, t2=500, datapath=None):
@@ -2135,8 +2275,7 @@ class gecamEVT(Event):
         if new_det not in self._ALLOWED_DETS:
             raise ValueError(f'invalid detector: {new_det}')
 
-        self._det = new_det
-        self._read()
+        self._reload_with_attr('_det', new_det)
 
     @property
     def gain_type(self):
@@ -2149,8 +2288,7 @@ class gecamEVT(Event):
         if new_gain_type not in self._ALLOWED_GAIN_TYPES:
             raise ValueError(f'invalid gain type: {new_gain_type}')
 
-        self._gain_type = new_gain_type
-        self._read()
+        self._reload_with_attr('_gain_type', new_gain_type)
 
     @property
     def chantype(self):
@@ -2234,23 +2372,21 @@ class gridTTE(Event):
 
     def _read(self):
 
-        clear_memoized_property(self)
+        file_list = [self._file] if isinstance(self._file, str) else list(self._file)
+        rsp_list = [self._rspfile] if isinstance(self._rspfile, str) else list(self._rspfile)
 
-        if isinstance(self._file, str):
-            self._file = [self._file]
-        if isinstance(self._rspfile, str):
-            self._rspfile = [self._rspfile]
-
-        if len(self._file) != len(self._rspfile):
+        if not file_list:
+            raise ValueError('file cannot be empty')
+        if len(file_list) != len(rsp_list):
             raise ValueError(
-                f'file (len {len(self._file)}) and rspfile (len {len(self._rspfile)}) '
+                f'file (len {len(file_list)}) and rspfile (len {len(rsp_list)}) '
                 'must have the same length'
             )
 
         event_list = []
         ebound_list = []
 
-        for file_path, rsp_path in zip(self._file, self._rspfile, strict=False):
+        for file_path, rsp_path in zip(file_list, rsp_list, strict=False):
             with fits.open(file_path) as tte_hdu, fits.open(rsp_path) as rsp_hdu:
                 event = _read_fits_table(tte_hdu[f'T_E{self.det}'])
                 ebound = _read_fits_table(rsp_hdu['EBOUNDS'])
@@ -2273,16 +2409,24 @@ class gridTTE(Event):
 
         _check_matching_ebounds(ebound_list)
 
-        self._event = table.vstack(event_list) if len(event_list) > 1 else event_list[0]
+        cand_event = table.vstack(event_list) if len(event_list) > 1 else event_list[0]
+        cand_ebound = ebound_list[0]
+
+        if len(file_list) > 1:
+            cand_event = table.unique(cand_event, keys=['TIME', 'PI'])
+        cand_event.sort('TIME')
+
+        cand_filter = Filter(cand_event)
+
+        self._file = file_list
+        self._rspfile = rsp_list
+        self._event = cand_event
         self._gti = None
-        self._ebound = ebound_list[0]
-
-        if len(self._file) > 1:
-            self._event = table.unique(self._event, keys=['TIME', 'PI'])
-        self._event.sort('TIME')
-
-        self._filter = Filter(self._event)
+        self._ebound = cand_ebound
+        self._filter = cand_filter
         self._filter_info = {'time': None, 'pi': None, 'energy': None, 'tag': None}
+        self._time_filter = None
+        self._on_event_reload()
 
     @classmethod
     def from_utc(cls, utc, det, t1=-200, t2=500, datapath=None):
@@ -2325,9 +2469,7 @@ class gridTTE(Event):
     @rspfile.setter
     def rspfile(self, new_rspfile):
 
-        self._rspfile = new_rspfile
-
-        self._read()
+        self._reload_with_attr('_rspfile', new_rspfile)
 
     @property
     def det(self):
@@ -2340,8 +2482,7 @@ class gridTTE(Event):
         if new_det not in self._ALLOWED_DETS:
             raise ValueError(f'invalid detector: {new_det}')
 
-        self._det = new_det
-        self._read()
+        self._reload_with_attr('_det', new_det)
 
     @property
     def chantype(self):
@@ -2421,15 +2562,15 @@ class gridgroundTTE(Event):
 
     def _read(self):
 
-        clear_memoized_property(self)
+        file_list = [self._file] if isinstance(self._file, str) else list(self._file)
+        if not file_list:
+            raise ValueError('file cannot be empty')
 
-        if isinstance(self._file, str):
-            self._file = [self._file]
-
+        cand_rng = self._clone_rng()
         event_list = []
         ebound_list = []
 
-        for file_path in self._file:
+        for file_path in file_list:
             with fits.open(file_path) as tte_hdu:
                 event = _read_fits_table(tte_hdu[f'EVENTS{self.det}'])
                 ebound = _read_fits_table(tte_hdu['EBOUNDS'])
@@ -2441,7 +2582,7 @@ class gridgroundTTE(Event):
             ch = np.array(ebound['CHANNEL']).astype(int)
             emin = np.array(ebound['E_MIN'], dtype=float)
             emax = np.array(ebound['E_MAX'], dtype=float)
-            energy = self._ch_to_energy(pi, ch, emin, emax)
+            energy = self._ch_to_energy(pi, ch, emin, emax, rng=cand_rng)
             event['ENERGY'] = energy * units.keV
 
             event_list.append(event)
@@ -2449,16 +2590,24 @@ class gridgroundTTE(Event):
 
         _check_matching_ebounds(ebound_list)
 
-        self._event = table.vstack(event_list) if len(event_list) > 1 else event_list[0]
+        cand_event = table.vstack(event_list) if len(event_list) > 1 else event_list[0]
+        cand_ebound = ebound_list[0]
+
+        if len(file_list) > 1:
+            cand_event = table.unique(cand_event, keys=['TIME', 'PI'])
+        cand_event.sort('TIME')
+
+        cand_filter = Filter(cand_event)
+
+        self._file = file_list
+        self._event = cand_event
         self._gti = None
-        self._ebound = ebound_list[0]
-
-        if len(self._file) > 1:
-            self._event = table.unique(self._event, keys=['TIME', 'PI'])
-        self._event.sort('TIME')
-
-        self._filter = Filter(self._event)
+        self._ebound = cand_ebound
+        self._filter = cand_filter
         self._filter_info = {'time': None, 'pi': None, 'energy': None, 'tag': None}
+        self._time_filter = None
+        self._rng = cand_rng
+        self._on_event_reload()
 
     @property
     def det(self):
@@ -2471,8 +2620,7 @@ class gridgroundTTE(Event):
         if new_det not in self._ALLOWED_DETS:
             raise ValueError(f'invalid detector: {new_det}')
 
-        self._det = new_det
-        self._read()
+        self._reload_with_attr('_det', new_det)
 
     @property
     def chantype(self):

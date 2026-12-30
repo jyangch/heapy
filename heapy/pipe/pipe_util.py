@@ -2,11 +2,12 @@
 
 Centralises range validation, HEASOFT subprocess execution, MET-scaled ULP
 tolerances, adaptive spectral-slice formatting and validation, rebinning
-time-range parsing, and Plotly figure layout/output helpers consumed across
-:mod:`heapy.pipe.event`, :mod:`heapy.pipe.image`, and
-:mod:`heapy.pipe.batpipe`.
+time-range parsing, temporary light-curve result records, and dual-backend
+figure layout/output helpers consumed across :mod:`heapy.pipe.event`,
+:mod:`heapy.pipe.image`, and :mod:`heapy.pipe.batpipe`.
 """
 
+from dataclasses import dataclass, fields
 import math
 import os
 import subprocess
@@ -225,6 +226,166 @@ def normalize_rebin_tranges(tranges, *, default_span=None):
     parsed = [parse_range('tranges', pair) for pair in raw_pairs]
 
     return parsed
+
+
+def validate_bin_edges_2d(name, arr):
+    """Validate a non-empty ``(N, 2)`` finite bin-edge array with ``right > left``.
+
+    Args:
+        name: Field name used in error messages.
+        arr: Candidate ``np.ndarray`` of shape ``(N, 2)``.
+
+    Returns:
+        Number of bins ``N``.
+
+    Raises:
+        ValueError: If ``arr`` is not a non-empty finite ``(N, 2)`` array
+            with strictly positive bin widths.
+    """
+
+    if not isinstance(arr, np.ndarray) or arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] != 2:
+        raise ValueError(f'{name} must be a non-empty (N, 2) ndarray')
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f'{name} must contain only finite bin edges')
+    if not np.all(arr[:, 1] > arr[:, 0]):
+        raise ValueError(f'{name} must satisfy right > left for every bin')
+
+    return int(arr.shape[0])
+
+
+def validate_curve_array(
+    name,
+    arr,
+    expected_shape,
+    *,
+    allow_nan=False,
+    non_negative=False,
+    positive=False,
+):
+    """Validate shape, finiteness, and sign constraints on a curve result array.
+
+    Args:
+        name: Field name used in error messages.
+        arr: Candidate ``np.ndarray``.
+        expected_shape: Required array shape tuple.
+        allow_nan: When ``True``, ``NaN`` entries are permitted (e.g. BAT gap
+            bins) while ``+/-inf`` is still rejected.
+        non_negative: When ``True``, every finite entry must be ``>= 0``.
+        positive: When ``True``, every finite entry must be ``> 0``.
+
+    Raises:
+        ValueError: If ``arr`` violates any structural or numeric constraint.
+    """
+
+    if not isinstance(arr, np.ndarray) or arr.shape != expected_shape:
+        raise ValueError(f'{name} must be an ndarray with shape {expected_shape}')
+
+    if allow_nan:
+        if np.any(np.isinf(arr)):
+            raise ValueError(f'{name} must not contain infinite values')
+        checked = arr[np.isfinite(arr)]
+    else:
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f'{name} must contain only finite values')
+        checked = arr
+
+    if positive and checked.size > 0 and not np.all(checked > 0.0):
+        raise ValueError(f'{name} must be strictly positive')
+    if non_negative and checked.size > 0 and not np.all(checked >= 0.0):
+        raise ValueError(f'{name} must be non-negative')
+
+
+def build_rebin_grid(rebin_list):
+    """Derive rebinned bin centers, widths, half-widths, and flat step times.
+
+    Args:
+        rebin_list: Array of shape ``(N, 2)`` containing ``[left, right]``
+            rebinned bin edges.
+
+    Returns:
+        Tuple ``(retime, rebinsize, retime_err, retime_step)``.
+    """
+
+    retime = np.mean(rebin_list, axis=1)
+    rebinsize = rebin_list[:, 1] - rebin_list[:, 0]
+    retime_err = rebinsize / 2
+    retime_step = rebin_list.flatten()
+
+    return retime, rebinsize, retime_err, retime_step
+
+
+@dataclass(frozen=True, eq=False, kw_only=True)
+class RebinCurveResult:
+    """Validated temporary record for the 10 shared rebinned curve fields.
+
+    Used by ``batPipe.extract_rebin_curve`` directly and subclassed by
+    :class:`ExposureRebinCurveResult` for ``Event`` and ``Image``.
+    """
+
+    lc_rebin_list: np.ndarray
+    lc_net_rects: np.ndarray
+    lc_net_rects_err: np.ndarray
+    lc_retime: np.ndarray
+    lc_rebinsize: np.ndarray
+    lc_retime_err: np.ndarray
+    lc_net_rerate: np.ndarray
+    lc_net_rerate_err: np.ndarray
+    lc_retime_step: np.ndarray
+    lc_net_rerate_step: np.ndarray
+
+    def __post_init__(self):
+
+        n_bins = validate_bin_edges_2d('lc_rebin_list', self.lc_rebin_list)
+        shape_1d = (n_bins,)
+        shape_step = (2 * n_bins,)
+
+        validate_curve_array('lc_net_rects', self.lc_net_rects, shape_1d)
+        validate_curve_array('lc_net_rects_err', self.lc_net_rects_err, shape_1d, non_negative=True)
+        validate_curve_array('lc_retime', self.lc_retime, shape_1d)
+        validate_curve_array('lc_rebinsize', self.lc_rebinsize, shape_1d, positive=True)
+        validate_curve_array('lc_retime_err', self.lc_retime_err, shape_1d, positive=True)
+        validate_curve_array('lc_net_rerate', self.lc_net_rerate, shape_1d)
+        validate_curve_array(
+            'lc_net_rerate_err', self.lc_net_rerate_err, shape_1d, non_negative=True
+        )
+        validate_curve_array('lc_retime_step', self.lc_retime_step, shape_step)
+        validate_curve_array('lc_net_rerate_step', self.lc_net_rerate_step, shape_step)
+
+
+@dataclass(frozen=True, eq=False, kw_only=True)
+class ExposureRebinCurveResult(RebinCurveResult):
+    """Validated temporary record for the 15 Event/Image rebinned curve fields."""
+
+    lc_reexps: np.ndarray
+    lc_src_rects: np.ndarray
+    lc_src_rects_err: np.ndarray
+    lc_bkg_rebcts: np.ndarray
+    lc_bkg_rebcts_err: np.ndarray
+
+    def __post_init__(self):
+
+        super().__post_init__()
+        shape_1d = (self.lc_rebin_list.shape[0],)
+
+        validate_curve_array('lc_reexps', self.lc_reexps, shape_1d, positive=True)
+        validate_curve_array('lc_src_rects', self.lc_src_rects, shape_1d)
+        validate_curve_array('lc_src_rects_err', self.lc_src_rects_err, shape_1d, non_negative=True)
+        validate_curve_array('lc_bkg_rebcts', self.lc_bkg_rebcts, shape_1d)
+        validate_curve_array(
+            'lc_bkg_rebcts_err', self.lc_bkg_rebcts_err, shape_1d, non_negative=True
+        )
+
+
+def clear_curve_result(obj, result_type):
+    """Remove all instance attributes declared by a curve result dataclass.
+
+    Args:
+        obj: Pipeline instance whose result attributes should be removed.
+        result_type: Dataclass type defining the result field names.
+    """
+
+    for field in fields(result_type):
+        vars(obj).pop(field.name, None)
 
 
 def _find_rebin_gap_mask(rebin_list):

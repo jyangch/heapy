@@ -46,7 +46,10 @@ from ..util.time import ep_met_to_utc, ep_utc_to_met, swift_met_to_utc, swift_ut
 from ..util.tools import clear_memoized_property, json_dump, memoized_property, validate_scalar
 from .filter import Filter
 from .pipe_util import (
+    ExposureRebinCurveResult,
+    build_rebin_grid,
     calc_met_ulp_tol,
+    clear_curve_result,
     format_slice_names,
     normalize_rebin_tranges,
     parse_range,
@@ -253,24 +256,6 @@ class Image:
     _DEFAULT_PSF_FITRADIUS = None
     _RESERVED_SELECTOR_KWARGS = ('file', 'regfile', 'bkregfile')
     _UNSET = object()
-    _DERIVED_LC_ATTRS = (
-        'lc_rebin_list',
-        'lc_reexps',
-        'lc_src_rects',
-        'lc_src_rects_err',
-        'lc_bkg_rebcts',
-        'lc_bkg_rebcts_err',
-        'lc_retime',
-        'lc_rebinsize',
-        'lc_retime_err',
-        'lc_net_rects',
-        'lc_net_rects_err',
-        'lc_net_rerate',
-        'lc_net_rerate_err',
-        'lc_retime_step',
-        'lc_net_rerate_step',
-        'lc_factor',
-    )
 
     def __init__(self, file, regfile, bkregfile):
         """Initialize Image, run xselect to separate source and background events.
@@ -349,10 +334,10 @@ class Image:
             'no',
         ]
 
-    def _get_live_product_paths(self):
+    def _get_live_product_paths(self, file_path=None):
         """Return the 6 live output file paths ordered as lc, pi, evt pairs."""
 
-        base_dir = os.path.dirname(self.file)
+        base_dir = os.path.dirname(self.file if file_path is None else os.path.abspath(file_path))
         curve_savepath = base_dir + f'/{self.prefix}curve'
         spectra_savepath = base_dir + f'/{self.prefix}spectra'
         events_savepath = base_dir + f'/{self.prefix}events'
@@ -366,11 +351,92 @@ class Image:
             events_savepath + '/bkg.evt',
         )
 
-    def _init_xselect(self):
+    def _get_commit_removal_paths(self, file_path=None):
+        """Return auxiliary stale product paths removed atomically on commit."""
+
+        return ()
+
+    def _clear_lc_grid_state(self):
+        """Clear grid-bound explicit light-curve results without dropping base caches."""
+
+        clear_curve_result(self, ExposureRebinCurveResult)
+
+    def _on_region_commit(self):
+        """Clear memoized properties and grid-bound explicit light-curve state."""
 
         clear_memoized_property(self)
+        self._clear_lc_grid_state()
 
-        live_outputs = self._get_live_product_paths()
+    def _init_xselect(self, file_path=None):
+
+        target_file = self._file if file_path is None else file_path
+        target_abs = os.path.abspath(target_file)
+        base_dir = os.path.dirname(target_abs)
+        live_outputs = self._get_live_product_paths(target_abs)
+
+        with tempfile.TemporaryDirectory(prefix='heapy_xsel_') as tmpdir:
+            cand_outputs = (
+                os.path.join(tmpdir, 'src.lc'),
+                os.path.join(tmpdir, 'bkg.lc'),
+                os.path.join(tmpdir, 'src.pi'),
+                os.path.join(tmpdir, 'bkg.pi'),
+                os.path.join(tmpdir, 'src.evt'),
+                os.path.join(tmpdir, 'bkg.evt'),
+            )
+            commands = self._build_xselect_commands(
+                base_dir, os.path.basename(target_abs), self.regfile, self.bkregfile, cand_outputs
+            )
+            stdout, stderr = self._run_xselect(commands)
+
+            missing = [path for path in cand_outputs if not os.path.exists(path)]
+            if missing:
+                detail = (stderr or stdout).strip()
+                raise RuntimeError(f'xselect did not create expected outputs {missing}: {detail}')
+
+            for lc_path in (cand_outputs[0], cand_outputs[1]):
+                with fits.open(lc_path) as lc_hdu:
+                    _ = len(lc_hdu)
+
+            with fits.open(cand_outputs[2]) as src_hdu:
+                cand_src_backscale = float(src_hdu['SPECTRUM'].header['BACKSCAL'])
+
+            with fits.open(cand_outputs[3]) as bkg_hdu:
+                cand_bkg_backscale = float(bkg_hdu['SPECTRUM'].header['BACKSCAL'])
+
+            if not (np.isfinite(cand_src_backscale) and np.isfinite(cand_bkg_backscale)):
+                raise ValueError(
+                    f'BACKSCAL must be finite, got src={cand_src_backscale}, '
+                    f'bkg={cand_bkg_backscale}'
+                )
+            if cand_src_backscale <= 0:
+                raise ValueError(f'src_backscale must be positive, got {cand_src_backscale}')
+            if cand_bkg_backscale <= 0:
+                raise ValueError(f'bkg_backscale must be positive, got {cand_bkg_backscale}')
+
+            cand_backscale = cand_src_backscale / cand_bkg_backscale
+
+            with fits.open(target_abs) as hdu:
+                cand_event = table.Table.read(hdu['EVENTS'])
+                cand_gti = table.Table.read(hdu['GTI'])
+                cand_mintime = float(hdu['EVENTS'].header['TSTART'])
+
+            with fits.open(cand_outputs[4]) as src_hdu:
+                cand_src_event = table.Table.read(src_hdu['EVENTS'])
+
+            with fits.open(cand_outputs[5]) as bkg_hdu:
+                cand_bkg_event = table.Table.read(bkg_hdu['EVENTS'])
+
+            cand_filter = Filter(cand_event)
+            cand_src_filter = Filter(cand_src_event)
+            cand_bkg_filter = Filter(cand_bkg_event)
+
+            _stage_and_replace_files(
+                cand_outputs,
+                live_outputs,
+                remove_targets=self._get_commit_removal_paths(target_abs),
+            )
+
+        self._file = target_file
         (
             self.src_curvefile,
             self.bkg_curvefile,
@@ -379,68 +445,24 @@ class Image:
             self.src_evtfile,
             self.bkg_evtfile,
         ) = live_outputs
+        self.src_backscale = cand_src_backscale
+        self.bkg_backscale = cand_bkg_backscale
+        self.backscale = cand_backscale
 
-        for out_dir in {os.path.dirname(path) for path in live_outputs}:
-            os.makedirs(out_dir, exist_ok=True)
-
-        for out_file in live_outputs:
-            if os.path.exists(out_file):
-                os.remove(out_file)
-
-        base_dir = os.path.dirname(self.file)
-        commands = self._build_xselect_commands(
-            base_dir, os.path.basename(self.file), self.regfile, self.bkregfile, live_outputs
-        )
-
-        stdout, stderr = self._run_xselect(commands)
-
-        missing = [path for path in live_outputs if not os.path.exists(path)]
-        if missing:
-            detail = (stderr or stdout).strip()
-            raise RuntimeError(f'xselect did not create expected outputs {missing}: {detail}')
-
-        with fits.open(self.src_specfile) as src_hdu:
-            self.src_backscale = float(src_hdu['SPECTRUM'].header['BACKSCAL'])
-
-        with fits.open(self.bkg_specfile) as bkg_hdu:
-            self.bkg_backscale = float(bkg_hdu['SPECTRUM'].header['BACKSCAL'])
-
-        if self.bkg_backscale <= 0:
-            raise ValueError(f'bkg_backscale must be positive, got {self.bkg_backscale}')
-
-        self.backscale = self.src_backscale / self.bkg_backscale
-
-        with fits.open(self.file) as hdu:
-            self._event = table.Table.read(hdu['EVENTS'])
-            self._gti = table.Table.read(hdu['GTI'])
-            self._mintime = float(hdu['EVENTS'].header['TSTART'])
-            self._filter = Filter(self._event)
-
-        with fits.open(self.src_evtfile) as src_hdu:
-            self._src_event = table.Table.read(src_hdu['EVENTS'])
-            self._src_filter = Filter(self._src_event)
-
-        with fits.open(self.bkg_evtfile) as bkg_hdu:
-            self._bkg_event = table.Table.read(bkg_hdu['EVENTS'])
-            self._bkg_filter = Filter(self._bkg_event)
-
+        self._event = cand_event
+        self._gti = cand_gti
+        self._mintime = cand_mintime
+        self._src_event = cand_src_event
+        self._bkg_event = cand_bkg_event
+        self._filter = cand_filter
+        self._src_filter = cand_src_filter
+        self._bkg_filter = cand_bkg_filter
         self._filter_info = {'time': None, 'pi': None, 'tag': None}
         self._time_filter = None
         self._pi_filter = None
         self._slice_met_range = None
 
-    def _get_commit_removal_paths(self):
-        """Return auxiliary stale product paths removed atomically on commit."""
-
-        return ()
-
-    def _on_region_commit(self):
-        """Clear memoized properties and non-memoized derived curve attributes."""
-
-        clear_memoized_property(self)
-        for attr_name in self._DERIVED_LC_ATTRS:
-            if attr_name in self.__dict__:
-                delattr(self, attr_name)
+        self._on_region_commit()
 
     def _cleanup_unused_rollback_snapshots(self):
         """Delete managed rollback snapshots no longer referenced by live paths."""
@@ -824,15 +846,11 @@ class Image:
     def file(self, new_file):
 
         validate_required_paths(file=new_file)
-        old_file = self._file
-        self._file = new_file
-        try:
-            self._init_xselect()
-        except Exception:
-            self._file = old_file
-            raise
+        self._init_xselect(file_path=new_file)
 
-    def _update_filter(self, filter_info=None):
+    def _update_filter(
+        self, filter_info=None, *, time_filter=_UNSET, timezero=_UNSET, pi_filter=_UNSET
+    ):
 
         target_info = self._filter_info if filter_info is None else filter_info
         cand_filters = (Filter(self._event), Filter(self._src_event), Filter(self._bkg_event))
@@ -842,7 +860,14 @@ class Image:
 
         self._filter_info = dict(target_info)
         self._filter, self._src_filter, self._bkg_filter = cand_filters
+        if time_filter is not self._UNSET:
+            self._time_filter = time_filter
+        if timezero is not self._UNSET:
+            self._timezero = timezero
+        if pi_filter is not self._UNSET:
+            self._pi_filter = pi_filter
         clear_memoized_property(self)
+        self._clear_lc_grid_state()
 
     def _update_region_attr(self, attr_name, new_value):
         """Atomically update a region attribute via candidate extraction and rollback."""
@@ -1027,6 +1052,7 @@ class Image:
             self._slice_met_range = (max(prev_slice[0], met_t1), min(prev_slice[1], met_t2))
 
         clear_memoized_property(self)
+        self._clear_lc_grid_state()
 
     def _utc_to_met(self, utc):
         """Convert a UTC string to mission elapsed time (MET) seconds.
@@ -1088,10 +1114,7 @@ class Image:
 
         cand_info = dict(self._filter_info)
         cand_info['time'] = expr
-        self._update_filter(cand_info)
-
-        self._time_filter = t1t2
-        self._timezero = timezero
+        self._update_filter(cand_info, time_filter=t1t2, timezero=timezero)
 
     def filter_pi(self, p1p2=None):
         """Apply a reversible PI channel range filter to all event tables.
@@ -1114,9 +1137,7 @@ class Image:
 
         cand_info = dict(self._filter_info)
         cand_info['pi'] = expr
-        self._update_filter(cand_info)
-
-        self._pi_filter = p1p2
+        self._update_filter(cand_info, pi_filter=p1p2)
 
     def filter(self, expr):
         """Apply an arbitrary boolean expression filter to all event tables.
@@ -1136,38 +1157,51 @@ class Image:
         return self._filter_info
 
     @memoized_property()
-    def time_filter(self):
-        """Return the active time-filter window ``[t1, t2]`` in seconds.
-
-        When no time filter is set, returns the floored/ceiled span of the
-        full event table relative to ``timezero``.
-        """
+    def _time_filter_bounds(self):
 
         if self._filter_info['time'] is None:
             if len(self._event) == 0:
                 raise ValueError('event table is empty')
 
-            return [
-                np.floor(np.min(self._event['TIME'])) - self.timezero,
-                np.ceil(np.max(self._event['TIME'])) - self.timezero,
-            ]
+            return (
+                float(np.floor(np.min(self._event['TIME'])) - self.timezero),
+                float(np.ceil(np.max(self._event['TIME'])) - self.timezero),
+            )
         else:
-            return self._time_filter
+            return tuple(self._time_filter)
+
+    @property
+    def time_filter(self):
+        """Return a copy of the active time-filter window ``[t1, t2]`` in seconds.
+
+        When no time filter is set, returns the floored/ceiled span of the
+        full event table relative to ``timezero``. Mutating the returned list
+        does not modify this instance; use :meth:`filter_time` to update it.
+        """
+
+        return list(self._time_filter_bounds)
 
     @memoized_property()
-    def pi_filter(self):
-        """Return the active PI filter window ``[p1, p2]``.
-
-        When no PI filter is set, returns the full PI range of the event table.
-        """
+    def _pi_filter_bounds(self):
 
         if self._filter_info['pi'] is None:
             if len(self._event) == 0:
                 raise ValueError('event table is empty')
 
-            return [np.min(self._event['PI']), np.max(self._event['PI'])]
+            return (np.min(self._event['PI']), np.max(self._event['PI']))
         else:
-            return self._pi_filter
+            return tuple(self._pi_filter)
+
+    @property
+    def pi_filter(self):
+        """Return a copy of the active PI filter window ``[p1, p2]``.
+
+        When no PI filter is set, returns the full PI range of the event
+        table. Mutating the returned list does not modify this instance;
+        use :meth:`filter_pi` to update it.
+        """
+
+        return list(self._pi_filter_bounds)
 
     def extract_image(self, savepath='./image', show=False, std=False, ploter='plotly'):
         """Extract a detector image and write its figure, JSON data, and FITS file.
@@ -1267,26 +1301,23 @@ class Image:
 
     @property
     def lc_t1t2(self):
-        """Return the light curve time window ``[t1, t2]`` in seconds.
+        """Return a copy of the light curve time window ``[t1, t2]`` in seconds.
 
         Falls back to ``time_filter`` when ``_lc_t1t2`` has not been set
-        or is ``None``.
+        or is ``None``. Mutating the returned list does not modify this
+        instance; assign via the ``lc_t1t2`` setter to update it.
         """
 
-        try:
-            _ = self._lc_t1t2
-        except AttributeError:
-            return self.time_filter
+        if getattr(self, '_lc_t1t2', None) is not None:
+            return list(self._lc_t1t2)
         else:
-            if self._lc_t1t2 is not None:
-                return self._lc_t1t2
-            else:
-                return self.time_filter
+            return self.time_filter
 
     @lc_t1t2.setter
     def lc_t1t2(self, new_lc_t1t2):
 
         self._lc_t1t2 = parse_range('lc_t1t2', new_lc_t1t2, allow_none=True)
+        self._clear_lc_grid_state()
 
     @property
     def lc_interval(self):
@@ -1317,6 +1348,7 @@ class Image:
         self._lc_binsize = validate_scalar(
             'lc_binsize', new_lc_binsize, float, allow_none=True, gt=0.0
         )
+        self._clear_lc_grid_state()
 
     @property
     def lc_params(self):
@@ -1324,7 +1356,12 @@ class Image:
 
         return (self.lc_t1t2, self.lc_binsize)
 
-    @memoized_property(lambda self: self.lc_params)
+    @property
+    def _lc_cache_params(self):
+
+        return (*self.lc_params, self.timezero)
+
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_src_ts(self):
         """Return source-region event times within the light curve window in seconds."""
 
@@ -1332,7 +1369,7 @@ class Image:
 
         return self.src_ts[idx]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_bkg_ts(self):
         """Return background-region event times within the light curve window in seconds."""
 
@@ -1340,7 +1377,7 @@ class Image:
 
         return self.bkg_ts[idx]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_bins(self):
         """Return the light curve bin edges array in seconds."""
 
@@ -1353,7 +1390,7 @@ class Image:
 
         return np.arange(self.lc_t1t2[0], self.lc_t1t2[1] + tol, self.lc_binsize)
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_bin_list(self):
         """Return light curve bin boundaries as an (N, 2) array in seconds."""
 
@@ -1361,7 +1398,7 @@ class Image:
 
         return np.vstack((lbins, rbins)).T
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_mask(self):
         """Return a boolean mask selecting bins that fall entirely within a GTI."""
 
@@ -1378,13 +1415,13 @@ class Image:
             axis=1,
         )
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_mask_bin_list(self):
         """Return light curve bins restricted to GTI-covered intervals."""
 
         return self.lc_bin_list[self.lc_mask]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_exps(self):
         """Return the exposure per light curve bin in seconds.
 
@@ -1395,25 +1432,25 @@ class Image:
 
         return np.asarray(self.lc_bin_list[:, 1] - self.lc_bin_list[:, 0], dtype=float)
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_mask_exps(self):
         """Return GTI-masked light curve exposures in seconds."""
 
         return self.lc_exps[self.lc_mask]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_time(self):
         """Return light curve bin center times in seconds."""
 
         return np.mean(self.lc_bin_list, axis=1)
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_mask_time(self):
         """Return GTI-masked light curve bin center times in seconds."""
 
         return self.lc_time[self.lc_mask]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_time_err(self):
         """Return half-widths of light curve bins in seconds."""
 
@@ -1421,157 +1458,157 @@ class Image:
 
         return (rbins - lbins) / 2
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_mask_time_err(self):
         """Return GTI-masked light curve bin half-widths in seconds."""
 
         return self.lc_time_err[self.lc_mask]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_src_cts(self):
         """Return source counts per light curve bin."""
 
         return np.histogram(self.lc_src_ts, bins=self.lc_bins)[0]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_mask_src_cts(self):
         """Return GTI-masked source counts per light curve bin."""
 
         return self.lc_src_cts[self.lc_mask]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_src_cts_err(self):
         """Return Poisson 1-sigma uncertainties on source counts per bin."""
 
         return np.sqrt(self.lc_src_cts)
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_mask_src_cts_err(self):
         """Return GTI-masked Poisson 1-sigma uncertainties on source counts."""
 
         return self.lc_src_cts_err[self.lc_mask]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_src_rate(self):
         """Return source count rate per bin in counts per second."""
 
         return self.lc_src_cts / self.lc_exps
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_mask_src_rate(self):
         """Return GTI-masked source count rate in counts per second."""
 
         return self.lc_src_rate[self.lc_mask]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_src_rate_err(self):
         """Return 1-sigma uncertainty on source count rate in counts per second."""
 
         return self.lc_src_cts_err / self.lc_exps
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_mask_src_rate_err(self):
         """Return GTI-masked 1-sigma uncertainty on source count rate."""
 
         return self.lc_src_rate_err[self.lc_mask]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_bkg_cts(self):
         """Return background counts per light curve bin."""
 
         return np.histogram(self.lc_bkg_ts, bins=self.lc_bins)[0]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_mask_bkg_cts(self):
         """Return GTI-masked background counts per light curve bin."""
 
         return self.lc_bkg_cts[self.lc_mask]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_bkg_cts_err(self):
         """Return Poisson 1-sigma uncertainties on background counts per bin."""
 
         return np.sqrt(self.lc_bkg_cts)
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_mask_bkg_cts_err(self):
         """Return GTI-masked Poisson 1-sigma uncertainties on background counts."""
 
         return self.lc_bkg_cts_err[self.lc_mask]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_bkg_rate(self):
         """Return background count rate scaled to the source region in counts per second."""
 
         return self.lc_bkg_cts / self.lc_exps * self.backscale
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_mask_bkg_rate(self):
         """Return GTI-masked scaled background rate in counts per second."""
 
         return self.lc_bkg_rate[self.lc_mask]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_bkg_rate_err(self):
         """Return 1-sigma uncertainty on the scaled background rate in counts per second."""
 
         return self.lc_bkg_cts_err / self.lc_exps * self.backscale
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_mask_bkg_rate_err(self):
         """Return GTI-masked 1-sigma uncertainty on scaled background rate."""
 
         return self.lc_bkg_rate_err[self.lc_mask]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_net_rate(self):
         """Return background-subtracted net count rate in counts per second."""
 
         return self.lc_src_rate - self.lc_bkg_rate
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_mask_net_rate(self):
         """Return GTI-masked net count rate in counts per second."""
 
         return self.lc_net_rate[self.lc_mask]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_net_rate_err(self):
         """Return 1-sigma uncertainty on net count rate in counts per second."""
 
         return np.sqrt(self.lc_src_rate_err**2 + self.lc_bkg_rate_err**2)
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_mask_net_rate_err(self):
         """Return GTI-masked 1-sigma uncertainty on net count rate."""
 
         return self.lc_net_rate_err[self.lc_mask]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_net_cts(self):
         """Return net (background-subtracted) counts per light curve bin."""
 
         return self.lc_net_rate * self.lc_exps
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_mask_net_cts(self):
         """Return GTI-masked net counts per light curve bin."""
 
         return self.lc_net_cts[self.lc_mask]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_net_cts_err(self):
         """Return 1-sigma uncertainty on net counts per light curve bin."""
 
         return self.lc_net_rate_err * self.lc_exps
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_mask_net_cts_err(self):
         """Return GTI-masked 1-sigma uncertainty on net counts per bin."""
 
         return self.lc_net_cts_err[self.lc_mask]
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_net_ccts(self):
         """Return cumulative net counts over all light curve bins."""
 
@@ -1816,9 +1853,6 @@ class Image:
         check_ploter(ploter)
         savepath = os.path.abspath(savepath)
 
-        if not os.path.exists(savepath):
-            os.makedirs(savepath)
-
         if len(self.lc_bin_list) == 0:
             raise ValueError('no light curve bins available to rebin')
 
@@ -1829,12 +1863,12 @@ class Image:
         tranges = normalize_rebin_tranges(tranges, default_span=default_span)
         tranges = [] if len(self.gti) == 0 else intersection(tranges, self.gti)
 
-        lc_rebin_list = []
-        lc_reexps = []
-        lc_src_rects = []
-        lc_src_rects_err = []
-        lc_bkg_rebcts = []
-        lc_bkg_rebcts_err = []
+        rebin_lists = []
+        reexps_list = []
+        src_rects_list = []
+        src_rects_err_list = []
+        bkg_rebcts_list = []
+        bkg_rebcts_err_list = []
         tol = max(1e-6 * self.lc_binsize, calc_met_ulp_tol(self.timezero))
 
         for trange in tranges:
@@ -1865,35 +1899,51 @@ class Image:
             cum_exp = np.concatenate(([0.0], np.cumsum(seg_exps, dtype=float)))
             new_exps = cum_exp[i1] - cum_exp[i0]
 
-            lc_rebin_list.append(new_bins)
-            lc_reexps.append(new_exps)
-            lc_src_rects.append(new_cts)
-            lc_src_rects_err.append(new_cts_err)
-            lc_bkg_rebcts.append(new_bcts)
-            lc_bkg_rebcts_err.append(new_bcts_err)
+            rebin_lists.append(new_bins)
+            reexps_list.append(new_exps)
+            src_rects_list.append(new_cts)
+            src_rects_err_list.append(new_cts_err)
+            bkg_rebcts_list.append(new_bcts)
+            bkg_rebcts_err_list.append(new_bcts_err)
 
-        if not lc_rebin_list:
+        if not rebin_lists:
             raise ValueError('no light curve bins fall within the selected tranges/GTI')
 
-        self.lc_rebin_list = np.vstack(lc_rebin_list)
-        self.lc_reexps = np.hstack(lc_reexps)
-        self.lc_src_rects = np.hstack(lc_src_rects)
-        self.lc_src_rects_err = np.hstack(lc_src_rects_err)
-        self.lc_bkg_rebcts = np.hstack(lc_bkg_rebcts)
-        self.lc_bkg_rebcts_err = np.hstack(lc_bkg_rebcts_err)
+        lc_rebin_list = np.vstack(rebin_lists)
+        lc_reexps = np.hstack(reexps_list)
+        lc_src_rects = np.hstack(src_rects_list)
+        lc_src_rects_err = np.hstack(src_rects_err_list)
+        lc_bkg_rebcts = np.hstack(bkg_rebcts_list)
+        lc_bkg_rebcts_err = np.hstack(bkg_rebcts_err_list)
 
-        self.lc_retime = np.mean(self.lc_rebin_list, axis=1)
-        self.lc_rebinsize = self.lc_rebin_list[:, 1] - self.lc_rebin_list[:, 0]
-        self.lc_retime_err = self.lc_rebinsize / 2
-        self.lc_net_rects = self.lc_src_rects - self.lc_bkg_rebcts * self.backscale
-        self.lc_net_rects_err = np.sqrt(
-            self.lc_src_rects_err**2 + (self.lc_bkg_rebcts_err * self.backscale) ** 2
+        lc_retime, lc_rebinsize, lc_retime_err, lc_retime_step = build_rebin_grid(lc_rebin_list)
+        lc_net_rects = lc_src_rects - lc_bkg_rebcts * self.backscale
+        lc_net_rects_err = np.sqrt(lc_src_rects_err**2 + (lc_bkg_rebcts_err * self.backscale) ** 2)
+        lc_net_rerate = lc_net_rects / lc_reexps
+        lc_net_rerate_err = lc_net_rects_err / lc_reexps
+        lc_net_rerate_step = np.repeat(lc_net_rerate, 2)
+
+        result = ExposureRebinCurveResult(
+            lc_rebin_list=lc_rebin_list,
+            lc_reexps=lc_reexps,
+            lc_src_rects=lc_src_rects,
+            lc_src_rects_err=lc_src_rects_err,
+            lc_bkg_rebcts=lc_bkg_rebcts,
+            lc_bkg_rebcts_err=lc_bkg_rebcts_err,
+            lc_retime=lc_retime,
+            lc_rebinsize=lc_rebinsize,
+            lc_retime_err=lc_retime_err,
+            lc_net_rects=lc_net_rects,
+            lc_net_rects_err=lc_net_rects_err,
+            lc_net_rerate=lc_net_rerate,
+            lc_net_rerate_err=lc_net_rerate_err,
+            lc_retime_step=lc_retime_step,
+            lc_net_rerate_step=lc_net_rerate_step,
         )
-        self.lc_net_rerate = self.lc_net_rects / self.lc_reexps
-        self.lc_net_rerate_err = self.lc_net_rects_err / self.lc_reexps
+        self.__dict__.update(vars(result))
 
-        self.lc_retime_step = self.lc_rebin_list.flatten()
-        self.lc_net_rerate_step = np.repeat(self.lc_net_rerate, 2)
+        if not os.path.exists(savepath):
+            os.makedirs(savepath)
 
         plot_pipe_rebin_curve(
             self.lc_rebin_list,
@@ -2783,24 +2833,20 @@ class swiftImage(Image):
 
         self._init_xselect()
 
-    def _get_commit_removal_paths(self):
+    def _get_commit_removal_paths(self, file_path=None):
         """Return Swift correction product paths cleared atomically on commit."""
 
-        curve_savepath = os.path.dirname(self.file) + f'/{self.prefix}curve'
+        base_dir = os.path.dirname(self.file if file_path is None else os.path.abspath(file_path))
+        curve_savepath = base_dir + f'/{self.prefix}curve'
 
         return tuple(os.path.join(curve_savepath, name) for name in self._CORR_PRODUCT_NAMES)
 
-    def _clear_corr_products(self):
+    def _clear_lc_grid_state(self):
+        """Clear rebinned results, grid-matched correction factors, and exposure cache."""
 
-        for path in self._get_commit_removal_paths():
-            if os.path.exists(path):
-                os.remove(path)
-        clear_memoized_property(self)
-
-    def _init_xselect(self):
-
-        self._clear_corr_products()
-        super()._init_xselect()
+        super()._clear_lc_grid_state()
+        vars(self).pop('lc_factor', None)
+        clear_memoized_property(self, 'lc_exps')
 
     @classmethod
     def _selector_defaults_from_init(cls, init_kwargs):
@@ -2869,6 +2915,14 @@ class swiftImage(Image):
 
         return cls(file, regfile, bkregfile, attfile, xhdfile, mode)
 
+    def _update_corr_input(self, attr_name, key, new_value):
+
+        validate_required_paths(**{key: new_value})
+        _stage_and_replace_files((), (), remove_targets=self._get_commit_removal_paths())
+        setattr(self, attr_name, new_value)
+        clear_memoized_property(self)
+        self._clear_lc_grid_state()
+
     @property
     def attfile(self):
         """Return the absolute path to the Swift attitude file."""
@@ -2878,9 +2932,7 @@ class swiftImage(Image):
     @attfile.setter
     def attfile(self, new_attfile):
 
-        validate_required_paths(attfile=new_attfile)
-        self._attfile = new_attfile
-        self._clear_corr_products()
+        self._update_corr_input('_attfile', 'attfile', new_attfile)
 
     @property
     def xhdfile(self):
@@ -2891,9 +2943,7 @@ class swiftImage(Image):
     @xhdfile.setter
     def xhdfile(self, new_xhdfile):
 
-        validate_required_paths(xhdfile=new_xhdfile)
-        self._xhdfile = new_xhdfile
-        self._clear_corr_products()
+        self._update_corr_input('_xhdfile', 'xhdfile', new_xhdfile)
 
     @property
     def mode(self):
@@ -2924,7 +2974,7 @@ class swiftImage(Image):
 
         return 'xrt_psf.cod'
 
-    @memoized_property(lambda self: self.lc_params)
+    @memoized_property(lambda self: self._lc_cache_params)
     def lc_exps(self):
         """Return vignetting-corrected exposure per light curve bin in seconds.
 
@@ -2977,14 +3027,16 @@ class swiftImage(Image):
         lc_met = self.lc_time + self.timezero
         idx = np.searchsorted(time_10s, lc_met, side='right') - 1
         idx = np.clip(idx, 0, len(factor_10s) - 1)
-        self.lc_factor = factor_10s[idx]
+        cand_factor = factor_10s[idx]
 
-        if not (np.all(np.isfinite(self.lc_factor)) and np.all(self.lc_factor > 0)):
+        if not (np.all(np.isfinite(cand_factor)) and np.all(cand_factor > 0)):
             raise ValueError('non-positive or non-finite CORRFACT values in LCCORRFACT')
 
         bin_widths = np.asarray(self.lc_bin_list[:, 1] - self.lc_bin_list[:, 0], dtype=float)
+        exps = bin_widths / cand_factor
+        self.lc_factor = cand_factor
 
-        return bin_widths / self.lc_factor
+        return exps
 
     def _resolve_xrtvsub(self, date_time):
         """Resolve Swift/XRT substrate voltage (0 or 6) from FITS header or epoch."""

@@ -12,7 +12,9 @@ Example:
     pipe.extract_spectrum(savepath='./output/spectrum')
 """
 
+from dataclasses import dataclass
 import os
+import tempfile
 
 from astropy.io import fits
 import numpy as np
@@ -25,16 +27,76 @@ from ..util.plot import check_ploter
 from ..util.time import swift_met_to_utc, swift_utc_to_met
 from ..util.tools import clear_memoized_property, memoized_property, validate_scalar
 from .pipe_util import (
+    RebinCurveResult,
+    build_rebin_grid,
     calc_met_ulp_tol,
+    clear_curve_result,
     format_slice_names,
     normalize_rebin_tranges,
     parse_range,
     plot_pipe_curves,
     plot_pipe_rebin_curve,
     run_headas_command,
+    validate_bin_edges_2d,
+    validate_curve_array,
     validate_required_paths,
     validate_spec_slices,
 )
+
+
+@dataclass(frozen=True, eq=False, kw_only=True)
+class BatCurveResult:
+    """Validated temporary record for the 11 BAT base light-curve fields.
+
+    Permits ``NaN`` entries at unobserved time-gap bins and negative net
+    count rates while rejecting non-monotonic bin edges, shape mismatches,
+    negative finite uncertainties, and ``+/-inf`` values.
+    """
+
+    lcfile: str
+    ngoodpix: int | float
+    _extracted_lc_params: tuple
+    lc_time: np.ndarray
+    lc_bins: np.ndarray
+    lc_bin_list: np.ndarray
+    lc_net_rate: np.ndarray
+    lc_net_rate_err: np.ndarray
+    lc_net_cts: np.ndarray
+    lc_net_cts_err: np.ndarray
+    lc_net_crate: np.ndarray
+
+    def __post_init__(self):
+
+        if not isinstance(self.lcfile, str) or not self.lcfile:
+            raise ValueError('lcfile must be a non-empty string')
+        validate_scalar('ngoodpix', self.ngoodpix, float, ge=0.0)
+        if not isinstance(self._extracted_lc_params, tuple) or len(self._extracted_lc_params) != 4:
+            raise ValueError('_extracted_lc_params must be a 4-tuple')
+
+        n_bins = validate_bin_edges_2d('lc_bin_list', self.lc_bin_list)
+        shape_1d = (n_bins,)
+
+        validate_curve_array('lc_bins', self.lc_bins, (n_bins + 1,))
+        if not np.all(np.diff(self.lc_bins) > 0.0):
+            raise ValueError('lc_bins must be strictly increasing')
+        validate_curve_array('lc_time', self.lc_time, shape_1d)
+        validate_curve_array('lc_net_rate', self.lc_net_rate, shape_1d, allow_nan=True)
+        validate_curve_array(
+            'lc_net_rate_err',
+            self.lc_net_rate_err,
+            shape_1d,
+            allow_nan=True,
+            non_negative=True,
+        )
+        validate_curve_array('lc_net_cts', self.lc_net_cts, shape_1d, allow_nan=True)
+        validate_curve_array(
+            'lc_net_cts_err',
+            self.lc_net_cts_err,
+            shape_1d,
+            allow_nan=True,
+            non_negative=True,
+        )
+        validate_curve_array('lc_net_crate', self.lc_net_crate, shape_1d)
 
 
 class batPipe:
@@ -68,30 +130,6 @@ class batPipe:
         >>> pipe = batPipe.from_batobs('00012345678')
         >>> pipe.extract_curve(savepath='./lc')
     """
-
-    _LC_ATTRS = (
-        'lcfile',
-        'lc_time',
-        'lc_net_rate',
-        'lc_net_rate_err',
-        'lc_net_cts',
-        'lc_net_cts_err',
-        'lc_net_crate',
-        'lc_bins',
-        'lc_bin_list',
-        'ngoodpix',
-        '_extracted_lc_params',
-        'lc_rebin_list',
-        'lc_net_rects',
-        'lc_net_rects_err',
-        'lc_retime',
-        'lc_rebinsize',
-        'lc_retime_err',
-        'lc_net_rerate',
-        'lc_net_rerate_err',
-        'lc_retime_step',
-        'lc_net_rerate_step',
-    )
 
     def __init__(
         self, ufevtfile=None, caldbfile=None, detmaskfile=None, attfile=None, auxfile=None
@@ -131,9 +169,9 @@ class batPipe:
 
     def _clear_lc_state(self):
 
-        for attr in self._LC_ATTRS:
-            if attr in self.__dict__:
-                del self.__dict__[attr]
+        clear_curve_result(self, BatCurveResult)
+        clear_curve_result(self, RebinCurveResult)
+        clear_memoized_property(self, 'lc_gs')
 
     def _run_commands(self, commands):
 
@@ -528,50 +566,47 @@ class batPipe:
 
     @property
     def time_filter(self):
-        """Return the active time filter as ``[t1, t2]`` relative to ``timezero``.
+        """Return a copy of the active time filter ``[t1, t2]`` relative to ``timezero``.
 
         Falls back to the full observation span ``[tstart, tstop]`` (shifted by
         ``timezero``) when no filter has been set or when it was explicitly
-        cleared to ``None``.
+        cleared to ``None``. Mutating the returned list does not modify this
+        instance; use :meth:`filter_time` to update it.
         """
 
-        try:
-            if self._time_filter is None:
-                return [self.tstart - self.timezero, self.tstop - self.timezero]
-            else:
-                return self._time_filter
-        except AttributeError:
+        if getattr(self, '_time_filter', None) is not None:
+            return list(self._time_filter)
+        else:
             return [self.tstart - self.timezero, self.tstop - self.timezero]
 
     @property
     def energy_filter(self):
-        """Return the active energy filter as ``[e1, e2]`` in keV (default ``[15, 350]``)."""
+        """Return a copy of the active energy filter ``[e1, e2]`` in keV.
 
-        try:
-            if self._energy_filter is None:
-                return [15, 350]
-            else:
-                return self._energy_filter
-        except AttributeError:
+        Defaults to ``[15, 350]`` when unset or cleared to ``None``. Mutating
+        the returned list does not modify this instance; use
+        :meth:`filter_energy` to update it.
+        """
+
+        if getattr(self, '_energy_filter', None) is not None:
+            return list(self._energy_filter)
+        else:
             return [15, 350]
 
     @property
     def lc_t1t2(self):
-        """Return the time range used for light curve extraction.
+        """Return a copy of the time range used for light curve extraction.
 
         Falls back to ``time_filter`` when no explicit light curve interval
-        has been set or when it was cleared to ``None``.
+        has been set or when it was cleared to ``None``. Mutating the returned
+        list does not modify this instance; assign via the ``lc_t1t2`` setter
+        to update it.
         """
 
-        try:
-            _ = self._lc_t1t2
-        except AttributeError:
-            return self.time_filter
+        if getattr(self, '_lc_t1t2', None) is not None:
+            return list(self._lc_t1t2)
         else:
-            if self._lc_t1t2 is not None:
-                return self._lc_t1t2
-            else:
-                return self.time_filter
+            return self.time_filter
 
     @lc_t1t2.setter
     def lc_t1t2(self, new_lc_t1t2):
@@ -647,15 +682,16 @@ class batPipe:
 
         self._gs_sigma = validate_scalar('gs_sigma', new_gs_sigma, float, gt=0.0)
 
-    def _run_batbinevt_curve(self, std=False):
+    def _run_batbinevt_curve(self, std=False, outfile=None):
 
+        target_lcfile = self.lcfile if outfile is None else outfile
         commands = [
             'batbinevt',
             f'detmask={self.maskfile}',
             f'tstart={self.lc_tstart}',
             f'tstop={self.lc_tstop}',
             f'infile={self.ufevtfile}',
-            f'outfile={self.lcfile}',
+            f'outfile={target_lcfile}',
             'outtype=lc',
             f'timedel={self.lc_binsize}',
             'timebinalg=uniform',
@@ -676,83 +712,106 @@ class batPipe:
             float(self.timezero),
         )
 
+    def _ensure_curve(self, std=False):
+
+        if std or getattr(self, '_extracted_lc_params', None) != self._lc_params:
+            self._extract_curve(std=std)
+
     def _extract_curve(self, std=False):
 
-        self.lcfile = self.general_savepath + '/grb.lc'
+        live_lcfile = self.general_savepath + '/grb.lc'
+        os.makedirs(self.general_savepath, exist_ok=True)
 
-        if os.path.exists(self.lcfile):
-            os.remove(self.lcfile)
+        with tempfile.TemporaryDirectory(dir=self.general_savepath, prefix='.heapy_lc_') as tmpdir:
+            cand_lcfile = os.path.join(tmpdir, 'grb.lc')
+            self._run_batbinevt_curve(std=std, outfile=cand_lcfile)
 
-        self._run_batbinevt_curve(std=std)
+            if not os.path.exists(cand_lcfile):
+                raise RuntimeError(f'batbinevt did not create light curve file {cand_lcfile}')
 
-        if not os.path.exists(self.lcfile):
-            raise RuntimeError(f'batbinevt did not create light curve file {self.lcfile}')
+            with fits.open(cand_lcfile) as lc_hdu:
+                rate_hdu = lc_hdu['RATE']
+                raw_time = np.array(rate_hdu.data['TIME'], dtype=float) - self.timezero
+                raw_rate = np.array(rate_hdu.data['RATE'], dtype=float)
+                raw_err = np.array(rate_hdu.data['ERROR'], dtype=float)
+                ngoodpix = rate_hdu.header['NGOODPIX']
+                timepixr = validate_scalar('TIMEPIXR', rate_hdu.header.get('TIMEPIXR', 0.0), float)
+                timedel = validate_scalar(
+                    'TIMEDEL', rate_hdu.header.get('TIMEDEL', self.lc_binsize), float, gt=0.0
+                )
 
-        with fits.open(self.lcfile) as lc_hdu:
-            rate_hdu = lc_hdu['RATE']
-            raw_time = np.array(rate_hdu.data['TIME'], dtype=float) - self.timezero
-            raw_rate = np.array(rate_hdu.data['RATE'], dtype=float)
-            raw_err = np.array(rate_hdu.data['ERROR'], dtype=float)
-            self.ngoodpix = rate_hdu.header['NGOODPIX']
-            timepixr = float(rate_hdu.header.get('TIMEPIXR', 0.0))
-            timedel = float(rate_hdu.header.get('TIMEDEL', self.lc_binsize))
+            if raw_time.size == 0:
+                raise ValueError('extracted BAT light curve is empty')
 
-        if raw_time.size == 0:
-            raise ValueError('extracted BAT light curve is empty')
+            # reconstruct true bin edges from FITS TIMEPIXR (0 = left edge, 0.5 = center)
+            # while scaling edge tolerance with MET ULP so sub-ms curves at ~7.5e8 s do not drift
+            lbins = raw_time - timepixr * timedel
+            rbins = lbins + timedel
+            edge_tol = max(1e-3 * timedel, calc_met_ulp_tol(self.timezero))
+            if lbins.size > 1 and np.any(lbins[1:] < rbins[:-1] - edge_tol):
+                raise ValueError('overlapping or unsorted BAT light curve bins')
 
-        # reconstruct true bin edges from FITS TIMEPIXR (0 = left edge, 0.5 = center)
-        # while scaling edge tolerance with MET ULP so sub-ms curves at ~7.5e8 s do not drift
-        lbins = raw_time - timepixr * timedel
-        rbins = lbins + timedel
-        edge_tol = max(1e-3 * timedel, calc_met_ulp_tol(self.timezero))
-        if lbins.size > 1 and np.any(lbins[1:] < rbins[:-1] - edge_tol):
-            raise ValueError('overlapping or unsorted BAT light curve bins')
+            gap_mask = (lbins[1:] - rbins[:-1]) > edge_tol if lbins.size > 1 else np.zeros(0, bool)
+            if lbins.size > 1:
+                # snap sub-edge_tol float jitter on contiguous joins so lc_bins stays monotonic
+                rbins[:-1] = np.where(~gap_mask, lbins[1:], rbins[:-1])
+            if np.any(rbins <= lbins):
+                raise ValueError('duplicate or non-positive-width bins in BAT light curve')
 
-        gap_mask = (lbins[1:] - rbins[:-1]) > edge_tol if lbins.size > 1 else np.zeros(0, bool)
-        if lbins.size > 1:
-            # snap sub-edge_tol float jitter on contiguous joins so lc_bins stays monotonic
-            rbins[:-1] = np.where(~gap_mask, lbins[1:], rbins[:-1])
-        if np.any(rbins <= lbins):
-            raise ValueError('duplicate or non-positive-width bins in BAT light curve')
+            gap_idx = np.where(gap_mask)[0]
+            if gap_idx.size > 0:
+                # insert one NaN gap bin per time break so lc_bins remains contiguous
+                new_lbins = []
+                new_rbins = []
+                new_rate = []
+                new_err = []
+                prev = 0
+                for idx in gap_idx:
+                    end = idx + 1
+                    new_lbins.append(lbins[prev:end])
+                    new_rbins.append(rbins[prev:end])
+                    new_rate.append(raw_rate[prev:end])
+                    new_err.append(raw_err[prev:end])
+                    new_lbins.append(np.array([rbins[idx]]))
+                    new_rbins.append(np.array([lbins[end]]))
+                    new_rate.append(np.array([np.nan]))
+                    new_err.append(np.array([np.nan]))
+                    prev = end
+                new_lbins.append(lbins[prev:])
+                new_rbins.append(rbins[prev:])
+                new_rate.append(raw_rate[prev:])
+                new_err.append(raw_err[prev:])
+                lbins = np.concatenate(new_lbins)
+                rbins = np.concatenate(new_rbins)
+                raw_rate = np.concatenate(new_rate)
+                raw_err = np.concatenate(new_err)
 
-        gap_idx = np.where(gap_mask)[0]
-        if gap_idx.size > 0:
-            # insert one NaN gap bin per time break so lc_bins remains contiguous
-            new_lbins = []
-            new_rbins = []
-            new_rate = []
-            new_err = []
-            prev = 0
-            for idx in gap_idx:
-                end = idx + 1
-                new_lbins.append(lbins[prev:end])
-                new_rbins.append(rbins[prev:end])
-                new_rate.append(raw_rate[prev:end])
-                new_err.append(raw_err[prev:end])
-                new_lbins.append(np.array([rbins[idx]]))
-                new_rbins.append(np.array([lbins[end]]))
-                new_rate.append(np.array([np.nan]))
-                new_err.append(np.array([np.nan]))
-                prev = end
-            new_lbins.append(lbins[prev:])
-            new_rbins.append(rbins[prev:])
-            new_rate.append(raw_rate[prev:])
-            new_err.append(raw_err[prev:])
-            lbins = np.concatenate(new_lbins)
-            rbins = np.concatenate(new_rbins)
-            raw_rate = np.concatenate(new_rate)
-            raw_err = np.concatenate(new_err)
+            lc_time = 0.5 * (lbins + rbins)
+            lc_bin_list = np.vstack((lbins, rbins)).T
+            lc_bins = np.append(lbins, rbins[-1])
+            lc_net_crate = np.nancumsum(raw_rate)
+            lc_net_cts = raw_rate * timedel
+            lc_net_cts_err = raw_err * timedel
 
-        self.lc_net_rate = raw_rate
-        self.lc_net_rate_err = raw_err
-        self.lc_time = 0.5 * (lbins + rbins)
-        self.lc_bin_list = np.vstack((lbins, rbins)).T
-        self.lc_bins = np.append(lbins, rbins[-1])
+            result = BatCurveResult(
+                lcfile=live_lcfile,
+                ngoodpix=ngoodpix,
+                _extracted_lc_params=self._lc_params,
+                lc_time=lc_time,
+                lc_bins=lc_bins,
+                lc_bin_list=lc_bin_list,
+                lc_net_rate=raw_rate,
+                lc_net_rate_err=raw_err,
+                lc_net_cts=lc_net_cts,
+                lc_net_cts_err=lc_net_cts_err,
+                lc_net_crate=lc_net_crate,
+            )
 
-        self.lc_net_crate = np.nancumsum(self.lc_net_rate)
-        self.lc_net_cts = self.lc_net_rate * timedel
-        self.lc_net_cts_err = self.lc_net_rate_err * timedel
-        self._extracted_lc_params = self._lc_params
+            os.replace(cand_lcfile, live_lcfile)
+
+        self.__dict__.update(vars(result))
+        clear_memoized_property(self, 'lc_gs')
+        clear_curve_result(self, RebinCurveResult)
 
     @property
     def lc_gs_params(self):
@@ -772,8 +831,7 @@ class batPipe:
             A ``ggSignal`` instance with the ``loop`` analysis already executed.
         """
 
-        if getattr(self, '_extracted_lc_params', None) != self._lc_params:
-            self._extract_curve()
+        self._ensure_curve()
 
         lc_gs = ggSignal(self.lc_net_cts, self.lc_net_cts_err, self.lc_bins)
         lc_gs.loop(p0=self.gs_p0, sigma=self.gs_sigma)
@@ -809,8 +867,7 @@ class batPipe:
         if not os.path.exists(savepath):
             os.makedirs(savepath)
 
-        if std or getattr(self, '_extracted_lc_params', None) != self._lc_params:
-            self._extract_curve(std=std)
+        self._ensure_curve(std=std)
 
         if sig:
             self.lc_gs.save(savepath=savepath + '/ggsignal')
@@ -894,7 +951,7 @@ class batPipe:
         if not os.path.exists(savepath):
             os.makedirs(savepath)
 
-        self._extract_curve(std=std)
+        self._ensure_curve(std=std)
 
         txx = ggTxx(self.lc_net_cts, self.lc_net_cts_err, self.lc_bins)
         txx.find_pulse(p0=self.gs_p0, sigma=self.gs_sigma, mp=mp)
@@ -948,16 +1005,13 @@ class batPipe:
         """
 
         check_ploter(ploter)
+        parsed_tranges = normalize_rebin_tranges(tranges)
         savepath = os.path.abspath(savepath)
 
-        if not os.path.exists(savepath):
-            os.makedirs(savepath)
-
-        self._extract_curve(std=std)
+        self._ensure_curve(std=std)
 
         valid = np.isfinite(self.lc_net_cts) & np.isfinite(self.lc_net_cts_err)
         tol = max(1e-6 * self.lc_binsize, calc_met_ulp_tol(self.timezero))
-        parsed_tranges = normalize_rebin_tranges(tranges)
 
         range_masks = (
             [valid]
@@ -999,18 +1053,31 @@ class batPipe:
         if not rebin_lists:
             raise ValueError('no valid BAT light curve bins fall within selected tranges')
 
-        self.lc_rebin_list = np.vstack(rebin_lists)
-        self.lc_net_rects = np.hstack(rects_list)
-        self.lc_net_rects_err = np.hstack(rects_err_list)
+        lc_rebin_list = np.vstack(rebin_lists)
+        lc_net_rects = np.hstack(rects_list)
+        lc_net_rects_err = np.hstack(rects_err_list)
 
-        self.lc_retime = np.mean(self.lc_rebin_list, axis=1)
-        self.lc_rebinsize = self.lc_rebin_list[:, 1] - self.lc_rebin_list[:, 0]
-        self.lc_retime_err = self.lc_rebinsize / 2
-        self.lc_net_rerate = self.lc_net_rects / self.lc_rebinsize
-        self.lc_net_rerate_err = self.lc_net_rects_err / self.lc_rebinsize
+        lc_retime, lc_rebinsize, lc_retime_err, lc_retime_step = build_rebin_grid(lc_rebin_list)
+        lc_net_rerate = lc_net_rects / lc_rebinsize
+        lc_net_rerate_err = lc_net_rects_err / lc_rebinsize
+        lc_net_rerate_step = np.repeat(lc_net_rerate, 2)
 
-        self.lc_retime_step = self.lc_rebin_list.flatten()
-        self.lc_net_rerate_step = np.repeat(self.lc_net_rerate, 2)
+        result = RebinCurveResult(
+            lc_rebin_list=lc_rebin_list,
+            lc_net_rects=lc_net_rects,
+            lc_net_rects_err=lc_net_rects_err,
+            lc_retime=lc_retime,
+            lc_rebinsize=lc_rebinsize,
+            lc_retime_err=lc_retime_err,
+            lc_net_rerate=lc_net_rerate,
+            lc_net_rerate_err=lc_net_rerate_err,
+            lc_retime_step=lc_retime_step,
+            lc_net_rerate_step=lc_net_rerate_step,
+        )
+        self.__dict__.update(vars(result))
+
+        if not os.path.exists(savepath):
+            os.makedirs(savepath)
 
         plot_pipe_rebin_curve(
             self.lc_rebin_list,
