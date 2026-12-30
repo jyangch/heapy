@@ -1,4 +1,4 @@
-"""Regression tests for GCRS/ITRS offline IERS fallback and gbmGeometry initialization."""
+"""Test offline IERS fallback for coordinate transforms and GBM geometry."""
 
 import warnings
 
@@ -20,12 +20,13 @@ from heapy.util.time import fermi_utc_to_met
 
 
 def make_stale_iers_table():
-    """Return a fresh copy of the bundled IERS-A table with predictive_mjd far in the past."""
+    """Mark a fresh copy of the bundled IERS-A predictions as stale."""
 
     table = iers.IERS_Auto.read()
     # Guarantee stale age (> 30 days) regardless of when astropy-iers-data was built.
     table.meta['predictive_mjd'] = 58000.0
     table.meta['data_url'] = iers.conf.iers_auto_url
+
     return table
 
 
@@ -61,6 +62,7 @@ def write_synthetic_poshist(path, t0_utc='2026-11-26T12:00:00'):
 
     hdul = fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU(tbl, name='GLAST POS HIST')])
     hdul.writeto(path, overwrite=True)
+
     return met0
 
 
@@ -151,7 +153,7 @@ def test_gcrs_to_itrs_cold_start_offline_avoids_fallback_redownloads(monkeypatch
 
 
 def test_itrs_to_gcrs_falls_back_and_roundtrips_offline(monkeypatch):
-    """Both gcrs_to_itrs and itrs_to_gcrs should work and round-trip when IERS is stale."""
+    """Round-trip GCRS and ITRS coordinates with stale IERS predictions."""
 
     stale_table = make_stale_iers_table()
     monkeypatch.setattr(iers.IERS_Auto, 'iers_table', stale_table)
@@ -190,7 +192,7 @@ def test_gcrs_to_itrs_does_not_swallow_invalid_auto_max_age(monkeypatch):
 
 
 def test_gbm_geometry_offline_initializes_and_computes_detector_angles(tmp_path, monkeypatch):
-    """gbmGeometry should initialize and evaluate detector angles under offline stale IERS."""
+    """Compute GBM detector angles offline with stale IERS predictions."""
 
     poshist_path = tmp_path / 'glg_poshist_all_261126_v00.fit'
     met0 = write_synthetic_poshist(poshist_path)
@@ -215,7 +217,7 @@ def test_gbm_geometry_offline_initializes_and_computes_detector_angles(tmp_path,
 
 
 def test_calc_mcilwain_l_handles_tiny_negative_lon_nan_and_caches_coeffs(monkeypatch):
-    """Verify calc_mcilwain_l wraps -1e-17 safely, rejects NaN, and caches the npy table."""
+    """Wrap small negative longitudes and reuse the McIlwain L lookup table."""
 
     load_calls = 0
     orig_load = np.load
@@ -224,6 +226,7 @@ def test_calc_mcilwain_l_handles_tiny_negative_lon_nan_and_caches_coeffs(monkeyp
 
         nonlocal load_calls
         load_calls += 1
+
         return orig_load(*args, **kwargs)
 
     monkeypatch.setattr(np, 'load', counting_load)
@@ -239,7 +242,7 @@ def test_calc_mcilwain_l_handles_tiny_negative_lon_nan_and_caches_coeffs(monkeyp
 
 
 def test_spacecraft_radec_rejects_bad_quat_ndim_and_wraps_360():
-    """Verify invalid quaternion ranks fail loudly and azimuth/RA stay strictly in [0, 360)."""
+    """Reject invalid quaternion shapes and wrap azimuth and RA to one turn."""
 
     with pytest.raises(ValueError, match='quaternion'):
         spacecraft_to_radec(0.0, 45.0, np.zeros((2, 2, 4)))

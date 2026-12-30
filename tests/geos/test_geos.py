@@ -36,6 +36,7 @@ def _make_gaussian_healpix(nside=16, center_ra=120.0, center_dec=20.0, sigma_deg
     hpx = HealPix()
     hpx._prob = prob
     hpx._sig = 1.0 - HealPix._get_credible_levels(prob)
+
     return hpx
 
 
@@ -102,11 +103,12 @@ def _write_tricky_poshist(path):
     fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU(tbl, name='GLAST POS HIST')]).writeto(
         str(path), overwrite=True
     )
+
     return met0, mets
 
 
 def test_healpix_contours_mpl310_assert_prob_and_skymap_base_healpix(tmp_path, monkeypatch):
-    """Verify Matplotlib 3.10 contours, _assert_prob guards, single meshgrid, and base HealPix plot."""
+    """Check probability normalization, contours and basic sky-map rendering."""
 
     hpx = _make_gaussian_healpix(nside=16, center_ra=120.0, center_dec=20.0, sigma_deg=15.0)
 
@@ -130,6 +132,7 @@ def test_healpix_contours_mpl310_assert_prob_and_skymap_base_healpix(tmp_path, m
     def counting_mesh(self, num_phi, num_theta):
 
         mesh_calls['n'] += 1
+
         return orig_mesh(self, num_phi, num_theta)
 
     monkeypatch.setattr(HealPix, '_build_mesh_grid', counting_mesh)
@@ -142,7 +145,7 @@ def test_healpix_contours_mpl310_assert_prob_and_skymap_base_healpix(tmp_path, m
 
 
 def test_gbm_healpix_no_geoloc_fallback_caching_regex_and_to_fits(tmp_path, monkeypatch):
-    """Verify gbmHealPix handles missing geo_location, caches occultation, anchors det regex, to_fits."""
+    """Test GBM occultation caching, detector matching and FITS export."""
 
     hpx_base = _make_gaussian_healpix(nside=16, center_ra=60.0, center_dec=10.0, sigma_deg=15.0)
 
@@ -190,6 +193,7 @@ def test_gbm_healpix_no_geoloc_fallback_caching_regex_and_to_fits(tmp_path, monk
     def counting_apply(self):
 
         occ_calls['n'] += 1
+
         return orig_apply(self)
 
     monkeypatch.setattr(gbmHealPix, 'apply_earth_occultation', counting_apply)
@@ -209,7 +213,7 @@ def test_gbm_healpix_no_geoloc_fallback_caching_regex_and_to_fits(tmp_path, monk
 
 
 def test_gbm_geometry_slerp_ra_wrap_flags_lazy_read_and_visibility(tmp_path, monkeypatch):
-    """Verify SLERP sign-flip immunity, Cartesian RA-wrap/lazy ITRS, step flags, array visibility."""
+    """Interpolate attitude and position across quaternion and RA boundaries."""
 
     poshist_path = tmp_path / 'tricky_poshist.fit'
     _, mets = _write_tricky_poshist(poshist_path)
@@ -222,6 +226,7 @@ def test_gbm_geometry_slerp_ra_wrap_flags_lazy_read_and_visibility(tmp_path, mon
     def counting_gcrs_to_itrs(*args, **kwargs):
 
         itrs_calls['n'] += 1
+
         return orig_gcrs_to_itrs(*args, **kwargs)
 
     monkeypatch.setattr(geom_mod, 'gcrs_to_itrs', counting_gcrs_to_itrs)
@@ -273,7 +278,7 @@ def test_gbm_geometry_slerp_ra_wrap_flags_lazy_read_and_visibility(tmp_path, mon
 
 
 def test_gbm_geometry_from_utc_lazy_skymap_and_detector_validation(monkeypatch):
-    """Verify gbmGeometry.from_utc skip_tte/datapath/None filtering and gbmDetector type checks."""
+    """Validate detector types and pass retrieval options through UTC lookup."""
 
     calls = {}
 
@@ -286,6 +291,7 @@ def test_gbm_geometry_from_utc_lazy_skymap_and_detector_validation(monkeypatch):
 
         calls['datapath'] = datapath
         calls['skip_tte'] = skip_tte
+
         return DummyRtv({'poshist': [None]})
 
     monkeypatch.setattr('heapy.geos.geometry.gbmRetrieve.from_utc', classmethod(fake_from_utc))
@@ -321,7 +327,7 @@ def test_gbm_geometry_from_utc_lazy_skymap_and_detector_validation(monkeypatch):
 
 
 def test_geos_review_regressions_ndarray_clevels_warnings_ulp_and_rollback(tmp_path):
-    """Verify P0-9 ndarray clevels and P1-6 skymap warnings, high-MET ULP, vstack, and rollback."""
+    """Handle array contours, sky-map warnings and high-MET update failures."""
 
     hpx = _make_gaussian_healpix(nside=16, center_ra=60.0, center_dec=10.0, sigma_deg=15.0)
     geo_fits = tmp_path / 'geo_hpx.fit'
@@ -404,7 +410,7 @@ def test_geos_review_regressions_ndarray_clevels_warnings_ulp_and_rollback(tmp_p
 
 
 def test_gbm_detector_from_index_accepts_numpy_integer():
-    """Verify gbmDetector.from_index accepts NumPy integer scalars and still rejects bool/float."""
+    """Accept NumPy integer detector indices but reject booleans and floats."""
 
     assert gbmDetector.from_index(np.argmin([1, 2])) is gbmDetector.N0
     assert gbmDetector.from_index(np.int32(12)) is gbmDetector.B0

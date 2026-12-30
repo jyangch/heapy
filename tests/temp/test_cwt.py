@@ -13,7 +13,8 @@ import heapy.temp.temp_util as temp_util
 from heapy.temp.temp_util import CwtPlotter, calculate_cwt_spectrum, estimate_cwt_tmv
 
 
-def pulse_counts(n=128):
+def _pulse_counts(n=128):
+    """Construct a Gaussian pulse on a uniform count background."""
 
     dt = 0.01
     bins = np.arange(n + 1, dtype=float) * dt
@@ -21,13 +22,12 @@ def pulse_counts(n=128):
     profile = 35.0 * np.exp(-0.5 * ((time - 0.6) / 0.05) ** 2)
     background = np.full(n, 4.0)
     counts = np.rint(background + profile)
+
     return counts, background, bins, dt
 
 
-def load_gbm_tte_example(path, signal_start, nbins, dt, background_intervals):
-
-    if not path.exists():
-        pytest.skip(f'missing local GBM TTE data: {path}')
+def _load_synthetic_gbm_tte(path, signal_start, nbins, dt, background_intervals):
+    """Bin generated events and estimate the background from off-pulse intervals."""
 
     with fits.open(path, memmap=True) as hdul:
         trigger = float(hdul[0].header['TRIGTIME'])
@@ -50,8 +50,9 @@ def load_gbm_tte_example(path, signal_start, nbins, dt, background_intervals):
 
 
 def test_calculate_cwt_spectrum_returns_global_power_diagnostics():
+    """Return consistent period, power and significance arrays."""
 
-    counts, background, _bins, dt = pulse_counts()
+    counts, background, _bins, dt = _pulse_counts()
     spectrum = calculate_cwt_spectrum(counts - background, dt, max_time_scale=0.4)
 
     assert spectrum['mode'] == 'cwt'
@@ -64,12 +65,14 @@ def test_calculate_cwt_spectrum_returns_global_power_diagnostics():
 
 
 def test_calculate_cwt_spectrum_rejects_non_power_of_two_samples():
+    """Reject light curves whose lengths are not powers of two."""
 
     with pytest.raises(ValueError, match='power of 2'):
         calculate_cwt_spectrum(np.arange(12, dtype=float), 0.1)
 
 
 def test_estimate_cwt_tmv_searches_from_large_to_small_scales():
+    """Search for significant power from long to short periods."""
 
     period = np.array([1.0, 2.0, 4.0, 8.0, 16.0, 32.0])
     bg_upper = np.ones_like(period)
@@ -84,6 +87,7 @@ def test_estimate_cwt_tmv_searches_from_large_to_small_scales():
 
 
 def test_estimate_cwt_tmv_all_scales_above_envelope_is_upper_limit():
+    """Report an upper limit when every scale exceeds the envelope."""
 
     period = np.array([1.0, 2.0, 4.0, 8.0])
     bg_upper = np.ones_like(period)
@@ -98,8 +102,9 @@ def test_estimate_cwt_tmv_all_scales_above_envelope_is_upper_limit():
 
 
 def test_cwt_calculate_returns_only_tmv_result():
+    """Return the timescale result without retaining a second result object."""
 
-    counts, background, bins, _dt = pulse_counts()
+    counts, background, bins, _dt = _pulse_counts()
     cwt = CWT(
         counts,
         bins,
@@ -133,8 +138,9 @@ def test_cwt_calculate_returns_only_tmv_result():
 
 
 def test_cwt_class_result_keeps_serialized_spectrum_compact():
+    """Keep the serialized wavelet summary compact."""
 
-    counts, background, bins, _dt = pulse_counts()
+    counts, background, bins, _dt = _pulse_counts()
     cwt = CWT(
         counts,
         bins,
@@ -151,8 +157,9 @@ def test_cwt_class_result_keeps_serialized_spectrum_compact():
 
 
 def test_cwt_calculate_uses_twin_only_for_analysis():
+    """Restrict the analysis window without trimming the original curve."""
 
-    counts, background, bins, _dt = pulse_counts()
+    counts, background, bins, _dt = _pulse_counts()
     cwt = CWT(
         counts,
         bins,
@@ -171,8 +178,9 @@ def test_cwt_calculate_uses_twin_only_for_analysis():
 
 
 def test_cwt_calculate_does_not_keep_one_shot_calculation_state():
+    """Release transient analysis state after each calculation."""
 
-    counts, background, bins, _dt = pulse_counts()
+    counts, background, bins, _dt = _pulse_counts()
     cwt = CWT(
         counts,
         bins,
@@ -190,8 +198,9 @@ def test_cwt_calculate_does_not_keep_one_shot_calculation_state():
 
 
 def test_cwt_generate_mc_simulation_includes_observed_ncts_row():
+    """Preserve the observation in the first Monte Carlo row."""
 
-    counts, background, bins, _dt = pulse_counts()
+    counts, background, bins, _dt = _pulse_counts()
     cwt = CWT(
         counts,
         bins,
@@ -209,8 +218,9 @@ def test_cwt_generate_mc_simulation_includes_observed_ncts_row():
 
 
 def test_cwt_accepts_bins_and_dt_time_grid_forms():
+    """Reconstruct the same grid from bin edges or sample times."""
 
-    counts, background, bins, dt = pulse_counts()
+    counts, background, bins, dt = _pulse_counts()
     time = 0.5 * (bins[:-1] + bins[1:])
 
     from_bins = CWT(
@@ -236,8 +246,9 @@ def test_cwt_accepts_bins_and_dt_time_grid_forms():
 
 
 def test_cwt_core_does_not_keep_unused_exposure_geometry_state():
+    """Keep unused exposure geometry out of the wavelet calculation."""
 
-    counts, background, bins, _dt = pulse_counts()
+    counts, background, bins, _dt = _pulse_counts()
     cwt = CWT(
         counts,
         bins=bins,
@@ -253,8 +264,9 @@ def test_cwt_core_does_not_keep_unused_exposure_geometry_state():
 
 
 def test_pp_and_gg_cwt_use_expected_net_count_inputs():
+    """Propagate net counts from Poisson and Gaussian signal models."""
 
-    counts, background, bins, _dt = pulse_counts()
+    counts, background, bins, _dt = _pulse_counts()
     pp = ppCWT.frombin(counts, background / 2.0, bins, backscale=2.0)
     gg = ggCWT(counts - background, np.sqrt(counts), bins)
 
@@ -265,16 +277,18 @@ def test_pp_and_gg_cwt_use_expected_net_count_inputs():
 
 
 def test_ggCWT_requires_bin_edges_not_legacy_dt():
+    """Require explicit bin edges for Gaussian light curves."""
 
-    counts, background, _bins, dt = pulse_counts()
+    counts, background, _bins, dt = _pulse_counts()
 
     with pytest.raises(TypeError, match=r'size\(bins\)'):
         ggCWT(counts - background, np.sqrt(counts), dt)
 
 
 def test_pgCWT_from_pgsignal_bypasses_lazy_event_constructor():
+    """Construct a wavelet analysis from a fitted signal without refitting."""
 
-    counts, background, bins, _dt = pulse_counts()
+    counts, background, bins, _dt = _pulse_counts()
     signal = pgSignal.__new__(pgSignal)
     signal.poly_res = {'ready': True}
     signal.cts = counts
@@ -291,8 +305,9 @@ def test_pgCWT_from_pgsignal_bypasses_lazy_event_constructor():
 
 
 def test_cwt_save_writes_json_and_pdf(tmp_path):
+    """Save the timescale summary and diagnostic PDF."""
 
-    counts, background, bins, _dt = pulse_counts()
+    counts, background, bins, _dt = _pulse_counts()
     cwt = CWT(counts, bins, bcts=background, bcts_err=np.full_like(background, 0.2), type='pg')
     cwt.calculate(max_time_scale=0.4, confidence=0.90, min_consecutive=1)
 
@@ -354,7 +369,7 @@ def _write_synthetic_gbm_tte(path, signal_start, nbins, dt, background_intervals
         ),
     ],
 )
-def test_vianello_2018_gbm_tte_examples_calculate_cwt_spectrum(
+def test_cwt_spectrum_from_synthetic_gbm_tte(
     tmp_path,
     name,
     signal_start,
@@ -364,10 +379,11 @@ def test_vianello_2018_gbm_tte_examples_calculate_cwt_spectrum(
     max_time_scale,
     seed,
 ):
+    """Compute wavelet spectra from synthetic GBM event lists."""
 
     path = tmp_path / f'{seed}_tte.fit'
     _write_synthetic_gbm_tte(path, signal_start, nbins, dt, background_intervals, seed)
-    counts, background, background_err, bins = load_gbm_tte_example(
+    counts, background, background_err, bins = _load_synthetic_gbm_tte(
         path, signal_start, nbins, dt, background_intervals
     )
     cwt = CWT(counts, bins, bcts=background, bcts_err=background_err, type='pg')
@@ -385,9 +401,9 @@ def test_vianello_2018_gbm_tte_examples_calculate_cwt_spectrum(
 
 
 def test_cwt_uses_liu2007_scale_correction_without_autocorrelation():
-    """Verify Decision 1A: spectrum_power equals global_ws / scale (no + autocorrelation)."""
+    """Divide global wavelet power by scale without an autocorrelation offset."""
 
-    counts, background, _bins, dt = pulse_counts()
+    counts, background, _bins, dt = _pulse_counts()
     spec = calculate_cwt_spectrum(counts - background, dt, max_time_scale=0.4, correct_scale=True)
 
     expected = np.asarray(spec['global_ws']) / np.asarray(spec['scale'])
@@ -395,13 +411,13 @@ def test_cwt_uses_liu2007_scale_correction_without_autocorrelation():
 
 
 def test_cwt_removes_pycwt_and_supports_all_mothers():
-    """Verify pure NumPy/SciPy CWT works for all mothers without pycwt or dead box_smooth."""
+    """Exercise all supported mother wavelets without PyCWT."""
 
     assert not hasattr(temp_util, 'pycwt')
     assert not hasattr(temp_util, 'box_smooth')
     assert temp_util.CwtPlotter is CwtPlotter
 
-    counts, background, _bins, dt = pulse_counts()
+    counts, background, _bins, dt = _pulse_counts()
     net = counts - background
     for mother, param in [('mexican_hat', 2), ('dog', 6), ('morlet', 6.0), ('paul', 4)]:
         spec = calculate_cwt_spectrum(net, dt, mother=mother, param=param, max_time_scale=0.4)
@@ -412,7 +428,7 @@ def test_cwt_removes_pycwt_and_supports_all_mothers():
 def test_cwt_validates_params_early_and_handles_zero_variance_mc():
     """Verify early parameter validation and safe handling of zero-variance null draws."""
 
-    counts, background, bins, _dt = pulse_counts(n=32)
+    counts, background, bins, _dt = _pulse_counts(n=32)
     cwt = CWT(counts, bins, bcts=background, bcts_err=np.full_like(background, 0.1), type='pg')
 
     with pytest.raises(ValueError, match='confidence'):
@@ -431,9 +447,9 @@ def test_cwt_validates_params_early_and_handles_zero_variance_mc():
 
 
 def test_cwt_default_mother_params_constant_float_spike_and_zero_envelope():
-    """Verify per-mother default param, constant float rejection, single spike, and zero bg_hi."""
+    """Check default wavelet parameters and degenerate input handling."""
 
-    counts, background, _bins, dt = pulse_counts()
+    counts, background, _bins, dt = _pulse_counts()
     net = counts - background
     spec_morlet = calculate_cwt_spectrum(net, dt, mother='morlet', max_time_scale=0.4)
     assert spec_morlet['param'] == pytest.approx(6.0)

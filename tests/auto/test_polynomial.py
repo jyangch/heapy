@@ -46,7 +46,7 @@ def test_all_zero_input_populates_ls_res_and_evaluates_zero():
 
 
 def test_large_met_coordinates_stay_conditioned_for_val_and_integrals():
-    """Verify MET-scale abscissae (~7e8 s) avoid Vandermonde rank loss and cancellation."""
+    """Preserve rank and precision for polynomial fits near 7e8 seconds MET."""
 
     t0 = 7.0e8
     dt_grid = np.linspace(0.0, 100.0, 200)
@@ -107,7 +107,7 @@ def test_ls_polyfit_handles_2d_y_rank_deficient_cov_and_effective_n_bic():
 
 
 def test_ls_polyfit_high_met_centered_eval_nan_zero_weight_and_composite_empty():
-    """Verify centered ls_polyval at MET=7e8 deg=4, zero-weight NaN isolation, and empty Composite."""
+    """Evaluate centered fits at high MET and ignore masked NaNs."""
 
     t0 = 7.0e8
     dt = np.linspace(0.0, 100.0, 201)
@@ -135,7 +135,7 @@ def test_ls_polyfit_high_met_centered_eval_nan_zero_weight_and_composite_empty()
 
 
 def test_polynomial_auto_degree_excludes_rank_deficient_and_non_positive_dof():
-    """Verify automatic BIC selection rejects rank-deficient or non-positive-dof candidates."""
+    """Exclude rank-deficient fits and fits without residual degrees of freedom."""
 
     poly1 = Polynomial()
     poly1.fit(np.arange(5, dtype=float), [0.0, 2.0, 0.0, 1.0, 0.0])

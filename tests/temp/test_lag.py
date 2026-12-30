@@ -18,10 +18,12 @@ def _shifted_gauss_lag(M=1, nbin=64, dt=0.01, true_lag=0.02):
     xcts = 100.0 * np.exp(-0.5 * ((time - 0.30) / 0.04) ** 2)
     ycts = 95.0 * np.exp(-0.5 * ((time - (0.30 + true_lag)) / 0.04) ** 2)
     err = np.full(nbin, 0.5)
+
     return Lag(xcts, ycts, bins=bins, xcts_err=err, ycts_err=err, xtype='gg', ytype='gg', M=M)
 
 
 def test_lag_calculate_keeps_analysis_light_curves_local():
+    """Restrict the lag fit without retaining temporary analysis arrays."""
 
     nbin = 32
     dt = 0.01
@@ -129,7 +131,7 @@ def test_lag_validation_nan_method_m_and_save_guard(tmp_path):
     ],
 )
 def test_lag_wide_window_default_width_none_recovers_narrow_pulse_lag(method):
-    """Verify P0-1: default width=None over a 100 s curve does not slide to window edge."""
+    """Recover a narrow pulse lag in a 100 s window without edge bias."""
 
     nbin = 2000
     dt = 0.05
@@ -153,7 +155,7 @@ def test_lag_wide_window_default_width_none_recovers_narrow_pulse_lag(method):
 
 
 def test_lag_polyfit_high_deg_and_width_validation():
-    """Verify high-degree polyfit global peak and early width / narrow-window validation."""
+    """Locate the global polynomial peak and reject invalid fit windows."""
 
     lag = _shifted_gauss_lag(true_lag=0.02)
     lag.calculate(method='polyfit', width=15, poly_deg=4)
@@ -170,7 +172,7 @@ def test_lag_polyfit_high_deg_and_width_validation():
 
 
 def test_lag_high_met_grid_alignment_and_input_copy_isolation():
-    """Verify high-MET shifted grids are rejected and caller array mutations do not alias Lag."""
+    """Reject shifted high-MET grids and isolate caller-owned inputs."""
 
     bins = 7.0e8 + np.arange(65, dtype=float) * 0.001
     cts = 100.0 * np.exp(-0.5 * ((np.arange(64) - 30.0) / 2.0) ** 2)
@@ -223,7 +225,7 @@ def test_lag_high_met_grid_alignment_and_input_copy_isolation():
 
 
 def test_lag_histogram_title_formats_signed_offsets_without_double_signs(tmp_path, monkeypatch):
-    """Verify Lag.save avoids '+-' or '--' when observed lag falls outside MC [q16, q84]."""
+    """Format signed lag bounds when the observation falls outside the interval."""
 
     import matplotlib.axes
 

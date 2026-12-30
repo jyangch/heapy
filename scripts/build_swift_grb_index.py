@@ -1,14 +1,14 @@
 """Build the static Swift GRB-to-ObsID reference index for HEAPY.
 
-Combines curated GRB-to-Target-ID associations from the UKSSDC XRT GRB
+Combine curated GRB-to-Target-ID associations from the UKSSDC XRT GRB
 index and the NASA HEASARC Swift Burst Advocate table (``swiftgrbba``),
-validates supplemental follow-up Target IDs from ``swiftmastr``, and
-resolves all real archived 11-digit ObsIDs sorted by observation start
+validate supplemental follow-up Target IDs from ``swiftmastr``, and
+resolve archived 11-digit ObsIDs sorted by observation start
 time.
 
 Usage:
     python scripts/build_swift_grb_index.py
-    python scripts/build_swift_grb_index.py --output heapy/refs/swift/grb_obsids.json
+    python scripts/build_swift_grb_index.py --output candidate.json
 """
 
 import argparse
@@ -157,7 +157,7 @@ def query_heasarc_tap(adql):
 
 
 def _parse_optional_float(raw_value):
-    """Parse a VOTable cell into a finite float, or return ``None`` if masked."""
+    """Read a numeric catalog cell, treating missing values and NaN as absent."""
 
     text = str(raw_value).strip()
 
@@ -251,6 +251,7 @@ def fetch_swiftmastr_by_target_ids(target_ids):
     ]
 
     def fetch_batch(batch):
+        """Extract visit metadata for a single TAP request."""
 
         in_clause = ','.join(str(int(tid)) for tid in batch)
         table = query_heasarc_tap(
@@ -373,18 +374,8 @@ def supplement_validated_mastr_targets(tid_to_grb, ba_grb_meta):
     return accepted, rejected
 
 
-def build_index_payload():
-    """Fetch official catalogs, resolve conflicts, and build the index dict."""
-
-    uk_tid_to_grbs = fetch_ukssdc_grb_targets()
-    ba_tid_to_grbs, ba_grb_meta = fetch_swiftgrbba_catalog()
-
-    tid_to_grb = resolve_curated_target_map(uk_tid_to_grbs, ba_tid_to_grbs)
-    extra_tids, rejected_extra = supplement_validated_mastr_targets(tid_to_grb, ba_grb_meta)
-    tid_to_grb.update(extra_tids)
-
-    all_tids = sorted(tid_to_grb)
-    obs_by_tid = fetch_swiftmastr_by_target_ids(all_tids)
+def _group_obsids_by_grb(tid_to_grb, obs_by_tid):
+    """Sort distinct visits across targets by earliest known start time in MJD."""
 
     grb_records = defaultdict(dict)
     for tid, grb_name in tid_to_grb.items():
@@ -408,7 +399,12 @@ def build_index_payload():
         grbs[grb_name] = obsids
         all_obsids.update(obsids)
 
-    # Validate global 1:1 Target ID ownership and formatting invariants.
+    return grbs, len(all_obsids)
+
+
+def _validate_index(grbs, aliases):
+    """Require unique Target ID ownership and unambiguous historical aliases."""
+
     seen_tid_owner = {}
     for grb_name, obsids in grbs.items():
         if len(obsids) != len(set(obsids)):
@@ -424,13 +420,29 @@ def build_index_payload():
                 )
             seen_tid_owner[tid] = grb_name
 
-    # Validate historical aliases point exclusively to canonical GRB keys.
-    aliases = dict(sorted(HISTORICAL_GRB_ALIASES.items()))
     for alias_name, canonical_name in aliases.items():
         if alias_name in grbs:
             raise ValueError(f'alias {alias_name!r} collides with canonical grbs key')
         if canonical_name not in grbs:
             raise ValueError(f'alias {alias_name!r} targets missing GRB {canonical_name!r}')
+
+
+def build_index_payload():
+    """Fetch official catalogs, resolve conflicts, and build the index dict."""
+
+    uk_tid_to_grbs = fetch_ukssdc_grb_targets()
+    ba_tid_to_grbs, ba_grb_meta = fetch_swiftgrbba_catalog()
+
+    tid_to_grb = resolve_curated_target_map(uk_tid_to_grbs, ba_tid_to_grbs)
+    extra_tids, rejected_extra = supplement_validated_mastr_targets(tid_to_grb, ba_grb_meta)
+    tid_to_grb.update(extra_tids)
+
+    all_tids = sorted(tid_to_grb)
+    obs_by_tid = fetch_swiftmastr_by_target_ids(all_tids)
+
+    grbs, obsid_count = _group_obsids_by_grb(tid_to_grb, obs_by_tid)
+    aliases = dict(sorted(HISTORICAL_GRB_ALIASES.items()))
+    _validate_index(grbs, aliases)
 
     payload = {
         'meta': {
@@ -445,7 +457,7 @@ def build_index_payload():
                 'Data Centre (UKSSDC, University of Leicester) and NASA HEASARC.'
             ),
             'grb_count': len(grbs),
-            'obsid_count': len(all_obsids),
+            'obsid_count': obsid_count,
         },
         'aliases': aliases,
         'grbs': grbs,
@@ -509,7 +521,7 @@ def write_text_atomic(output_path, text):
 
 
 def main(argv=None):
-    """Run the offline Swift GRB-ObsID index builder CLI."""
+    """Build the local Swift GRB-ObsID index from online catalogs."""
 
     default_output = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),

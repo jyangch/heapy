@@ -194,116 +194,118 @@ def test_server_rejects_non_loopback_missing_token_and_cross_origin(tmp_path):
         _stop_test_server(server, thread)
 
 
-def test_sandbox_separates_read_browse_and_write_and_blocks_overwrite_hazards(tmp_path):
-    """Enforce split read/write sandboxes, upload caps, and overwrite protections."""
+@pytest.fixture
+def region_sandbox(tmp_path):
+    """Serve separate browse and output roots with protected region files."""
 
     browse_dir = tmp_path / 'browse'
-    browse_sibling = tmp_path / 'browse_evil'
-    out_dir = tmp_path / 'output'
-    out_sibling = tmp_path / 'output_evil'
+    output_dir = tmp_path / 'output'
     outside_dir = tmp_path / 'outside'
-    for d in (browse_dir, browse_sibling, out_dir, out_sibling, outside_dir):
-        d.mkdir()
+    for directory in (browse_dir, output_dir, outside_dir):
+        directory.mkdir()
 
     evt_path = _write_test_evt(browse_dir / 'obs.evt')
+    arm_reg = output_dir / 'arm.reg'
+    arm_reg.write_text('physical\n-box(100,100,20,20,0)\n', encoding='utf-8')
+    explicit_src = outside_dir / 'explicit_src.reg'
+    explicit_src.write_text('physical\ncircle(300,300,20)\n', encoding='utf-8')
+    startup_overlay = output_dir / 'startup_ov.reg'
+    startup_overlay.write_text('physical\ncircle(210,210,10)\n', encoding='utf-8')
+    session = RegionSession(
+        str(evt_path),
+        regfile=str(explicit_src),
+        overlays=[str(startup_overlay)],
+        armregfile=str(arm_reg),
+        arm=True,
+        allow_browse_dir=str(browse_dir),
+        output_dir=str(output_dir),
+    )
+    server, thread = _start_test_server(session)
+    try:
+        yield server.server_port, {'X-Heapy-Token': session.token}
+    finally:
+        _stop_test_server(server, thread)
+
+
+def test_browse_and_overlay_reads_stay_inside_root(tmp_path, region_sandbox):
+    """Reject traversal, sibling paths and symlinks that escape the read root."""
+
+    port, headers = region_sandbox
+    browse_dir = tmp_path / 'browse'
+    browse_sibling = tmp_path / 'browse_evil'
+    browse_sibling.mkdir()
+    outside_dir = tmp_path / 'outside'
     allowed_ov = browse_dir / 'ref.reg'
     allowed_ov.write_text('physical\ncircle(250,250,15) # text={Ref1}\n', encoding='utf-8')
     secret_reg = outside_dir / 'secret.reg'
     secret_reg.write_text('physical\ncircle(100,100,10)\n', encoding='utf-8')
     sibling_read_reg = browse_sibling / 'sib.reg'
     sibling_read_reg.write_text('physical\ncircle(120,120,10)\n', encoding='utf-8')
-    arm_reg = out_dir / 'arm.reg'
-    arm_reg.write_text('physical\n-box(100,100,20,20,0)\n', encoding='utf-8')
-    explicit_src = outside_dir / 'explicit_src.reg'
-    explicit_src.write_text('physical\ncircle(300,300,20)\n', encoding='utf-8')
-    startup_ov_in_out = out_dir / 'startup_ov.reg'
-    startup_ov_in_out.write_text('physical\ncircle(210,210,10)\n', encoding='utf-8')
     escape_read_link = browse_dir / 'escape_read.reg'
     escape_read_link.symlink_to(secret_reg)
-    escape_write_link = out_dir / 'escape_write.reg'
-    escape_write_link.symlink_to(outside_dir / 'target_outside.reg')
 
-    session = RegionSession(
-        str(evt_path),
-        regfile=str(explicit_src),
-        overlays=[str(startup_ov_in_out)],
-        armregfile=str(arm_reg),
-        arm=True,
-        allow_browse_dir=str(browse_dir),
-        output_dir=str(out_dir),
-    )
-    server, thread = _start_test_server(session)
-    try:
-        port = server.server_port
-        headers = {'X-Heapy-Token': session.token}
+    status, _, _ = _http_request(port, 'GET', '/api/browse?dir=../outside', headers=headers)
+    assert status == 403
 
-        status, _, _ = _http_request(port, 'GET', '/api/browse?dir=../outside', headers=headers)
-        assert status == 403
+    status, _, _ = _http_request(port, 'GET', f'/api/browse?dir={browse_sibling}', headers=headers)
+    assert status == 403
 
+    status, _, raw = _http_request(port, 'GET', '/api/browse', headers=headers)
+    assert status == 200
+    browse_data = json.loads(raw.decode('utf-8'))
+    names = [item['name'] for item in browse_data['files']]
+    assert 'ref.reg' in names
+    assert 'escape_read.reg' not in names
+    assert 'obs.evt' not in names
+
+    for bad_ov in (secret_reg, '../outside/secret.reg', sibling_read_reg, escape_read_link):
         status, _, _ = _http_request(
-            port, 'GET', f'/api/browse?dir={browse_sibling}', headers=headers
-        )
-        assert status == 403
-
-        status, _, raw = _http_request(port, 'GET', '/api/browse', headers=headers)
-        assert status == 200
-        browse_data = json.loads(raw.decode('utf-8'))
-        names = [item['name'] for item in browse_data['files']]
-        assert 'ref.reg' in names
-        assert 'escape_read.reg' not in names
-        assert 'obs.evt' not in names
-
-        for bad_ov in (secret_reg, '../outside/secret.reg', sibling_read_reg, escape_read_link):
-            status, _, _ = _http_request(
-                port,
-                'POST',
-                '/api/overlay/load',
-                headers=headers,
-                body={'path': str(bad_ov)},
-            )
-            assert status == 403
-
-        status, _, raw = _http_request(
             port,
             'POST',
             '/api/overlay/load',
             headers=headers,
-            body={'path': str(allowed_ov)},
-        )
-        assert status == 200
-        ov_data = json.loads(raw.decode('utf-8'))
-        assert ov_data['overlay']['regions']['shapes'][0]['label'] == 'Ref1'
-
-        src_dict = _make_circle_set(300.0, 300.0, 20.0).to_dict()
-        bkg_dict = _make_circle_set(450.0, 450.0, 30.0).to_dict()
-
-        status, _, _ = _http_request(
-            port,
-            'POST',
-            '/api/save',
-            headers=headers,
-            body={
-                'src_regions': src_dict,
-                'bkg_regions': bkg_dict,
-                'regfile': str(outside_dir / 'other.reg'),
-                'bkregfile': str(out_dir / 'bkg.reg'),
-            },
+            body={'path': str(bad_ov)},
         )
         assert status == 403
 
-        status, _, _ = _http_request(
-            port,
-            'POST',
-            '/api/save',
-            headers=headers,
-            body={
-                'src_regions': src_dict,
-                'bkg_regions': bkg_dict,
-                'regfile': str(out_dir / 'src.txt'),
-                'bkregfile': str(out_dir / 'bkg.reg'),
-            },
-        )
-        assert status == 400
+    status, _, raw = _http_request(
+        port,
+        'POST',
+        '/api/overlay/load',
+        headers=headers,
+        body={'path': str(allowed_ov)},
+    )
+    assert status == 200
+    ov_data = json.loads(raw.decode('utf-8'))
+    assert ov_data['overlay']['regions']['shapes'][0]['label'] == 'Ref1'
+
+
+def test_save_protects_inputs_and_restricts_output_paths(tmp_path, region_sandbox):
+    """Allow explicit output paths but protect ARM and overlay inputs."""
+
+    port, headers = region_sandbox
+    output_dir = tmp_path / 'output'
+    outside_dir = tmp_path / 'outside'
+    sibling_dir = tmp_path / 'output_evil'
+    sibling_dir.mkdir()
+    escape_link = output_dir / 'escape_write.reg'
+    escape_link.symlink_to(outside_dir / 'target_outside.reg')
+    src_path = output_dir / 'src.reg'
+    bkg_path = output_dir / 'bkg.reg'
+    same_path = output_dir / 'same.reg'
+    invalid_pairs = [
+        (outside_dir / 'other.reg', bkg_path, 403),
+        (output_dir / 'src.txt', bkg_path, 400),
+        (same_path, same_path, 400),
+        (src_path, output_dir / 'arm.reg', 403),
+        (src_path, output_dir / 'startup_ov.reg', 403),
+        (sibling_dir / 'sib.reg', bkg_path, 403),
+        (escape_link, bkg_path, 403),
+    ]
+    src_regions = _make_circle_set(300.0, 300.0, 20.0).to_dict()
+    bkg_regions = _make_circle_set(450.0, 450.0, 30.0).to_dict()
+
+    def save_status(source, background):
 
         status, _, _ = _http_request(
             port,
@@ -311,126 +313,76 @@ def test_sandbox_separates_read_browse_and_write_and_blocks_overwrite_hazards(tm
             '/api/save',
             headers=headers,
             body={
-                'src_regions': src_dict,
-                'bkg_regions': bkg_dict,
-                'regfile': str(out_dir / 'same.reg'),
-                'bkregfile': str(out_dir / 'same.reg'),
+                'src_regions': src_regions,
+                'bkg_regions': bkg_regions,
+                'regfile': str(source),
+                'bkregfile': str(background),
             },
         )
-        assert status == 400
 
-        status, _, _ = _http_request(
-            port,
-            'POST',
-            '/api/save',
-            headers=headers,
-            body={
-                'src_regions': src_dict,
-                'bkg_regions': bkg_dict,
-                'regfile': str(out_dir / 'src.reg'),
-                'bkregfile': str(arm_reg),
-            },
-        )
-        assert status == 403
+        return status
 
-        # startup overlay inside output_dir must be write-protected from /api/save
-        status, _, _ = _http_request(
-            port,
-            'POST',
-            '/api/save',
-            headers=headers,
-            body={
-                'src_regions': src_dict,
-                'bkg_regions': bkg_dict,
-                'regfile': str(out_dir / 'src.reg'),
-                'bkregfile': str(startup_ov_in_out),
-            },
-        )
-        assert status == 403
+    before = {path: path.read_bytes() for path in tmp_path.rglob('*.reg') if path.is_file()}
+    for source, background, expected in invalid_pairs:
+        assert save_status(source, background) == expected, (source, background)
+    assert {path: path.read_bytes() for path in tmp_path.rglob('*.reg') if path.is_file()} == before
+    assert save_status(outside_dir / 'explicit_src.reg', bkg_path) == 200
+    assert bkg_path.is_file()
 
-        # sibling prefix dir and symlink escaping output_dir must be rejected
-        for bad_target in (out_sibling / 'sib.reg', escape_write_link):
-            status, _, _ = _http_request(
-                port,
-                'POST',
-                '/api/save',
-                headers=headers,
-                body={
-                    'src_regions': src_dict,
-                    'bkg_regions': bkg_dict,
-                    'regfile': str(bad_target),
-                    'bkregfile': str(out_dir / 'bkg.reg'),
-                },
-            )
-            assert status == 403
 
-        status, _, _ = _http_request(
-            port,
-            'POST',
-            '/api/save',
-            headers=headers,
-            body={
-                'src_regions': src_dict,
-                'bkg_regions': bkg_dict,
-                'regfile': str(explicit_src),
-                'bkregfile': str(out_dir / 'bkg.reg'),
-            },
-        )
-        assert status == 200
-        assert (out_dir / 'bkg.reg').exists()
+def test_overlay_upload_limits_and_memory_only_loading(tmp_path, region_sandbox):
+    """Limit raw and JSON uploads and keep successful uploads in memory."""
 
-        big_text = '#' + ('a' * (5 * 1024 * 1024 + 10))
-        status, _, _ = _http_request(
-            port,
-            'POST',
-            '/api/overlay/upload',
-            headers=headers,
-            body={'name': 'big.reg', 'text': big_text},
-        )
-        assert status == 413
+    port, headers = region_sandbox
+    big_text = '#' + ('a' * (5 * 1024 * 1024 + 10))
+    status, _, _ = _http_request(
+        port,
+        'POST',
+        '/api/overlay/upload',
+        headers=headers,
+        body={'name': 'big.reg', 'text': big_text},
+    )
+    assert status == 413
 
-        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5.0)
-        try:
-            conn.putrequest('POST', '/api/overlay/upload')
-            conn.putheader('Host', f'127.0.0.1:{port}')
-            conn.putheader('X-Heapy-Token', session.token)
-            conn.putheader('Content-Type', 'text/plain')
-            conn.putheader('X-Overlay-Name', 'raw.reg')
-            conn.putheader('Content-Length', str(5 * 1024 * 1024 + 10))
-            conn.endheaders()
-            resp = conn.getresponse()
-            resp.read()
-            assert resp.status == 413
-        finally:
-            conn.close()
-
-        many_shapes = 'physical\n' + '\n'.join(f'circle({10 + i % 100},100,1)' for i in range(2001))
-        status, _, _ = _http_request(
-            port,
-            'POST',
-            '/api/overlay/upload',
-            headers=headers,
-            body={'name': 'many.reg', 'text': many_shapes},
-        )
-        assert status == 400
-
-        # valid memory-only upload must succeed without creating any file
-        before_files = set(tmp_path.rglob('*'))
-        valid_up = 'physical\npoint(10,10)\ncircle(200,200,12) # text={Up}\n'
-        status, _, raw = _http_request(
-            port,
-            'POST',
-            '/api/overlay/upload',
-            headers=headers,
-            body={'name': 'up.reg', 'text': valid_up},
-        )
-        assert status == 200
-        assert set(tmp_path.rglob('*')) == before_files
-        up_data = json.loads(raw.decode('utf-8'))
-        assert up_data['overlay']['source'] == 'upload'
-        assert up_data['overlay']['regions']['has_unsupported'] is True
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5.0)
+    try:
+        conn.putrequest('POST', '/api/overlay/upload')
+        conn.putheader('X-Heapy-Token', headers['X-Heapy-Token'])
+        conn.putheader('Content-Type', 'text/plain')
+        conn.putheader('X-Overlay-Name', 'raw.reg')
+        conn.putheader('Content-Length', str(5 * 1024 * 1024 + 10))
+        conn.endheaders()
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status == 413
     finally:
-        _stop_test_server(server, thread)
+        conn.close()
+
+    many_shapes = 'physical\n' + '\n'.join(f'circle({10 + i % 100},100,1)' for i in range(2001))
+    status, _, _ = _http_request(
+        port,
+        'POST',
+        '/api/overlay/upload',
+        headers=headers,
+        body={'name': 'many.reg', 'text': many_shapes},
+    )
+    assert status == 400
+
+    # valid memory-only upload must succeed without creating any file
+    before_files = set(tmp_path.rglob('*'))
+    valid_up = 'physical\npoint(10,10)\ncircle(200,200,12) # text={Up}\n'
+    status, _, raw = _http_request(
+        port,
+        'POST',
+        '/api/overlay/upload',
+        headers=headers,
+        body={'name': 'up.reg', 'text': valid_up},
+    )
+    assert status == 200
+    assert set(tmp_path.rglob('*')) == before_files
+    up_data = json.loads(raw.decode('utf-8'))
+    assert up_data['overlay']['source'] == 'upload'
+    assert up_data['overlay']['regions']['has_unsupported'] is True
 
 
 def test_saved_snapshot_contract_for_save_then_unsaved_edit_then_cancel(tmp_path, monkeypatch):
@@ -479,7 +431,7 @@ def test_saved_snapshot_contract_for_save_then_unsaved_edit_then_cancel(tmp_path
             if exit_mode == 'cancel':
                 status, _, _ = _http_request(port, 'POST', '/api/cancel', headers=headers, body={})
                 assert status == 200
-                assert session.done_event.is_set()
+                assert session.done_event.wait(timeout=2.0)
         finally:
             _stop_test_server(server, thread)
 
@@ -576,7 +528,7 @@ def test_complete_and_never_saved_cancel_contracts(tmp_path):
         body = json.loads(raw.decode('utf-8'))
         assert body['saved'] is True
         assert body['completed'] is True
-        assert session.done_event.is_set()
+        assert session.done_event.wait(timeout=2.0)
     finally:
         _stop_test_server(server, thread)
 
@@ -603,7 +555,7 @@ def test_complete_and_never_saved_cancel_contracts(tmp_path):
             server.server_port, 'POST', '/api/cancel', headers=headers, body={}
         )
         assert status == 200
-        assert cancel_session.done_event.is_set()
+        assert cancel_session.done_event.wait(timeout=2.0)
     finally:
         _stop_test_server(server, thread)
 
@@ -972,7 +924,7 @@ def test_disconnect_on_complete_and_cancel_still_sets_done_event(tmp_path, monke
     finally:
         _stop_test_server(server, thread)
 
-    assert complete_session.done_event.is_set() is True
+    assert complete_session.done_event.wait(timeout=2.0)
     res_complete = complete_session.build_result_snapshot()
     assert res_complete['saved'] is True
     assert res_complete['completed'] is True
@@ -992,7 +944,7 @@ def test_disconnect_on_complete_and_cancel_still_sets_done_event(tmp_path, monke
     finally:
         _stop_test_server(server, thread)
 
-    assert cancel_session.done_event.is_set() is True
+    assert cancel_session.done_event.wait(timeout=2.0)
     assert cancel_session.build_result_snapshot()['saved'] is False
 
 

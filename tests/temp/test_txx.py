@@ -21,6 +21,7 @@ def _flat_txx(pulse):
 
 
 def test_user_pulse_does_not_leak_into_detected_pulse():
+    """Keep manual pulse intervals separate from detected pulses."""
 
     txx = _flat_txx([])
 
@@ -31,6 +32,7 @@ def test_user_pulse_does_not_leak_into_detected_pulse():
 
 
 def test_user_pulse_applies_to_single_call_only():
+    """Apply a manual pulse interval to a single calculation."""
 
     txx = _flat_txx([[10, 20]])
 
@@ -45,6 +47,7 @@ def test_user_pulse_applies_to_single_call_only():
 
 
 def test_no_pulse_without_user_pulse_returns_false():
+    """Return false when no manual or detected pulse is available."""
 
     txx = _flat_txx([])
 
@@ -73,7 +76,7 @@ def test_find_txx_single_step_jump_and_boundary_cases():
 
 
 def test_calculate_txx_narrow_pulse_in_long_curve_no_oom():
-    """Verify narrow pulse inside long light curve uses local interpolation without OOM."""
+    """Interpolate a narrow pulse locally in a long observation."""
 
     time = np.linspace(0.0, 5000.0, 5001)
     ncts = np.zeros_like(time)
@@ -98,7 +101,7 @@ def test_get_mc_errors_zero_mad_does_not_collapse_to_zero():
 
 
 def test_txx_validation_save_guard_json_lbkg_and_repeated_find_pulse(tmp_path):
-    """Verify pair-sorting, save guard, JSON-safe lbkg/rbkg, gg NaN err, and repeated find_pulse."""
+    """Validate pulse ordering, background serialization and repeated searches."""
 
     txx = _flat_txx([[10, 20]])
     with pytest.raises(RuntimeError, match='calculate'):
@@ -135,7 +138,7 @@ def test_txx_validation_save_guard_json_lbkg_and_repeated_find_pulse(tmp_path):
 
 
 def test_txx_no_pulse_save_returns_false_and_validates_xx_and_overlap(tmp_path):
-    """Verify P0-6 no-pulse save compatibility and P1-4 xx / overlapping-pulse checks."""
+    """Handle missing pulses and reject invalid fractions and overlapping ranges."""
 
     txx = _flat_txx([])
     assert txx.calculate(xx=0.9) is False
@@ -156,7 +159,7 @@ def test_txx_no_pulse_save_returns_false_and_validates_xx_and_overlap(tmp_path):
 
 
 def test_find_txx_two_step_jump_on_dense_grid_and_out_of_pulse_tail():
-    """Verify P0-6: dense-grid two-step jump does not collapse to 0 and tail stays resolved."""
+    """Resolve both steps and the late tail on a dense time grid."""
 
     # >= 1000-point grid with two-step jump 0 -> 10 -> 100 crossing csf1=5 and csf2=95
     time = np.arange(1005, dtype=float)
@@ -187,7 +190,7 @@ def test_find_txx_two_step_jump_on_dense_grid_and_out_of_pulse_tail():
 
 
 def test_txx_ccts_matches_gap_masked_mc_observation_and_copies_input():
-    """Verify Txx ccts matches gap-masked mc_ncts[0] and temporal classes copy caller arrays."""
+    """Accumulate gap-masked counts and isolate the input arrays."""
 
     from heapy.temp.cwt import CWT
     from heapy.temp.mvt import MVT

@@ -76,9 +76,20 @@ _LOCAL_GRBS = [
 ]
 
 
-@pytest.mark.parametrize('grb_name', _LOCAL_GRBS)
+@pytest.mark.local_data
+@pytest.mark.parametrize(
+    'grb_name',
+    _LOCAL_GRBS
+    or [
+        pytest.param(
+            None,
+            marks=pytest.mark.skip(reason='Optional GRB arrays missing from tests/temp/output'),
+            id='no-local-data',
+        )
+    ],
+)
 def test_saved_real_grb_arrays_recompute_haar_mvt_consistently(grb_name):
-    """When local real-GRB diagnostic arrays exist, live-recompute MVT and verify consistency."""
+    """Recompute local Haar estimates and compare them with saved diagnostics."""
 
     out_dir = OUT_ROOT / grb_name / 'pgsignal_current'
     summary = json.loads((out_dir / 'pgsignal_mvt_summary.json').read_text())

@@ -60,7 +60,7 @@ def test_rebin_gstat_zero_error_preserves_tail_bins():
 
 
 def test_multi_rebin_resets_criteria_preserves_inputs_and_uses_backscale():
-    """Verify multi_rebin re-evaluates all datasets each step and does not mutate caller lists."""
+    """Recheck all datasets at each rebin step and preserve caller inputs."""
 
     bins = np.column_stack([np.arange(0.0, 4.0), np.arange(1.0, 5.0)])
     # Dataset 0 passes at bin 0 (net=+5), then drops negative at bin 1 (net=-10), recovers at bin 2
@@ -138,7 +138,7 @@ def test_find_peak_binned_handles_nan_gaps_and_validates_inputs():
 
 
 def test_simulate_peak_rate_handles_nonpositive_resamples_and_bkg_nans():
-    """Verify weak-signal non-positive resamples and NaN background gaps do not poison output."""
+    """Isolate nonpositive resamples and missing background intervals."""
 
     edges = np.arange(0.0, 6.0)
     counts = np.array([5.0, 5.0, 8.0, 5.0, 5.0])
@@ -167,7 +167,7 @@ def test_simulate_peak_rate_handles_nonpositive_resamples_and_bkg_nans():
 
 
 def test_misc_util_data_edge_cases():
-    """Verify get_items_by_idx, scale_of_one, split_bool_mask, format_err_latex, and gaussian."""
+    """Check index selection, scaling, mask runs and uncertainty formatting."""
 
     assert get_items_by_idx([1, 2, 3], []) == []
     assert get_items_by_idx([[1, 2], [3]], [0]) == [[1, 2]]
@@ -191,7 +191,7 @@ def test_misc_util_data_edge_cases():
 
 
 def test_rebin_pgstat_zero_bkg_err_find_peak_neg_gap_and_subnormal_latex():
-    """Verify pgstat zero bkg_err merges safely, find_peak skips pure-NaN gaps, subnormal latex ok."""
+    """Handle zero uncertainty, missing peak samples and subnormal values."""
 
     # pgstat with zero bkg_err on bin 0 must merge forward rather than crash in pgsig
     bins = np.array([[0.0, 1.0], [1.0, 2.0], [2.0, 3.0]])
@@ -311,7 +311,7 @@ def test_find_peak_intervals_validation():
 
 
 def test_find_peak_unbinned_intervals_left_clamped():
-    """Verify unbinned find_peak handles photons near interval start and excludes outside spikes."""
+    """Count early unbinned photons and exclude out-of-window peaks."""
 
     ts = np.array([0.1, 0.11, 0.12, 0.13, 0.14, 1.1, 1.2, 1.3])
     t1, t2, cts, rate = find_peak(1.0, mode='unbinned', ts=ts, intervals=(1.0, 3.0))
@@ -370,7 +370,7 @@ def test_parse_bin_grid_and_indices_in_intervals():
 
 
 def test_parse_bin_grid_allows_float_roundoff_exposure_and_clamps():
-    """Verify full-exposure float roundoff passes and clamps while real over-exposure fails."""
+    """Clamp roundoff at full exposure and reject genuine overexposure."""
 
     bins_01 = np.arange(6, dtype=float) * 0.1
     exp_01 = np.full(5, 0.1, dtype=float)

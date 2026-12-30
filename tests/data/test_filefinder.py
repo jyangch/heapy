@@ -18,6 +18,8 @@ from heapy.data.retrieve import gbmRetrieve
 
 
 class FakeFTP:
+    """Serve in-memory FTP files and count directory listings and transfers."""
+
     def __init__(self, files):
 
         self.files = files
@@ -27,6 +29,7 @@ class FakeFTP:
     def nlst(self, path):
 
         self.listings[path] += 1
+
         return [name for name in self.files if str(Path(name).parent) == path]
 
     def voidcmd(self, command):
@@ -49,6 +52,8 @@ class FakeFTP:
 
 
 class Response(BytesIO):
+    """Model an HTTP response with a configurable advertised size."""
+
     def __init__(self, data, size=None):
 
         super().__init__(data)
@@ -57,6 +62,8 @@ class Response(BytesIO):
 
 
 class FakeHTTPS:
+    """Serve HTML listings and simulate interrupted or unavailable downloads."""
+
     def __init__(self, files):
 
         self.files = files
@@ -89,16 +96,19 @@ class FakeHTTPS:
             data, size=len(data) + 100 if self.failures.get(url) == 'truncated' else None
         )
         self.responses.append(response)
+
         return response
 
 
-def no_ftp(self):
+def _forbid_ftp(self):
+    """Fail on any attempt to open FTP for an HTTPS or local hit."""
 
     raise AssertionError('HTTPS/local retrieval must not open FTP')
 
 
 @pytest.mark.parametrize('https_available', [True, False])
 def test_cross_midnight_retrieval_lists_each_day_once(tmp_path, monkeypatch, https_available):
+    """List each daily archive only once across a midnight boundary."""
 
     files = {}
     for day, hour in [('19', '23'), ('20', '00')]:
@@ -129,7 +139,7 @@ def test_cross_midnight_retrieval_lists_each_day_once(tmp_path, monkeypatch, htt
     monkeypatch.setattr(
         FileFinder,
         '_ensure_ftp_connection',
-        no_ftp if https_available else lambda self: setattr(self, 'ftp_connection', ftp),
+        _forbid_ftp if https_available else lambda self: setattr(self, 'ftp_connection', ftp),
     )
     result = gbmRetrieve.from_utc('2026-09-20T00:00:54', -1800, 200, datapath=str(tmp_path)).rtv_res
     assert len(result['tte']) == 14
@@ -164,10 +174,11 @@ def test_cross_midnight_retrieval_lists_each_day_once(tmp_path, monkeypatch, htt
 
 @pytest.mark.parametrize('ftp_url', [None, 'ftp://example.org/data'])
 def test_https_listing_and_download_need_no_ftp(tmp_path, monkeypatch, ftp_url):
+    """Fetch a complete observation over HTTPS without connecting to FTP."""
 
     https = FakeHTTPS({'/web/first.fit': b'web' * 100})
     monkeypatch.setattr(module, 'urlopen', https)
-    monkeypatch.setattr(FileFinder, '_ensure_ftp_connection', no_ftp)
+    monkeypatch.setattr(FileFinder, '_ensure_ftp_connection', _forbid_ftp)
     finder = FileFinder(str(tmp_path), ftp_url, 'https://example.org/web')
     assert finder.find('first.fit') == [str(tmp_path / 'first.fit')]
     assert (tmp_path / 'first.fit').read_bytes() == b'web' * 100
@@ -176,11 +187,12 @@ def test_https_listing_and_download_need_no_ftp(tmp_path, monkeypatch, ftp_url):
 
 
 def test_local_match_avoids_all_remote_requests(tmp_path, monkeypatch):
+    """Serve a local match without contacting either remote archive."""
 
     (tmp_path / 'local.fit').write_bytes(b'local' * 100)
     https = FakeHTTPS({})
     monkeypatch.setattr(module, 'urlopen', https)
-    monkeypatch.setattr(FileFinder, '_ensure_ftp_connection', no_ftp)
+    monkeypatch.setattr(FileFinder, '_ensure_ftp_connection', _forbid_ftp)
     finder = FileFinder(str(tmp_path), 'ftp://example.org/data', 'https://example.org/web')
     assert finder.find('local.fit') == [str(tmp_path / 'local.fit')]
     assert not https.requests
@@ -188,6 +200,7 @@ def test_local_match_avoids_all_remote_requests(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('failure', ['listing', 'missing', 'unavailable', 'truncated'])
 def test_https_failure_falls_back_to_ftp(tmp_path, monkeypatch, failure):
+    """Recover a failed HTTPS request through FTP."""
 
     https = FakeHTTPS({} if failure == 'missing' else {'/web/first.fit': b'web' * 100})
     if failure != 'missing':
@@ -212,6 +225,7 @@ def test_https_failure_falls_back_to_ftp(tmp_path, monkeypatch, failure):
 
 
 def test_partial_https_success_is_preserved_during_ftp_fallback(tmp_path, monkeypatch):
+    """Fetch only missing files over FTP after a partial HTTPS success."""
 
     https = FakeHTTPS({'/web/item_a.fit': b'web' * 100, '/web/item_b.fit': b'bad' * 100})
     https.failures['https://example.org/web/item_b.fit'] = 'truncated'
@@ -228,6 +242,7 @@ def test_partial_https_success_is_preserved_during_ftp_fallback(tmp_path, monkey
 
 
 def test_https_index_filters_links_and_decodes_filename(tmp_path, monkeypatch):
+    """Decode valid filenames while ignoring external links and nested paths."""
 
     https = FakeHTTPS({'/web/item space&name.fit': b'data' * 100})
     https.indexes['https://example.org/web/'] = """<html><body>
@@ -247,6 +262,7 @@ def test_https_index_filters_links_and_decodes_filename(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('protocol', ['ftp', 'https'])
 def test_cached_listing_refreshes_when_new_file_is_requested(tmp_path, monkeypatch, protocol):
+    """Refresh a cached listing when a new filename is requested."""
 
     files = {'/data/first.fit': b'a' * 200}
     ftp, https = FakeFTP(files), FakeHTTPS(files)
@@ -260,6 +276,7 @@ def test_cached_listing_refreshes_when_new_file_is_requested(tmp_path, monkeypat
 
 
 def test_https_cache_is_keyed_by_url_and_failed_listings_are_not_cached(tmp_path, monkeypatch):
+    """Cache successful listings by URL and retry failed requests."""
 
     https = FakeHTTPS({'/one/a.fit': b'a' * 200, '/two/b.fit': b'b' * 200})
     monkeypatch.setattr(module, 'urlopen', https)
@@ -275,6 +292,7 @@ def test_https_cache_is_keyed_by_url_and_failed_listings_are_not_cached(tmp_path
 
 
 def test_failed_ftp_listing_is_not_cached(tmp_path):
+    """Retry an FTP listing after a transient error."""
 
     ftp = FakeFTP({'/data/first.fit': b'a' * 200})
     finder = FileFinder(str(tmp_path), 'ftp://example.org/data')
@@ -291,6 +309,7 @@ def test_failed_ftp_listing_is_not_cached(tmp_path):
 def test_cached_replaced_version_is_refreshed_after_download_failure(
     tmp_path, monkeypatch, protocol
 ):
+    """Refresh stale filenames when a remote version has been replaced."""
 
     files = {'/data/target_v00.fit': b'old' * 100, '/data/seed.fit': b'seed' * 100}
     ftp, https = FakeFTP(files), FakeHTTPS(files)
@@ -310,6 +329,7 @@ def test_cached_replaced_version_is_refreshed_after_download_failure(
 
 
 def test_https_root_directory_is_supported(tmp_path, monkeypatch):
+    """Resolve files listed at the HTTPS server root."""
 
     https = FakeHTTPS({'/first.fit': b'root' * 100})
     monkeypatch.setattr(module, 'urlopen', https)
@@ -319,6 +339,7 @@ def test_https_root_directory_is_supported(tmp_path, monkeypatch):
 
 
 def test_partial_https_success_survives_ftp_reconnect_failure(tmp_path, monkeypatch):
+    """Keep completed downloads when the fallback connection fails."""
 
     finder = FileFinder(str(tmp_path), 'ftp://example.org/data')
     finder.ftp_connection = FakeFTP(
@@ -347,6 +368,7 @@ def test_partial_https_success_survives_ftp_reconnect_failure(tmp_path, monkeypa
 
 @pytest.mark.parametrize('https_available', [True, False])
 def test_gbm_burst_uses_https_with_ftp_fallback(tmp_path, monkeypatch, https_available):
+    """Resolve a GBM burst with HTTPS first and FTP as a fallback."""
 
     directory = '/fermi/data/gbm/bursts/2018/bn180703949/current'
     detectors = ['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7', 'n8', 'n9', 'na', 'nb', 'b0', 'b1']
@@ -360,7 +382,7 @@ def test_gbm_burst_uses_https_with_ftp_fallback(tmp_path, monkeypatch, https_ava
     monkeypatch.setattr(
         FileFinder,
         '_ensure_ftp_connection',
-        no_ftp if https_available else lambda self: setattr(self, 'ftp_connection', ftp),
+        _forbid_ftp if https_available else lambda self: setattr(self, 'ftp_connection', ftp),
     )
     result = gbmRetrieve.from_burst('bn180703949', datapath=str(tmp_path)).rtv_res
     assert list(result['tte']) == detectors
@@ -383,6 +405,7 @@ def test_gbm_burst_uses_https_with_ftp_fallback(tmp_path, monkeypatch, https_ava
 def test_combined_versions_are_sorted_on_all_return_paths(
     tmp_path, monkeypatch, unrecoverable_file
 ):
+    """Return all versions in the same order across retrieval paths."""
 
     files = {'/data/item_v00.fit': b'old' * 100, '/data/item_v01.fit': b'new' * 100}
     if unrecoverable_file:
@@ -407,6 +430,7 @@ def test_combined_versions_are_sorted_on_all_return_paths(
 
 
 def test_burst_selects_latest_version_after_ftp_fallback(tmp_path, monkeypatch):
+    """Select the newest burst file after switching to FTP."""
 
     directory = '/fermi/data/gbm/bursts/2018/bn180703949/current'
     old = directory + '/glg_healpix_all_bn180703949_v00.fit'
@@ -426,6 +450,7 @@ def test_burst_selects_latest_version_after_ftp_fallback(tmp_path, monkeypatch):
 
 
 def test_unreachable_ftp_aborts_gbm_after_one_connection_retry_budget(tmp_path, monkeypatch):
+    """Stop GBM retrieval after exhausting the FTP connection budget."""
 
     attempts = []
 
@@ -442,6 +467,7 @@ def test_unreachable_ftp_aborts_gbm_after_one_connection_retry_budget(tmp_path, 
 
 
 def test_cached_ftp_listing_does_not_hide_reconnect_exhaustion(tmp_path, monkeypatch):
+    """Surface a failed FTP reconnect even with a cached listing."""
 
     finder = FileFinder(str(tmp_path), 'ftp://example.org/data')
     finder.ftp_connection = FakeFTP(
@@ -478,6 +504,7 @@ def test_cached_ftp_listing_does_not_hide_reconnect_exhaustion(tmp_path, monkeyp
 def test_https_retry_resumes_only_when_version_and_range_match(
     tmp_path, monkeypatch, second_response
 ):
+    """Resume only when the response matches the cached version and byte range."""
 
     payload = b'old-prefix-' * 20000
     replacement = b'new-content-' * 20000
@@ -495,6 +522,7 @@ def test_https_retry_resumes_only_when_version_and_range_match(
 
             if self.tell():
                 raise TimeoutError('interrupted read')
+
             return super().read(min(size, 65536))
 
         def read1(self, size=-1):
@@ -524,6 +552,7 @@ def test_https_retry_resumes_only_when_version_and_range_match(
                 '"different"' if second_response == 'changed_etag' else '"original"'
             )
         responses.append(response)
+
         return response
 
     monkeypatch.setattr(module, 'urlopen', open_url)
@@ -551,6 +580,7 @@ def test_https_retry_resumes_only_when_version_and_range_match(
 
 @pytest.mark.parametrize('scheme', ['https', 'http'])
 def test_https_timeout_does_not_refresh_a_cached_directory(tmp_path, monkeypatch, scheme):
+    """Avoid refetching a directory on a file transfer timeout."""
 
     https = FakeHTTPS({'/data/seed.fit': b'seed' * 100, '/data/item.fit': b'item' * 100})
     monkeypatch.setattr(module, 'urlopen', https)
@@ -565,6 +595,7 @@ def test_https_timeout_does_not_refresh_a_cached_directory(tmp_path, monkeypatch
 
 @pytest.mark.parametrize('existing_file', [False, True])
 def test_failed_ftp_transfer_never_publishes_a_partial_file(tmp_path, existing_file):
+    """Keep incomplete transfers out of the final FTP destination."""
 
     class InterruptedFTP(FakeFTP):
         def retrbinary(self, command, callback, blocksize=8192):
@@ -598,6 +629,7 @@ def test_failed_ftp_transfer_never_publishes_a_partial_file(tmp_path, existing_f
 def test_https_repeated_interruptions_preserve_progress(
     tmp_path, monkeypatch, failures, expected_attempts, succeeds
 ):
+    """Retain valid partial data across repeated interruptions."""
 
     # True: one chunk followed by timeout; False: connection timeout,
     # except the final False of a successful scenario, which completes.
@@ -609,6 +641,7 @@ def test_https_repeated_interruptions_preserve_progress(
 
             if self.tell():
                 raise TimeoutError('interrupted read')
+
             return super().read1(min(size, 65536))
 
     def open_url(request, timeout):
@@ -625,6 +658,7 @@ def test_https_repeated_interruptions_preserve_progress(
             assert request.get_header('If-range') == '"stable"'
             response.status = 206
             response.headers['Content-Range'] = f'bytes {offset}-{len(payload) - 1}/{len(payload)}'
+
         return response
 
     monkeypatch.setattr(module, 'urlopen', open_url)
@@ -646,6 +680,7 @@ def test_https_repeated_interruptions_preserve_progress(
 
 
 def test_https_ignored_ranges_do_not_count_repeated_bytes_as_progress(tmp_path, monkeypatch):
+    """Count only new bytes when a server ignores range requests."""
 
     requests = []
 
@@ -654,6 +689,7 @@ def test_https_ignored_ranges_do_not_count_repeated_bytes_as_progress(tmp_path, 
 
             if self.tell():
                 raise TimeoutError('interrupted read')
+
             return super().read1(min(size, 65536))
 
     def open_url(request, timeout):
@@ -661,6 +697,7 @@ def test_https_ignored_ranges_do_not_count_repeated_bytes_as_progress(tmp_path, 
         requests.append(request)
         response = InterruptedResponse(b'x' * 200000)
         response.headers['ETag'] = '"stable"'
+
         # 200 ignores Range and repeats the same prefix
         return response
 
@@ -698,7 +735,7 @@ def test_filefinder_match_files_and_safe_ftp_cleanup(tmp_path):
 
 
 def test_filefinder_https_redirect_latin1_small_file_and_auto_mkdir(tmp_path, monkeypatch):
-    """Verify HTTPS handles redirects, latin-1 HTML indexes, small files, and auto-mkdir."""
+    """Follow redirects and decode Latin-1 indexes in new local directories."""
 
     class RedirectLatin1Response(BytesIO):
         def __init__(self, data, url, content_type='text/html; charset=iso-8859-1'):
@@ -721,8 +758,10 @@ def test_filefinder_https_redirect_latin1_small_file_and_auto_mkdir(tmp_path, mo
             html = '<html><body>caf\xe9 <a href="tiny.reg">tiny.reg</a></body></html>'.encode(
                 'iso-8859-1'
             )
+
             return RedirectLatin1Response(html, 'https://mirror.example.org/pub/data/')
         assert urlparse(url).netloc == 'mirror.example.org'
+
         return RedirectLatin1Response(small_payload, url, content_type='application/octet-stream')
 
     monkeypatch.setattr(module, 'urlopen', fake_urlopen)
@@ -735,7 +774,7 @@ def test_filefinder_https_redirect_latin1_small_file_and_auto_mkdir(tmp_path, mo
 
 
 def test_filefinder_ftp_basename_type_i_and_prefixed_paths(tmp_path):
-    """Verify FTP sends TYPE I before size() and handles bare basenames or relative prefixes."""
+    """Set FTP binary mode before querying sizes and resolve relative paths."""
 
     small_payload = b'circle(10,20,5)\n'
 
@@ -755,6 +794,7 @@ def test_filefinder_ftp_basename_type_i_and_prefixed_paths(tmp_path):
         def size(self, path):
 
             assert path == '/remote/dir/small.reg'
+
             return len(small_payload)
 
         def retrbinary(self, cmd, callback):
@@ -792,12 +832,14 @@ def test_filefinder_ftp_basename_type_i_and_prefixed_paths(tmp_path):
         def voidcmd(self, cmd):
 
             self.cmds.append(cmd)
+
             return '200 OK'
 
         def size(self, path):
 
             assert 'TYPE I' in self.cmds
             assert path == '/remote/dir/a.fit'
+
             return len(payload)
 
         def retrbinary(self, cmd, callback):

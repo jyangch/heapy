@@ -148,7 +148,7 @@ def test_filter_copies_input_sandboxes_eval_and_validates_mask():
 
 
 def test_calc_exposure_handles_missing_dead_time_and_matches_exact_sum(tmp_path):
-    """Verify calc_exposure works without DEAD_TIME and matches vectorized dead-time sum."""
+    """Compute exposure with and without per-event dead time."""
 
     gecam_file = tmp_path / 'gecam.fits'
     _write_gecam_evt(gecam_file, [1.0, 2.0, 3.0], [0, 1, 2], [0, 0, 0])
@@ -168,7 +168,7 @@ def test_calc_exposure_handles_missing_dead_time_and_matches_exact_sum(tmp_path)
 
 
 def test_calc_poisson_binsize_exact_one_and_extract_bkg_edge_cases(tmp_path):
-    """Verify _calc_poisson_binsize==1, non-truncated spec_binsize, short interval, and >66 slices."""
+    """Keep narrow spectrum bins and handle long sequences of time slices."""
 
     prob = 1.0 - np.exp(-1.0)
     assert Event._calc_poisson_binsize(100, 100.0, prob) == pytest.approx(1.0)
@@ -218,7 +218,7 @@ def test_calc_poisson_binsize_exact_one_and_extract_bkg_edge_cases(tmp_path):
 
 
 def test_extract_spectrum_decision_3a_deadtime_and_3b_ogip_fits(tmp_path):
-    """Verify Decision 3A non-constant deadtime scaling, Decision 3B int32 COUNTS, OGIP headers."""
+    """Scale background by live time and write integer Poisson source counts."""
 
     rng = np.random.default_rng(7)
     # non-contiguous channel IDs
@@ -299,8 +299,7 @@ def test_extract_spectrum_decision_3a_deadtime_and_3b_ogip_fits(tmp_path):
         bkg_ch10 = float(bdata['COUNTS'][-1])
         bkg_exp = float(bhdr['EXPOSURE'])
 
-    # Decision 3A: burst slice exposure is ~2.4 s (40% deadtime); pure-background channel 10
-    # matches true live-time expectation (~120 counts), never the unscaled ~196 counts!
+    # At 40% dead time the 2.4 s live exposure predicts about 120 counts in channel 10.
     assert bkg_exp == pytest.approx(src_exp, rel=1e-9)
     assert src_exp == pytest.approx(2.4, abs=0.05)
     assert bkg_ch10 == pytest.approx(120.0, rel=0.15)
@@ -308,7 +307,7 @@ def test_extract_spectrum_decision_3a_deadtime_and_3b_ogip_fits(tmp_path):
 
 
 def test_event_slice_time_clears_filter_info_and_lc_bins_small_binsize(tmp_path):
-    """Verify slice_time resets zombie _filter_info and lc_bins handles microsecond binsize."""
+    """Reset filter metadata on slicing and support microsecond bins."""
 
     gbm_file = tmp_path / 'gbm_slice.fits'
     _write_gbm_tte(gbm_file, np.linspace(100.0, 110.0, 101), np.zeros(101, dtype=np.int16))
@@ -327,7 +326,7 @@ def test_event_slice_time_clears_filter_info_and_lc_bins_small_binsize(tmp_path)
 
 
 def test_subclasses_single_file_no_dedupe_grid_clamp_and_gecam_validation(tmp_path, monkeypatch):
-    """Verify single-file photon preservation, gridTTE energy clamp/gti, gecamEVT setters, from_utc."""
+    """Preserve single-file events and validate GRID and GECAM inputs."""
 
     # 1. Single-file gbmTTE must NOT drop two real photons with identical (TIME, PHA)
     dup_file = tmp_path / 'gbm_dup.fits'
@@ -371,6 +370,7 @@ def test_subclasses_single_file_no_dedupe_grid_clamp_and_gecam_validation(tmp_pa
 
         calls['datapath'] = datapath
         calls['dets'] = dets
+
         return DummyRtv({'tte': {'n0': [None]}, 'poshist': [None]})
 
     monkeypatch.setattr('heapy.pipe.event.gbmRetrieve.from_utc', classmethod(fake_from_utc))
@@ -381,7 +381,7 @@ def test_subclasses_single_file_no_dedupe_grid_clamp_and_gecam_validation(tmp_pa
 
 
 def test_filter_masked_column_and_event_validation_guards(tmp_path):
-    """Verify Filter treats masked rows as False and Event validates CHANTYPE, EBOUNDS, and slices."""
+    """Exclude masked rows and validate channel metadata and time slices."""
 
     masked_col = table.MaskedColumn([1.0, 2.0, -999.0], mask=[False, False, True], name='ENERGY')
     tbl_masked = table.Table([table.Column([10.0, 20.0, 30.0], name='TIME'), masked_col])
@@ -411,7 +411,7 @@ def test_filter_masked_column_and_event_validation_guards(tmp_path):
 
 
 def test_event_src_phaii_out_of_window_subms_names_and_deadtime_additivity(tmp_path):
-    """Verify full-table src counts, sub-10 ms unique slice names, and deadtime additivity."""
+    """Preserve source counts, distinct slice names and additive dead time."""
 
     times_40 = np.linspace(0.005, 39.995, 4000)
     phas_40 = np.zeros(4000, dtype=np.int16)
@@ -477,7 +477,7 @@ def test_event_src_phaii_out_of_window_subms_names_and_deadtime_additivity(tmp_p
 
 
 def test_gbm_extract_response_relative_paths_and_grid_paired_from_utc(tmp_path, monkeypatch):
-    """Verify gbmTTE resolves relative paths before chdir and gridTTE pairs tte/rsp jointly."""
+    """Resolve relative GBM paths and match GRID event and response files."""
 
     gbm_file = tmp_path / 'gbm_rel.fits'
     _write_gbm_tte(gbm_file, np.linspace(0.005, 39.995, 4000), np.zeros(4000, dtype=np.int16))
@@ -536,7 +536,7 @@ def test_gbm_extract_response_relative_paths_and_grid_paired_from_utc(tmp_path, 
 
 
 def test_event_chantype_column_selection_and_atomic_filter_rollback(tmp_path):
-    """Verify Event honors CHANTYPE when PHA and PI both exist and preserves state on filter error."""
+    """Respect CHANTYPE in dual-column data and roll back failed filters."""
 
     evt_path = tmp_path / 'dual_ch.fits'
     ev_hdu = fits.BinTableHDU.from_columns(

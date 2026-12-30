@@ -84,7 +84,7 @@ def test_significance_rejects_invalid_inputs():
 
 
 def test_ppsig_sigma_exact_cubic_monotonic_boundary_large_counts_and_nan():
-    """Verify ppsig(sigma>0) avoids bimodal trap, k->-1+ cliff, large-n cancellation, and NaN loss."""
+    """Find the Gaussian-nuisance optimum across competing likelihood peaks."""
 
     # Bimodal case: must match exact global minimum (-1.979138) and stay monotonic vs n=0 (-2.0)
     z1 = float(ppsig(1, 1, 100.0, sigma=0.5))
@@ -138,7 +138,7 @@ def test_pgsig_inv_and_ppsig_inv_round_trip():
 
 
 def test_significance_extreme_mu_ratio_and_large_n_no_overflow_or_warning():
-    """Verify extreme mu << obs ratios and huge n avoid log1p collapse, warnings, and overflow."""
+    """Preserve finite significance for extreme count and mean ratios."""
 
     with warnings.catch_warnings():
         warnings.simplefilter('error')

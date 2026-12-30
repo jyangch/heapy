@@ -42,7 +42,7 @@ def test_pg_snr_decision_2a_zero_counts_and_gaps():
 
 
 def test_pgsignal_exposure_weighted_block_background(tmp_path):
-    """Verify deadtime exp < binsize scales block background integral so pure bkg stays bkg."""
+    """Scale the block background integral by live time in dead-time bins."""
 
     rng = np.random.default_rng(42)
     bins = np.arange(0.0, 100.0 + 1e-9, 1.0)
@@ -120,7 +120,7 @@ def test_pgsignal_frombin_all_ignored_fallback_and_gap_classification():
 
 
 def test_pgsignal_from_components_validation_and_local_gap():
-    """Verify from_components validates empty/exp and masks local gaps in ts and re_snr."""
+    """Validate component inputs and mask gaps in event times and block SNR."""
 
     with pytest.raises(ValueError, match='empty'):
         pgSignal.from_components([])
@@ -169,6 +169,7 @@ def test_ppsignal_frombin_gap_block_and_save_backscale(tmp_path, monkeypatch):
     def spy_plot_block(self, edges, re_rate, re_net):
 
         captured['re_net'] = np.array(re_net, copy=True)
+
         return orig_plot_block(self, edges, re_rate, re_net)
 
     monkeypatch.setattr(SignalPlotter, 'plot_block', spy_plot_block)
@@ -298,7 +299,7 @@ def test_pgsignal_two_point_basefit_and_caller_array_isolation():
 
 
 def test_ggsignal_rejects_inf_masks_gap_snr_and_empty_tau_diagnostic(tmp_path):
-    """Verify ggSignal rejects non-finite inf, masks gap re_snr, and handles empty tau plots."""
+    """Reject infinities, mask gap SNR and allow empty duration plots."""
 
     bins5 = np.arange(6, dtype=float)
     with pytest.raises(ValueError, match='inf'):
@@ -320,7 +321,7 @@ def test_ggsignal_rejects_inf_masks_gap_snr_and_empty_tau_diagnostic(tmp_path):
 
 
 def test_ppsignal_duplicate_timestamps_and_bounded_events_all_cells():
-    """Verify repeated photon timestamps retain counts and BoundedEvents keeps all boundaries."""
+    """Retain coincident photons and every independent block boundary."""
 
     t_grid = np.arange(0.5, 60.0)
     ts_dup = np.repeat(t_grid, [1] * 25 + [12] * 10 + [1] * 25)
@@ -343,7 +344,7 @@ def test_ppsignal_duplicate_timestamps_and_bounded_events_all_cells():
 
 
 def test_ggsignal_zero_error_bins_and_pgsignal_repeated_loop_isolation(tmp_path):
-    """Verify ggSignal excludes zero-error/NaN bins consistently and pgSignal.loop resets state."""
+    """Exclude invalid Gaussian bins and reset automatic background fits."""
 
     sig_gg = ggSignal([1, 1, 100, 1, 1], [1, 1, 0, 1, 1], np.arange(6, dtype=float))
     sig_gg.loop()

@@ -29,10 +29,12 @@ def _nrbutler_reference_light_curve():
     rate += 50.0 * np.exp(-0.5 * ((t - 0.2) / 0.08) ** 2)
     rate += rng.normal(0.0, 5.0, n)
     rate_err = np.full(n, 5.0)
+
     return rate, rate_err, dt
 
 
 def test_haar_mvt_reproduces_nrbutler2025_reference_vector():
+    """Match the upstream Haar timescale on a deterministic test vector."""
 
     rate, rate_err, dt = _nrbutler_reference_light_curve()
 
@@ -60,6 +62,7 @@ def test_haar_mvt_reproduces_nrbutler2025_reference_vector():
 
 
 def test_haar_mvt_unfiltered_real_grb_matches_upstream_reference_image():
+    """Reproduce the unfiltered Haar result for the bundled reference curve."""
 
     data_path = Path(__file__).resolve().parent / 'input' / 'grb_lc.txt.gz'
     _time, rate, rate_err = np.loadtxt(data_path, unpack=True, usecols=(0, 2, 3))
@@ -88,6 +91,7 @@ def test_haar_mvt_unfiltered_real_grb_matches_upstream_reference_image():
 
 
 def test_haar_mvt_rejects_removed_drop_nonfinite_parameter():
+    """Reject the removed noise-filtering keyword."""
 
     rate, rate_err, dt = _nrbutler_reference_light_curve()
 
@@ -96,6 +100,7 @@ def test_haar_mvt_rejects_removed_drop_nonfinite_parameter():
 
 
 def test_haar_mvt_returns_limit_when_not_enough_significant_scales():
+    """Report an upper limit when too few scales are significant."""
 
     rng = np.random.default_rng(123)
     rate = rng.poisson(20, 64).astype(float)
@@ -122,6 +127,7 @@ def test_haar_mvt_returns_limit_when_not_enough_significant_scales():
 
 
 def test_haar_mvt_rejects_nonuniform_dt():
+    """Reject uneven sampling for Haar analysis."""
 
     rate = np.ones(5)
     rate_err = np.ones(5)
@@ -131,6 +137,7 @@ def test_haar_mvt_rejects_nonuniform_dt():
 
 
 def test_resolve_time_grid_accepts_float32_quantized_uniform_time():
+    """Allow quantization in uniformly spaced float32 timestamps."""
 
     dt = 2e-4
     n = 10000
@@ -144,6 +151,7 @@ def test_resolve_time_grid_accepts_float32_quantized_uniform_time():
 
 
 def test_resolve_time_grid_rejects_skipped_bin():
+    """Reject a missing sample in an otherwise uniform time grid."""
 
     dt = 2e-4
     time = -1.0 + dt * np.arange(100)
@@ -154,6 +162,7 @@ def test_resolve_time_grid_rejects_skipped_bin():
 
 
 def test_derive_uniform_dt_accepts_float32_quantized_edges():
+    """Recover a uniform step from quantized float32 edges."""
 
     dt = 2e-4
     n = 10000
@@ -163,6 +172,7 @@ def test_derive_uniform_dt_accepts_float32_quantized_edges():
 
 
 def test_ggMVT_uses_same_haar_core_as_direct_rate_input():
+    """Match the Gaussian wrapper to direct rate-based Haar analysis."""
 
     rate, rate_err, dt = _nrbutler_reference_light_curve()
     bins = np.arange(rate.size + 1, dtype=float) * dt
@@ -178,6 +188,7 @@ def test_ggMVT_uses_same_haar_core_as_direct_rate_input():
 
 
 def test_ggMVT_calculate_uses_twin_only_for_analysis():
+    """Limit the Haar calculation to the requested interval."""
 
     rate, rate_err, dt = _nrbutler_reference_light_curve()
     bins = np.arange(rate.size + 1, dtype=float) * dt
@@ -198,6 +209,7 @@ def test_ggMVT_calculate_uses_twin_only_for_analysis():
 
 
 def test_mvt_accepts_bins_and_legacy_dt_time_grid_forms():
+    """Accept explicit edges and the legacy time-step representation."""
 
     rate, rate_err, dt = _nrbutler_reference_light_curve()
     bins = np.arange(rate.size + 1, dtype=float) * dt
@@ -212,6 +224,7 @@ def test_mvt_accepts_bins_and_legacy_dt_time_grid_forms():
 
 
 def test_ggMVT_requires_bin_edges_not_legacy_dt():
+    """Require explicit bin edges for the Gaussian wrapper."""
 
     rate, rate_err, dt = _nrbutler_reference_light_curve()
 
@@ -220,6 +233,7 @@ def test_ggMVT_requires_bin_edges_not_legacy_dt():
 
 
 def test_pgMVT_from_pgsignal_bypasses_lazy_event_constructor():
+    """Reuse a fitted signal without invoking the lazy event constructor."""
 
     rate, rate_err, dt = _nrbutler_reference_light_curve()
     bins = np.arange(rate.size + 1, dtype=float) * dt
@@ -237,6 +251,7 @@ def test_pgMVT_from_pgsignal_bypasses_lazy_event_constructor():
 
 
 def test_calculate_summary_reports_upstream_diagnostic_times(capsys):
+    """Report T_snr and T_beta without printing the sampling interval."""
 
     rate, rate_err, dt = _nrbutler_reference_light_curve()
     bins = np.arange(rate.size + 1, dtype=float) * dt
@@ -251,6 +266,7 @@ def test_calculate_summary_reports_upstream_diagnostic_times(capsys):
 
 
 def test_pgMVT_is_lazy_and_ppMVT_is_eager(fred_events):
+    """Defer background fitting only for the Gaussian-background event path."""
 
     src, bkg, t1, t2, dt, _ = fred_events
     bins = np.arange(t1, t2 + dt, dt)
@@ -266,6 +282,7 @@ def test_pgMVT_is_lazy_and_ppMVT_is_eager(fred_events):
 
 
 def test_ggMVT_save_writes_json_and_pdf(tmp_path):
+    """Save the Gaussian Haar result and its diagnostic figure."""
 
     rate, rate_err, dt = _nrbutler_reference_light_curve()
     bins = np.arange(rate.size + 1, dtype=float) * dt
@@ -283,6 +300,7 @@ def test_ggMVT_save_writes_json_and_pdf(tmp_path):
 
 
 def test_scaleogram_defaults_to_upstream_max_dt():
+    """Use the upstream maximum scale for the default scaleogram."""
 
     rate, rate_err, dt = _nrbutler_reference_light_curve()
     mvt, lo, hi, upper, diag = calculate_haar_mvt(rate, rate_err, dt)
@@ -328,6 +346,7 @@ def test_scaleogram_defaults_to_upstream_max_dt():
 
 
 def test_upper_limit_scaleogram_does_not_draw_measurement_marker():
+    """Omit the measurement marker when the result is an upper limit."""
 
     rate = np.full(64, 20.0)
     rate_err = np.sqrt(rate)
@@ -359,6 +378,7 @@ def test_upper_limit_scaleogram_does_not_draw_measurement_marker():
 
 
 def test_save_before_calculate_raises(tmp_path):
+    """Reject attempts to save an uncomputed result."""
 
     rate, rate_err, dt = _nrbutler_reference_light_curve()
     bins = np.arange(rate.size + 1, dtype=float) * dt
@@ -369,7 +389,7 @@ def test_save_before_calculate_raises(tmp_path):
 
 
 def test_mvt_early_return_no_positive_noise_power_does_not_crash(tmp_path):
-    """Verify early return (zero error -> no-positive-noise-power) works in calculate() and save()."""
+    """Save zero-error results even when no noise power is positive."""
 
     rate = np.ones(16)
     rate_err = np.zeros(16)

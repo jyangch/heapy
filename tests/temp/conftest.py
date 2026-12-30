@@ -9,11 +9,13 @@ def _fred_profile(time, t0=0.0, rise=0.5, decay=1.5, shape=1.5, amp=200.0):
 
     left = amp * np.exp(-((np.abs(time - t0) / rise) ** shape))
     right = amp * np.exp(-((np.abs(time - t0) / decay) ** shape))
+
     return np.where(time < t0, left, right)
 
 
 @pytest.fixture
 def rng():
+    """Create a deterministic generator for each event simulation."""
 
     return np.random.default_rng(450001)
 

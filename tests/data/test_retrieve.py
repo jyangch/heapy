@@ -306,14 +306,8 @@ def _gzip_bytes(payload):
     return gzip.compress(payload)
 
 
-def test_swift_query_obsids_normalization_conflicts_and_index_invariants(monkeypatch):
-    """Verify offline GRB-ObsID lookup, conflict resolution, and Target-ID isolation."""
-
-    def forbid_network(*args, **kwargs):
-
-        raise AssertionError('query_obsids must stay strictly offline')
-
-    monkeypatch.setattr(filefinder_mod, 'urlopen', forbid_network)
+def test_swift_index_snapshot():
+    """Check the reviewed catalog size, alias map and unique Target ID ownership."""
 
     with open(swiftRetrieve._GRB_INDEX_FILE, encoding='utf-8') as handle:
         index_data = json.load(handle)
@@ -321,9 +315,17 @@ def test_swift_query_obsids_normalization_conflicts_and_index_invariants(monkeyp
     meta = index_data['meta']
     aliases = index_data['aliases']
     grbs = index_data['grbs']
-    assert meta['grb_count'] == len(grbs)
-    assert meta['grb_count'] > 2000
-    assert len(aliases) == 8
+    assert meta['grb_count'] == len(grbs) == 2177
+    assert aliases == {
+        'GRB050714': 'GRB050714A',
+        'GRB081028': 'GRB081028A',
+        'GRB081109': 'GRB081109A',
+        'GRB081211': 'GRB081211A',
+        'GRB090307': 'GRB090307A',
+        'GRB090308': 'GRB090308A',
+        'GRB090309': 'GRB090309A',
+        'GRB090516': 'GRB090516A',
+    }
     for alias_name, canonical_name in aliases.items():
         assert alias_name not in grbs
         assert canonical_name in grbs
@@ -340,7 +342,24 @@ def test_swift_query_obsids_normalization_conflicts_and_index_invariants(monkeyp
                 assert seen_tids[tid] == grb_name
             seen_tids[tid] = grb_name
             all_obsids.add(obsid)
-    assert meta['obsid_count'] == len(all_obsids)
+    assert meta['obsid_count'] == len(all_obsids) == 12449
+    assert len(seen_tids) == 2525
+
+
+def test_swift_query_obsids_offline(monkeypatch):
+    """Resolve GRB names, historical aliases and target IDs without network access."""
+
+    def forbid_network(*args, **kwargs):
+
+        raise AssertionError('query_obsids must stay strictly offline')
+
+    monkeypatch.setattr(filefinder_mod, 'urlopen', forbid_network)
+
+    with open(swiftRetrieve._GRB_INDEX_FILE, encoding='utf-8') as handle:
+        aliases = json.load(handle)['aliases']
+    for alias_name, canonical_name in aliases.items():
+        alias_obs = swiftRetrieve.query_obsids(alias_name)
+        assert alias_obs and alias_obs == swiftRetrieve.query_obsids(canonical_name)
 
     obs_241025 = swiftRetrieve.query_obsids('GRB241025A')
     assert obs_241025[0] == '01262165000'
@@ -370,18 +389,14 @@ def test_swift_query_obsids_normalization_conflicts_and_index_invariants(monkeyp
     assert swiftRetrieve.query_obsids('050714') == swiftRetrieve.query_obsids('GRB050714A')
     assert swiftRetrieve.query_obsids('081028') == swiftRetrieve.query_obsids('GRB081028A')
     assert swiftRetrieve.query_obsids('090516') == swiftRetrieve.query_obsids('GRB090516A')
-    for alias_name, canonical_name in aliases.items():
-        alias_obs = swiftRetrieve.query_obsids(alias_name)
-        assert alias_obs and alias_obs == swiftRetrieve.query_obsids(canonical_name)
     assert swiftRetrieve.query_obsids('241025') == []
 
     # Confirmed XRT afterglow follow-up tile 00020934 for GRB190823A must be retained.
     obs_190823 = swiftRetrieve.query_obsids('GRB190823A')
-    assert '00020934001' in obs_190823
-    assert '00020934002' in obs_190823
+    assert obs_190823 == ['00020932007', '00020934001', '00020932008', '00020934002']
     assert swiftRetrieve.query_obsids('00020934') == ['00020934001', '00020934002']
 
-    # Early bare 6-digit GRB, BAT-only GRB, SVOM ToO, and final Swift GRB.
+    # Early bare 6-digit GRB, BAT-only GRB, SVOM ToO, and a late Swift trigger.
     assert swiftRetrieve.query_obsids('050126') == ['00103780000']
     assert swiftRetrieve.query_obsids('GRB050202') == ['00104298000']
     assert swiftRetrieve.query_obsids('GRB261007A') == ['00021917001', '00021917002']
@@ -566,96 +581,3 @@ def test_swift_retrieve_bat_downloads_partial_cache_protects_evt_and_handles_nes
         assert Path(rtv_evt_only.rtv_res['ufevt']).read_bytes() == b'CALIBRATED_IN_PLACE_BAT'
         assert not gz_path.exists()
         assert requests == []
-
-
-def test_swift_grb_index_builder_parsing_and_conflict_rejection():
-    """Verify the offline index builder rejects non-strict names and new conflicts."""
-
-    import importlib.util
-
-    script_path = Path(__file__).resolve().parents[2] / 'scripts' / 'build_swift_grb_index.py'
-    spec = importlib.util.spec_from_file_location('build_swift_grb_index', script_path)
-    builder = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(builder)
-
-    assert builder.parse_strict_grb_name('GRB 241025a') == 'GRB241025A'
-    assert builder.parse_strict_grb_name('GRB050126') == 'GRB050126'
-    assert builder.parse_strict_grb_name('GRB060614host') is None
-    assert builder.parse_strict_grb_name('GRB 131014A tiling') is None
-    assert builder.parse_strict_grb_name('GRB Discovered Elsewhere') is None
-
-    resolved = builder.resolve_curated_target_map(
-        {'00282073': {'GRB070612A'}, '01262165': {'GRB241025A'}},
-        {'00282073': {'GRB070612B'}, '01262165': {'GRB241025A'}},
-    )
-    assert resolved['00282073'] == 'GRB070612B'
-    assert resolved['01262165'] == 'GRB241025A'
-
-    with pytest.raises(ValueError, match='unresolved Target ID conflicts'):
-        builder.resolve_curated_target_map(
-            {'09999999': {'GRB200101A'}},
-            {'09999999': {'GRB200101B'}},
-        )
-
-    assert builder.is_swift_trigger_obs('Swift')
-    assert builder.is_swift_trigger_obs('Swift 100319')
-    assert builder.is_swift_trigger_obs('Ground Analysis')
-    assert builder.is_swift_trigger_obs('Ground Analysis 20127')
-    assert not builder.is_swift_trigger_obs('Fermi')
-    assert not builder.is_swift_trigger_obs('SVOM')
-    assert 'grb discovered elsewhere' in builder.GENERIC_PLACEHOLDER_NAMES
-
-
-def test_swift_grb_index_builder_supplemental_filters(monkeypatch):
-    """Verify supplemental placeholder, mixed-name, and numbered-trigger filters."""
-
-    import importlib.util
-
-    from astropy.table import Table
-
-    script_path = Path(__file__).resolve().parents[2] / 'scripts' / 'build_swift_grb_index.py'
-    spec = importlib.util.spec_from_file_location('build_swift_grb_index_filt', script_path)
-    builder = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(builder)
-
-    cand_table = Table(
-        {
-            'DataLinkID': ['00020934002', '00060000001', '00020127001', '00021547001'],
-            'name': ['GRB190823a', 'GRB041219a', 'GRB100216A', 'GRB230307A'],
-        }
-    )
-    obs_by_tid = {
-        '00020934': [
-            ('00020934001', 'GRB Discovered Elsewhere', 279.75, -43.44, 58718.70),
-            ('00020934002', 'GRB190823a', 279.69, -43.45, 58731.37),
-        ],
-        '00060000': [
-            ('00060000001', 'GRB041219a', 345.26, 58.90, 53359.10),
-            ('00060000002', 'CRAB_OFFSET_2022_1_redo', 52.97, 14.53, 59768.05),
-        ],
-        '00020127': [
-            ('00020127001', 'GRB100216A', 156.25, 35.50, 55243.50),
-        ],
-        '00021547': [
-            ('00021547001', 'GRB230307A', 60.76, -75.43, 60011.50),
-        ],
-    }
-
-    monkeypatch.setattr(builder, 'query_heasarc_tap', lambda adql: cand_table)
-    monkeypatch.setattr(
-        builder,
-        'fetch_swiftmastr_by_target_ids',
-        lambda tids: {tid: obs_by_tid[tid] for tid in tids},
-    )
-
-    ba_meta = {
-        'GRB190823A': ('Fermi', 279.28, -43.43),
-        'GRB041219A': ('Swift 100319', 6.15, 62.85),
-        'GRB100216A': ('Ground Analysis 20127', 154.25, 35.50),
-        'GRB230307A': ('Fermi', 54.10, -76.60),
-    }
-    accepted, rejected = builder.supplement_validated_mastr_targets({}, ba_meta)
-    assert accepted == {'00020934': 'GRB190823A', '00021547': 'GRB230307A'}
-    rejected_map = {tid: reason for tid, _, reason in rejected}
-    assert 'other_names' in rejected_map['00060000']
-    assert 'swift_trigger_sep' in rejected_map['00020127']

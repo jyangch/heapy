@@ -5,82 +5,89 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         python-version: ['3.10', '3.12']
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out source (v7.0.1)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - name: Set up Python (v7.1.0)
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: ${{ matrix.python-version }}
 
       - name: Install package and test tools
         run: |
           python -m pip install --upgrade pip
-          pip install -e . pytest ruff setuptools wheel
+          python -m pip install -e . pytest ruff setuptools wheel
 
       - name: Lint and format check
         run: |
           ruff check heapy tests scripts setup.py examples/wxt/wxt.ipynb
           ruff format --check heapy tests scripts setup.py
 
+      - name: Check JavaScript modules
+        run: |
+          for module in heapy/region/ui/*.js; do
+            node --input-type=module --check < "$module"
+          done
+
       - name: Run test suite
         env:
           MPLBACKEND: Agg
-        run: pytest -q
+        run: python -m pytest -q -rs
 
       - name: Verify wheel packaging and CLI
         run: |
-          rm -rf /tmp/dist /tmp/wheel-venv
-          python -m pip wheel --no-deps --no-build-isolation -w /tmp/dist .
-          python -m venv --system-site-packages /tmp/wheel-venv
-          /tmp/wheel-venv/bin/pip install --no-deps --force-reinstall /tmp/dist/*.whl
-          cd /tmp
-          /tmp/wheel-venv/bin/python -c "
-          import glob, os, zipfile
+          work_dir=$(mktemp -d "$RUNNER_TEMP/heapy-wheel.XXXXXXXX")
+          trap 'rm -rf "$work_dir"' EXIT
+          python -m pip wheel --no-deps --no-build-isolation -w "$work_dir" .
+          python -m venv --system-site-packages "$work_dir/venv"
+          cd "$work_dir"
+          venv/bin/python -m pip install --no-deps --force-reinstall ./*.whl
+          venv/bin/python -I - <<'PY'
+          from pathlib import Path
+          import os
+          import sys
+          from zipfile import ZipFile
+
           import heapy
-          wheel_files = glob.glob('/tmp/dist/*.whl')
-          assert len(wheel_files) == 1, f'Expected 1 wheel, got {wheel_files}'
-          with zipfile.ZipFile(wheel_files[0]) as zf:
-              names = zf.namelist()
-          ds_store = [n for n in names if os.path.basename(n) == '.DS_Store']
-          assert not ds_store, f'Found .DS_Store in wheel: {ds_store}'
-          ui_assets = (
-              'index.html',
-              'style.css',
-              'app.js',
-              'state.js',
-              'api.js',
-              'geometry.js',
-              'canvas.js',
-              'charts.js',
-              'editor.js',
-          )
-          for asset in ui_assets:
-              expected = f'heapy/region/ui/{asset}'
-              assert expected in names, f'Missing {expected} in wheel'
-          assert not any(n.startswith('heapy/refs/region_ui/') for n in names)
-          assert 'heapy/refs/swift/grb_obsids.json' in names
-          assert not any(n.startswith('scripts/') for n in names)
-          pkg_dir = os.path.realpath(os.path.dirname(os.path.abspath(heapy.__file__)))
-          venv_dir = os.path.realpath('/tmp/wheel-venv')
-          assert pkg_dir.startswith(venv_dir + os.sep), f'Unexpected import path: {pkg_dir}'
-          for asset in ui_assets:
-              asset_path = os.path.join(pkg_dir, 'region', 'ui', asset)
-              assert os.path.isfile(asset_path), f'Missing installed asset: {asset_path}'
-          swift_index = os.path.join(pkg_dir, 'refs', 'swift', 'grb_obsids.json')
-          assert os.path.isfile(swift_index), f'Missing installed swift index: {swift_index}'
           from heapy.data.retrieve import swiftRetrieve
-          assert '01262165000' in swiftRetrieve.query_obsids('GRB241025A')
           from heapy.region import select_region
+
+          source = Path(os.environ['GITHUB_WORKSPACE']) / 'heapy'
+          installed = Path(heapy.__file__).resolve().parent
+          assert installed.is_relative_to(Path(sys.prefix).resolve()), installed
+          wheel, = Path.cwd().glob('*.whl')
+          excluded = {'tests', 'scripts', '.github', '.superpowers', '.DS_Store'}
+          with ZipFile(wheel) as archive:
+              for name in archive.namelist():
+                  assert not excluded.intersection(Path(name).parts), name
+                  assert not name.startswith('heapy/refs/region_ui/'), name
+
+              assets = [source / 'refs/swift/grb_obsids.json']
+              for pattern in ('*.html', '*.css', '*.js'):
+                  assets.extend((source / 'region/ui').glob(pattern))
+              for asset in assets:
+                  relative = asset.relative_to(source)
+                  expected = asset.read_bytes()
+                  assert archive.read(f'heapy/{relative}') == expected, relative
+                  assert (installed / relative).read_bytes() == expected, relative
+
+          assert '01262165000' in swiftRetrieve.query_obsids('GRB241025A')
           assert callable(select_region)
-          "
-          /tmp/wheel-venv/bin/heapy-region --help
-          /tmp/wheel-venv/bin/python -W error::RuntimeWarning -m heapy.region --help
-          rm -rf /tmp/dist /tmp/wheel-venv
+          PY
+          venv/bin/heapy-region --help
+          venv/bin/python -I -W error::RuntimeWarning -m heapy.region --help

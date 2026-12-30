@@ -31,7 +31,7 @@ from heapy.util.tools import (
 
 
 def test_hxmt_and_gecam_met_utc_handle_leap_seconds_via_utc_scale():
-    """Verify HXMT and GECAM conversions use UTC epoch and handle leap seconds properly."""
+    """Respect UTC epochs and leap seconds in HXMT and GECAM conversions."""
 
     assert hxmt_met_to_utc(0.0) == '2012-01-01T00:00:00.000'
     assert hxmt_utc_to_met('2012-01-01T00:00:00') == pytest.approx(0.0)
@@ -72,7 +72,7 @@ def test_fermi_utc_goback_closes_fits_handle(tmp_path):
 
 
 def test_savetxt_loadtxt_and_find_file_edge_cases(tmp_path):
-    """Verify ragged savetxt padding, empty/invalid loadtxt, and glob order in find_file."""
+    """Pad ragged rows, validate text inputs and preserve glob ordering."""
 
     out = tmp_path / 'ragged.txt'
     assert savetxt(str(out), [[1.0, 2.0], [3.0]], fmt='.2f') is True
@@ -163,7 +163,7 @@ def test_tools_fingerprint_superdict_and_json_encoder():
 
 
 def test_find_file_substring_savetxt_ndarray_empty_and_fingerprint_structured_nan(tmp_path):
-    """Verify find_file substring compat, savetxt empty/2D ndarray, and structured/NaN fingerprints."""
+    """Check substring matches, table output and structured fingerprints."""
 
     (tmp_path / 'glg_poshist_all_240101_v00.fit').write_text('x')
     # Plain string without wildcards matches substring (backward compatible)
@@ -189,7 +189,7 @@ def test_find_file_substring_savetxt_ndarray_empty_and_fingerprint_structured_na
 
 
 def test_validate_scalar_types_bounds_and_errors():
-    """Verify validate_scalar normalizes valid scalars and rejects booleans, NaN, and bad bounds."""
+    """Normalize scalar inputs and reject booleans, NaNs and invalid bounds."""
 
     assert validate_scalar('dt', 2, float, gt=0.0) == 2.0
     assert type(validate_scalar('dt', 2, float, gt=0.0)) is float
@@ -219,7 +219,7 @@ def test_validate_scalar_types_bounds_and_errors():
 
 
 def test_fingerprint_distinguishes_structured_dtypes_with_same_itemsize():
-    """Verify get_fingerprint separates structured arrays and void scalars by full dtype."""
+    """Include the full dtype in structured-array and void fingerprints."""
 
     s1 = np.array([(1, 2.0)], dtype=[('a', '<i8'), ('b', '<f8')])
     s2 = np.array([(1, 2.0)], dtype=[('x', '<i8'), ('y', '<f8')])

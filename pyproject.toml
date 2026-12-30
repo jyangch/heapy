@@ -40,3 +40,6 @@ force-sort-within-sections = true
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+markers = [
+    "local_data: recompute diagnostics from optional local GRB data",
+]

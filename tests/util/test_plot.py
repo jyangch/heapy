@@ -47,7 +47,7 @@ def test_plot_palettes_and_rc_context_isolation():
 
 
 def test_apply_axes_ticks_legend_placement_and_plotly_layout():
-    """Verify inward tick styling, inline vs outside-right legend bbox, and Plotly layout."""
+    """Check inward ticks, legend placement and Plotly layout."""
 
     with plt_rc_context():
         fig, ax = plt.subplots(figsize=(3.5, 3.0))
@@ -91,7 +91,7 @@ def test_apply_axes_ticks_legend_placement_and_plotly_layout():
 
 
 def test_standalone_plotters_and_skymap_enforce_shared_rc_without_leaking(tmp_path):
-    """Verify standalone Plotter classes and gbmSkyMap stay immune to caller global rcParams."""
+    """Isolate standalone plotters and GBM sky maps from global style changes."""
 
     dirty_rc = {
         'font.family': 'serif',
@@ -158,7 +158,7 @@ def test_standalone_plotters_and_skymap_enforce_shared_rc_without_leaking(tmp_pa
 
 
 def test_rebin_plot_xy_breaks_across_discontinuous_tranges_only():
-    """Verify gap insertion breaks disjoint tranges while preserving contiguous high-MET grids."""
+    """Break disjoint traces and preserve continuous bins at high MET."""
 
     disjoint = np.array([[0.0, 2.0], [2.0, 4.0], [7.0, 10.0], [10.0, 12.8]])
     times = np.mean(disjoint, axis=1)

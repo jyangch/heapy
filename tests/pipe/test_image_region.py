@@ -189,6 +189,7 @@ def _install_image_fake_xselect(
     def fake_run_xselect(commands, **kwargs):
 
         state['calls'].append(list(commands))
+
         if state['fail']:
             return '', 'simulated xselect failure'
 
@@ -651,6 +652,7 @@ def test_from_wxtobs_fxtobs_xrtobs_interactive_flag(tmp_path, monkeypatch):
     def fake_select(*args, **kwargs):
 
         selector_calls.append(kwargs)
+
         if not selector_mode['saved']:
             return {'saved': False, 'completed': False, 'regfile': None, 'bkregfile': None}
         reg_out = kwargs['regfile']

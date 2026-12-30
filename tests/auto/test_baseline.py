@@ -70,7 +70,7 @@ def test_snip_handles_large_dt_and_caches_spline():
 
 
 def test_baseline_small_n_and_zero_weight_ignore_mask():
-    """Verify N=2..9 never crashes across all 6 methods and w==0 bad regions stay isolated."""
+    """Fit short series with all six methods and isolate zero-weight regions."""
 
     for method in Baseline._ALLOWED_METHODS:
         for n in (2, 3, 4, 5, 8):
