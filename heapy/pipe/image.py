@@ -2882,14 +2882,17 @@ class swiftImage(Image):
         return {'psf_params': psf_params, 'timezero': self.timezero}
 
     @classmethod
-    def from_xrtobs(cls, obsid, mode, datapath=None, interactive=False, selector_kwargs=None):
+    def from_xrtobs(
+        cls, obsid, mode, datapath=None, interactive=False, selector_kwargs=None, *, download=True
+    ):
         """Retrieve Swift/XRT observation data and construct a swiftImage instance.
 
         Fetches event, region, attitude, housekeeping header, and mode
         files for the specified XRT observation.
 
         Args:
-            obsid: Swift observation ID string.
+            obsid: Swift observation ID string (e.g. ``'01262165003'`` or
+                ``'GRB241025A/01262165003'``).
             mode: XRT observation mode (``'pc'`` or ``'wt'``).
             datapath: Local directory containing the observation data, or
                 ``None`` to use the default retrieval path.
@@ -2897,13 +2900,16 @@ class swiftImage(Image):
                 ``bkreg`` is missing.
             selector_kwargs: Optional extra keyword arguments forwarded to
                 ``select_region`` when launched interactively.
+            download: When ``True``, allow ``swiftRetrieve.from_xrtobs`` to
+                download missing archive files from UKSSDC ``reproc``. Set to
+                ``False`` for strictly offline lookup.
 
         Raises:
             RuntimeError: If interactive region selection is cancelled before
                 saving.
         """
 
-        rtv = swiftRetrieve.from_xrtobs(obsid, mode, datapath)
+        rtv = swiftRetrieve.from_xrtobs(obsid, mode, datapath, download=download)
 
         file = rtv.rtv_res['evt']
         regfile = rtv.rtv_res['reg']
@@ -2916,8 +2922,9 @@ class swiftImage(Image):
             if file is None:
                 raise ValueError('event file not found for XRT observation')
             evt_dir = os.path.dirname(os.path.abspath(file))
-            target_reg = regfile or os.path.join(evt_dir, f'sw{obsid}x{mode}po.reg')
-            target_bkg = bkregfile or os.path.join(evt_dir, f'sw{obsid}x{mode}pobk.reg')
+            _, obs_id = swiftRetrieve._extract_obs_id(obsid)
+            target_reg = regfile or os.path.join(evt_dir, f'sw{obs_id}x{mode}po.reg')
+            target_bkg = bkregfile or os.path.join(evt_dir, f'sw{obs_id}x{mode}pobk.reg')
             psf_params = None if str(mode).lower() == 'wt' else cls._PSF_PARAMS
             kwargs = cls._merge_selector_kwargs(
                 {'psf_params': psf_params},

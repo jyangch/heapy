@@ -48,6 +48,7 @@ setup(
             'refs/mcilwain_l/*.npy',
             'refs/psf_model/*.cod',
             'refs/psf_model/*.dat',
+            'refs/swift/grb_obsids.json',
         ],
         'heapy.region': [
             'ui/*.html',

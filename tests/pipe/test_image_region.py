@@ -705,26 +705,34 @@ def test_from_wxtobs_fxtobs_xrtobs_interactive_flag(tmp_path, monkeypatch):
     assert selector_calls[-1]['regfile'] == str(fxt_dir / 'fxt_A_001_src.reg')
     assert selector_calls[-1]['bkregfile'] == str(fxt_dir / 'fxt_A_001_bkg.reg')
 
-    monkeypatch.setattr(
-        swiftRetrieve,
-        'from_xrtobs',
-        classmethod(
-            lambda cls, obsid, mode, datapath=None: Retrieve(
-                {
-                    'evt': str(xrt_evt),
-                    'reg': None,
-                    'bkreg': None,
-                    'att': str(xrt_att),
-                    'xhd': str(xrt_xhd),
-                    'mode': mode,
-                }
-            )
-        ),
-    )
+    seen_download = []
+
+    def fake_from_xrtobs(cls, obsid, mode, datapath=None, *, download=True):
+
+        seen_download.append((obsid, mode, datapath, download))
+
+        return Retrieve(
+            {
+                'evt': str(xrt_evt),
+                'reg': None,
+                'bkreg': None,
+                'att': str(xrt_att),
+                'xhd': str(xrt_xhd),
+                'mode': mode,
+            }
+        )
+
+    monkeypatch.setattr(swiftRetrieve, 'from_xrtobs', classmethod(fake_from_xrtobs))
     swiftImage.from_xrtobs('001', 'wt', interactive=True)
     assert selector_calls[-1]['regfile'] == str(xrt_dir / 'sw001xwtpo.reg')
     assert selector_calls[-1]['bkregfile'] == str(xrt_dir / 'sw001xwtpobk.reg')
     assert selector_calls[-1]['psf_params'] is None
+    assert seen_download[-1] == ('001', 'wt', None, True)
+
+    swiftImage.from_xrtobs('GRB241025A/01262165003', 'pc', interactive=True, download=False)
+    assert selector_calls[-1]['regfile'] == str(xrt_dir / 'sw01262165003xpcpo.reg')
+    assert selector_calls[-1]['bkregfile'] == str(xrt_dir / 'sw01262165003xpcpobk.reg')
+    assert seen_download[-1] == ('GRB241025A/01262165003', 'pc', None, False)
 
 
 def test_edit_region_rejects_nonpositive_src_backscale_without_mutating_state(

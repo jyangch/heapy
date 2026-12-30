@@ -826,3 +826,40 @@ def test_batpipe_failure_cleanup_preserves_user_files_and_image_atomic_filter(
         img.filter('PI')
     assert (len(img.event), len(img.src_event), len(img.bkg_event)) == (n_evt, n_src, n_bkg)
     assert img.filter_info['tag'] == 'PI == 50'
+
+
+def test_batpipe_from_batobs_forwards_download_flag(tmp_path, monkeypatch):
+    """Verify batPipe.from_batobs forwards the download keyword to swiftRetrieve."""
+
+    from heapy.data.retrieve import Retrieve, swiftRetrieve
+
+    seen = []
+
+    def fake_from_batobs(cls, obsid, datapath=None, *, download=True):
+
+        seen.append((obsid, datapath, download))
+
+        return Retrieve(
+            {
+                'obsid': obsid,
+                'ufevt': str(tmp_path / 'uf.evt'),
+                'caldb': str(tmp_path / 'cal.hk.gz'),
+                'detmask': str(tmp_path / 'mask.hk.gz'),
+                'att': str(tmp_path / 'att.fits.gz'),
+                'aux': str(tmp_path / 'aux.fits.gz'),
+            }
+        )
+
+    init_args = []
+
+    def fake_init(self, ufevtfile, caldbfile, detmaskfile, attfile, auxfile=None):
+
+        init_args.append((ufevtfile, caldbfile, detmaskfile, attfile, auxfile))
+
+    monkeypatch.setattr(swiftRetrieve, 'from_batobs', classmethod(fake_from_batobs))
+    monkeypatch.setattr(batPipe, '__init__', fake_init)
+
+    batPipe.from_batobs('01262165000', datapath=str(tmp_path), download=False)
+    assert seen == [('01262165000', str(tmp_path), False)]
+    assert len(init_args) == 1
+    assert init_args[0][0] == str(tmp_path / 'uf.evt')

@@ -292,23 +292,27 @@ class batPipe:
         self._clear_lc_state()
 
     @classmethod
-    def from_batobs(cls, obsid, datapath=None):
+    def from_batobs(cls, obsid, datapath=None, *, download=True):
         """Construct a pipeline instance from a Swift BAT observation ID.
 
         Retrieves the required files for the observation via
         ``swiftRetrieve.from_batobs`` and passes them to ``__init__``.
 
         Args:
-            obsid: Swift observation identifier string (e.g. ``'00012345678'``).
+            obsid: Swift observation identifier string (e.g. ``'00012345678'``
+                or ``'GRB241025A/01262165000'``).
             datapath: Local root directory to search for observation data.
                 Passed directly to ``swiftRetrieve.from_batobs``; uses the
                 default search path when ``None``.
+            download: When ``True``, allow ``swiftRetrieve.from_batobs`` to
+                download missing archive files from UKSSDC ``reproc``. Set to
+                ``False`` for strictly offline lookup.
 
         Returns:
             A fully initialised ``batPipe`` instance ready for data reduction.
         """
 
-        rtv = swiftRetrieve.from_batobs(obsid, datapath)
+        rtv = swiftRetrieve.from_batobs(obsid, datapath, download=download)
 
         ufevtfile = rtv.rtv_res['ufevt']
         caldbfile = rtv.rtv_res['caldb']

@@ -13,7 +13,9 @@ Example:
 """
 
 from datetime import datetime, timedelta
+import functools
 import gzip
+import json
 import os
 import re
 import shutil
@@ -736,12 +738,142 @@ class epRetrieve(Retrieve):
 class swiftRetrieve(Retrieve):
     """Retrieve Swift XRT and BAT data files for an observation.
 
-    Wraps ``FileFinder`` to locate calibrated event files, response files,
-    and auxiliary files for Swift XRT (WT or PC mode) and BAT observations
-    from the local data cache.
+    Wraps ``FileFinder`` to locate calibrated event files, housekeeping
+    files, and attitude files for Swift XRT (WT or PC mode) and BAT
+    observations from the local data cache, downloading missing archive
+    files on demand from the UKSSDC ``reproc`` mirror when enabled.
+    Also provides offline GRB-to-ObsID lookup against the bundled
+    historical Swift GRB index under ``heapy/refs/swift/grb_obsids.json``.
     """
 
     _XRT_MODES = ('wt', 'pc')
+    _UKSSDC_REPROC_URL = 'https://www.swift.ac.uk/archive/reproc'
+    _GRB_INDEX_FILE = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        'refs',
+        'swift',
+        'grb_obsids.json',
+    )
+    _STANDARD_OBSID_RE = re.compile(r'^\d{11}$')
+    _TARGET_ID_RE = re.compile(r'^\d{8}$')
+    _GRB_QUERY_RE = re.compile(r'^(?:GRB\s*[_-]?\s*)?(\d{6}[A-Za-z]?)$', re.IGNORECASE)
+
+    @staticmethod
+    @functools.lru_cache(maxsize=4)
+    def _load_grb_index_file(index_file):
+        """Load and cache immutable GRB and Target-ID lookup maps from disk."""
+
+        with open(index_file, encoding='utf-8') as handle:
+            payload = json.load(handle)
+
+        raw_grbs = payload.get('grbs', {})
+        raw_aliases = payload.get('aliases', {})
+        grb_map = {}
+        alias_map = {
+            str(alias_name): str(canonical_name)
+            for alias_name, canonical_name in raw_aliases.items()
+        }
+        target_map = {}
+        for grb_name, obsids in raw_grbs.items():
+            obs_tuple = tuple(obsids)
+            grb_map[grb_name] = obs_tuple
+            for obsid in obs_tuple:
+                target_id = obsid[:8]
+                target_map.setdefault(target_id, []).append(obsid)
+
+        frozen_target_map = {tid: tuple(obsids) for tid, obsids in target_map.items()}
+
+        return grb_map, alias_map, frozen_target_map
+
+    @classmethod
+    def query_obsids(cls, query):
+        """Query archived Swift ObsIDs from the local historical GRB index.
+
+        Performs a fully offline lookup against ``heapy/refs/swift/grb_obsids.json``,
+        built from UKSSDC and NASA HEASARC public Swift GRB catalogs. Returns
+        chronologically ordered 11-digit ObsIDs associated with the matched
+        GRB; specific instrument modes (BAT event vs XRT PC/WT) and sky
+        coverage must be verified separately.
+
+        Args:
+            query: GRB name (e.g. ``'GRB241025A'``, ``'GRB 241025A'``,
+                ``'241025A'``, or ``'050126'``) or an 8-digit Swift Target ID
+                (e.g. ``'01262165'``). Eight-digit Target ID queries are
+                restricted to GRB targets in the bundled index and return only
+                segments belonging to that Target ID.
+
+        Returns:
+            List of 11-digit ObsID strings (preserving leading zeros) ordered
+            by observation start time, or an empty list when no entry matches.
+
+        Raises:
+            TypeError: If ``query`` is not a ``str``.
+        """
+
+        if not isinstance(query, str):
+            raise TypeError(f'query must be str, got {type(query).__name__}')
+
+        cleaned = query.strip()
+
+        if not cleaned:
+            return []
+
+        grb_map, alias_map, target_map = cls._load_grb_index_file(cls._GRB_INDEX_FILE)
+
+        if cls._TARGET_ID_RE.match(cleaned):
+            return list(target_map.get(cleaned, ()))
+
+        grb_match = cls._GRB_QUERY_RE.match(cleaned)
+
+        if grb_match is not None:
+            grb_key = 'GRB' + grb_match.group(1).upper()
+            obsids = grb_map.get(grb_key)
+            if obsids is None:
+                canonical = alias_map.get(grb_key)
+                obsids = grb_map.get(canonical, ()) if canonical is not None else ()
+
+            return list(obsids)
+
+        return []
+
+    @classmethod
+    def _extract_obs_id(cls, obsid):
+        """Validate ``obsid`` and extract the trailing observation identifier."""
+
+        if not isinstance(obsid, str):
+            raise TypeError(f'obsid must be str, got {type(obsid).__name__}')
+
+        cleaned = obsid.strip().strip('/\\')
+        if not cleaned:
+            raise ValueError('obsid must be a non-empty string')
+
+        obs_id = os.path.basename(cleaned.replace('\\', '/'))
+        if obs_id in ('', '.', '..'):
+            raise ValueError(f'invalid obsid: {obsid!r}')
+
+        return cleaned, obs_id
+
+    @classmethod
+    def _resolve_obs_location(cls, obsid, datapath, download):
+        """Resolve local cache directory, parsed ObsID, and optional archive URL."""
+
+        if not isinstance(download, bool):
+            raise TypeError(f'download must be bool, got {type(download).__name__}')
+
+        cleaned_obsid, obs_id = cls._extract_obs_id(obsid)
+
+        if datapath is None:
+            base_dir = cls._resolve_default_datapath('swift')
+        else:
+            if not isinstance(datapath, str):
+                raise TypeError(f'datapath must be str or None, got {type(datapath).__name__}')
+            base_dir = os.path.expanduser(datapath)
+
+        local_dir = os.path.join(base_dir, cleaned_obsid)
+        is_standard = bool(cls._STANDARD_OBSID_RE.match(obs_id))
+        remote_base = f'{cls._UKSSDC_REPROC_URL}/{obs_id}' if (download and is_standard) else None
+
+        return local_dir, obs_id, is_standard, remote_base
 
     @staticmethod
     def _decompress_gz_atomic(gz_path, out_path):
@@ -764,20 +896,63 @@ class swiftRetrieve(Retrieve):
             if temp_path is not None and os.path.exists(temp_path):
                 os.remove(temp_path)
 
+    @staticmethod
+    def _find_local_match(local_dir, feature):
+        """Return the last sorted local file matching ``feature``, or ``None``."""
+
+        if not os.path.isdir(local_dir):
+            return None
+
+        local_files = [
+            os.path.join(local_dir, name)
+            for name in os.listdir(local_dir)
+            if os.path.isfile(os.path.join(local_dir, name))
+        ]
+        matches = FileFinder._match_files(local_files, feature)
+
+        return sorted(matches)[-1] if matches else None
+
     @classmethod
-    def from_xrtobs(cls, obsid, mode, datapath=None):
+    def _retrieve_event_file(cls, finder, evt_feature, gz_feature):
+        """Reuse an existing ``.evt`` file, or fetch and decompress ``.evt.gz``."""
+
+        # Existing .evt files (such as in-place calibrated BAT events) must never be overwritten.
+        local_evt = cls._find_local_match(finder.local_dir, evt_feature)
+
+        if local_evt is not None:
+            return local_evt
+
+        evt_gz = cls._find_latest(finder, gz_feature)
+
+        if evt_gz is None:
+            return None
+
+        evt = evt_gz[:-3]
+        cls._decompress_gz_atomic(evt_gz, evt)
+
+        return evt
+
+    @classmethod
+    def from_xrtobs(cls, obsid, mode, datapath=None, *, download=True):
         """Retrieve Swift XRT observation data files.
 
-        Locates the calibrated event file (decompressing from ``.gz`` when
-        necessary), source and background region files, the XRT housekeeping
-        file, and the attitude file.
+        Locates the calibrated event file (reusing an existing ``.evt`` or
+        decompressing ``.evt.gz`` when absent), local source and background
+        region files, the XRT housekeeping file, and the attitude file.
+        When ``download=True`` and ``obsid`` resolves to a standard 11-digit
+        ObsID, missing archive files are downloaded on demand from the UKSSDC
+        ``reproc`` mirror; region files are always searched locally only.
 
         Args:
-            obsid: Swift observation ID string.
+            obsid: Swift observation ID string (e.g. ``'01262165003'`` or
+                ``'GRB241025A/01262165003'``).
             mode: XRT readout mode; must be ``'wt'`` (Windowed Timing) or
                 ``'pc'`` (Photon Counting).
             datapath: Root directory of the local Swift data cache.
                 Defaults to ``$HEAPY_DATA_DIR/swift`` or ``~/Data/swift``.
+            download: When ``True``, download missing archive files from
+                UKSSDC ``reproc`` if not already cached locally. Set to
+                ``False`` for strictly offline lookup.
 
         Returns:
             A ``swiftRetrieve`` instance whose ``rtv_res`` dictionary contains
@@ -786,33 +961,43 @@ class swiftRetrieve(Retrieve):
             ``'att'``).
 
         Raises:
-            ValueError: If ``mode`` is not ``'wt'`` or ``'pc'``.
+            TypeError: If ``obsid``, ``datapath``, or ``download`` has an
+                invalid type.
+            ValueError: If ``obsid`` is empty or ``mode`` is not ``'wt'`` or
+                ``'pc'``.
         """
 
         if mode not in cls._XRT_MODES:
             raise ValueError("xrt mode only allowed to be 'wt' or 'pc'")
 
-        if datapath is None:
-            datapath = cls._resolve_default_datapath('swift')
+        local_dir, obs_id, is_standard, remote_base = cls._resolve_obs_location(
+            obsid, datapath, download
+        )
 
-        local_dir = datapath + '/' + obsid
+        event_dir = os.path.join(local_dir, 'xrt', 'event')
+        event_url = f'{remote_base}/xrt/event' if remote_base is not None else None
+        event_finder = FileFinder(local_dir=event_dir, https_url=event_url)
+        evt = cls._retrieve_event_file(
+            event_finder,
+            f'sw{obs_id}x{mode}*po_cl.evt',
+            f'sw{obs_id}x{mode}*po_cl.evt.gz',
+        )
 
-        ff = FileFinder(local_dir=local_dir + '/xrt/event')
-        evtgz = cls._find_latest(ff, f'sw{obsid}x{mode}*po_cl.evt.gz')
-        if evtgz is not None:
-            evt = evtgz[:-3]
-            cls._decompress_gz_atomic(evtgz, evt)
-        else:
-            evt = None
+        reg_finder = FileFinder(local_dir=event_dir)
+        bkreg = cls._find_latest(reg_finder, f'sw{obs_id}x{mode}*pobk.reg')
+        reg = cls._find_latest(reg_finder, f'sw{obs_id}x{mode}*po.reg')
 
-        bkreg = cls._find_latest(ff, f'sw{obsid}x{mode}*pobk.reg')
-        reg = cls._find_latest(ff, f'sw{obsid}x{mode}*po.reg')
+        hk_dir = os.path.join(local_dir, 'xrt', 'hk')
+        hk_url = f'{remote_base}/xrt/hk' if remote_base is not None else None
+        hk_finder = FileFinder(local_dir=hk_dir, https_url=hk_url)
+        xhd_feature = f'sw{obs_id}xhd.hk.gz' if is_standard else 'sw*xhd.hk.gz'
+        xhd = cls._find_latest(hk_finder, xhd_feature)
 
-        ff.local_dir = local_dir + '/xrt/hk'
-        xhd = cls._find_latest(ff, 'sw*xhd.hk.gz')
-
-        ff.local_dir = local_dir + '/auxil'
-        att = cls._find_latest(ff, 'sw*pat.fits.gz')
+        auxil_dir = os.path.join(local_dir, 'auxil')
+        auxil_url = f'{remote_base}/auxil' if remote_base is not None else None
+        auxil_finder = FileFinder(local_dir=auxil_dir, https_url=auxil_url)
+        att_feature = f'sw{obs_id}pat.fits.gz' if is_standard else 'sw*pat.fits.gz'
+        att = cls._find_latest(auxil_finder, att_feature)
 
         rtv_res = {
             'obsid': obsid,
@@ -827,45 +1012,63 @@ class swiftRetrieve(Retrieve):
         return cls(rtv_res)
 
     @classmethod
-    def from_batobs(cls, obsid, datapath=None):
+    def from_batobs(cls, obsid, datapath=None, *, download=True):
         """Retrieve Swift BAT observation data files.
 
-        Locates the unfiltered BAT event file (decompressing from ``.gz``
-        when necessary), calibration database file, detector mask, satellite
-        attitude file, and auxiliary event file.
+        Locates the unfiltered BAT event file (reusing an existing ``.evt`` or
+        decompressing ``.evt.gz`` when absent), calibration database file,
+        detector mask, satellite attitude file, and auxiliary event file.
+        When ``download=True`` and ``obsid`` resolves to a standard 11-digit
+        ObsID, missing archive files are downloaded on demand from the UKSSDC
+        ``reproc`` mirror.
 
         Args:
-            obsid: Swift observation ID string.
+            obsid: Swift observation ID string (e.g. ``'01262165000'`` or
+                ``'GRB241025A/01262165000'``).
             datapath: Root directory of the local Swift data cache.
                 Defaults to ``$HEAPY_DATA_DIR/swift`` or ``~/Data/swift``.
+            download: When ``True``, download missing archive files from
+                UKSSDC ``reproc`` if not already cached locally. Set to
+                ``False`` for strictly offline lookup.
 
         Returns:
             A ``swiftRetrieve`` instance whose ``rtv_res`` dictionary contains
             ``'obsid'`` metadata and retrieved file paths or ``None``
             (``'ufevt'``, ``'caldb'``, ``'detmask'``, ``'att'``, and
             ``'aux'``).
+
+        Raises:
+            TypeError: If ``obsid``, ``datapath``, or ``download`` has an
+                invalid type.
+            ValueError: If ``obsid`` is empty.
         """
 
-        if datapath is None:
-            datapath = cls._resolve_default_datapath('swift')
+        local_dir, obs_id, is_standard, remote_base = cls._resolve_obs_location(
+            obsid, datapath, download
+        )
 
-        local_dir = datapath + '/' + obsid
+        event_dir = os.path.join(local_dir, 'bat', 'event')
+        event_url = f'{remote_base}/bat/event' if remote_base is not None else None
+        event_finder = FileFinder(local_dir=event_dir, https_url=event_url)
+        ufevt_feature = f'sw{obs_id}bevshsp_uf.evt' if is_standard else 'sw*bevshsp_uf.evt'
+        ufevt_gz_feature = f'sw{obs_id}bevshsp_uf.evt.gz' if is_standard else 'sw*bevshsp_uf.evt.gz'
+        ufevt = cls._retrieve_event_file(event_finder, ufevt_feature, ufevt_gz_feature)
+        aux_feature = f'sw{obs_id}bevtr.fits.gz' if is_standard else 'sw*bevtr.fits.gz'
+        aux = cls._find_latest(event_finder, aux_feature)
 
-        ff = FileFinder(local_dir=local_dir + '/bat/event')
-        ufevtgz = cls._find_latest(ff, 'sw*bevshsp_uf.evt.gz')
-        if ufevtgz is not None:
-            ufevt = ufevtgz[:-3]
-            cls._decompress_gz_atomic(ufevtgz, ufevt)
-        else:
-            ufevt = None
-        aux = cls._find_latest(ff, 'sw*bevtr.fits.gz')
+        hk_dir = os.path.join(local_dir, 'bat', 'hk')
+        hk_url = f'{remote_base}/bat/hk' if remote_base is not None else None
+        hk_finder = FileFinder(local_dir=hk_dir, https_url=hk_url)
+        caldb_feature = f'sw{obs_id}bgocb.hk.gz' if is_standard else 'sw*bgocb.hk.gz'
+        detmask_feature = f'sw{obs_id}bdecb.hk.gz' if is_standard else 'sw*bdecb.hk.gz'
+        caldb = cls._find_latest(hk_finder, caldb_feature)
+        detmask = cls._find_latest(hk_finder, detmask_feature)
 
-        ff.local_dir = local_dir + '/bat/hk'
-        caldb = cls._find_latest(ff, 'sw*bgocb.hk.gz')
-        detmask = cls._find_latest(ff, 'sw*bdecb.hk.gz')
-
-        ff.local_dir = local_dir + '/auxil'
-        att = cls._find_latest(ff, 'sw*sat.fits.gz')
+        auxil_dir = os.path.join(local_dir, 'auxil')
+        auxil_url = f'{remote_base}/auxil' if remote_base is not None else None
+        auxil_finder = FileFinder(local_dir=auxil_dir, https_url=auxil_url)
+        att_feature = f'sw{obs_id}sat.fits.gz' if is_standard else 'sw*sat.fits.gz'
+        att = cls._find_latest(auxil_finder, att_feature)
 
         rtv_res = {
             'obsid': obsid,
