@@ -55,6 +55,7 @@ tests/**/.pytest_cache_runtime/
 # Jupyter notebooks
 # ==============================================================================
 .ipynb_checkpoints/
+examples/**/output/
 
 # ==============================================================================
 # HEASoft, XSELECT, and download temporaries / logs

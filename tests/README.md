@@ -22,6 +22,7 @@ loopback port. Run as a regular user so file-permission tests are meaningful.
 | Check Swift retrieval and the index builder offline | `python -m pytest -q tests/data/test_retrieve.py tests/scripts` |
 | Check pipeline light-curve state | `python -m pytest -q tests/pipe -k curve_state` |
 | Check region handling and the loopback server | `python -m pytest -q tests/region tests/pipe/test_image_region.py` |
+| Check example notebooks, links, redaction and dual-MIME outputs | `python -m pytest -q tests/test_examples.py` |
 
 The [Haar reference curve](temp/README.md) runs on every checkout. The
 `local_data` tests also recompute estimates from any available saved GRB
@@ -35,7 +36,7 @@ headless run, set `MPLBACKEND=Agg`. Run these additional checks from a POSIX
 shell with Node.js available for the JavaScript syntax check.
 
 ```bash
-ruff check heapy tests scripts setup.py examples/wxt/wxt.ipynb
+ruff check heapy tests scripts setup.py examples
 ruff format --check heapy tests scripts setup.py
 for module in heapy/region/ui/*.js; do
   node --input-type=module --check < "$module" || exit 1

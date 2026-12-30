@@ -35,7 +35,7 @@ jobs:
 
       - name: Lint and format check
         run: |
-          ruff check heapy tests scripts setup.py examples/wxt/wxt.ipynb
+          ruff check heapy tests scripts setup.py examples
           ruff format --check heapy tests scripts setup.py
 
       - name: Check JavaScript modules
@@ -71,7 +71,15 @@ jobs:
           installed = Path(heapy.__file__).resolve().parent
           assert installed.is_relative_to(Path(sys.prefix).resolve()), installed
           wheel, = Path.cwd().glob('*.whl')
-          excluded = {'tests', 'scripts', '.github', '.superpowers', '.DS_Store'}
+          excluded = {
+              'tests',
+              'scripts',
+              'examples',
+              '.env.example',
+              '.github',
+              '.superpowers',
+              '.DS_Store',
+          }
           with ZipFile(wheel) as archive:
               for name in archive.namelist():
                   assert not excluded.intersection(Path(name).parts), name
