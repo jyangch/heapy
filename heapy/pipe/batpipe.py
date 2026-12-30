@@ -712,11 +712,6 @@ class batPipe:
             float(self.timezero),
         )
 
-    def _ensure_curve(self, std=False):
-
-        if std or getattr(self, '_extracted_lc_params', None) != self._lc_params:
-            self._extract_curve(std=std)
-
     def _extract_curve(self, std=False):
 
         live_lcfile = self.general_savepath + '/grb.lc'
@@ -812,6 +807,11 @@ class batPipe:
         self.__dict__.update(vars(result))
         clear_memoized_property(self, 'lc_gs')
         clear_curve_result(self, RebinCurveResult)
+
+    def _ensure_curve(self, std=False):
+
+        if std or getattr(self, '_extracted_lc_params', None) != self._lc_params:
+            self._extract_curve(std=std)
 
     @property
     def lc_gs_params(self):

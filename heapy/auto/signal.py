@@ -48,7 +48,6 @@ from .signal_util import (
 
 _MAX_UNBINNED_EVENTS = 10_000
 _EDGE_MERGE_DIVISOR = 1.8
-_MAX_LOOP_ITERS = 10
 
 
 def _extract_gap_intervals(bins, nan_mask):
@@ -265,6 +264,8 @@ class pgSignal:
     Warning:
         Only apply to Poisson data with a smooth (Gaussian) background.
     """
+
+    _MAX_LOOP_ITERS = 10
 
     def __init__(self, ts, bins, exp=None, ignore=None):
         """Histogram events, derive bin geometry, and reset stage caches.
@@ -974,7 +975,7 @@ class pgSignal:
         self.polyfit(deg)
 
         if iter:
-            for _ in range(_MAX_LOOP_ITERS):
+            for _ in range(self._MAX_LOOP_ITERS):
                 prev_ignore = list(self.sort_res['ignore'])
                 self.bblock(p0)
                 self.calsnr()

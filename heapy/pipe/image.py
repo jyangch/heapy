@@ -62,167 +62,6 @@ from .pipe_util import (
 )
 
 
-def _read_file_bytes_if_exists(path):
-    """Return raw file bytes when ``path`` is an existing file, else ``None``."""
-
-    if not os.path.isfile(path):
-        return None
-
-    with open(path, 'rb') as handle:
-        data = handle.read()
-
-    return data
-
-
-def _write_bytes_atomic(path, data):
-    """Atomically write raw bytes to ``path`` using a same-directory temp file."""
-
-    target_dir = os.path.dirname(os.path.abspath(path))
-    os.makedirs(target_dir, exist_ok=True)
-    temp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=target_dir, prefix='.tmp_', delete=False) as handle:
-            temp_path = handle.name
-            handle.write(data)
-        os.replace(temp_path, path)
-    finally:
-        if temp_path is not None and os.path.exists(temp_path):
-            os.remove(temp_path)
-
-
-def _allocate_rollback_snapshot_path(events_dir, base_name, avoid_realpaths):
-    """Choose a rollback snapshot path avoiding active target paths."""
-
-    candidate = os.path.join(events_dir, base_name)
-    if os.path.realpath(candidate) not in avoid_realpaths:
-        return candidate
-
-    stem, ext = os.path.splitext(base_name)
-    index = 1
-    while True:
-        candidate = os.path.join(events_dir, f'{stem}_{index}{ext}')
-        if os.path.realpath(candidate) not in avoid_realpaths:
-            return candidate
-        index += 1
-
-
-def _merge_selector_kwargs(defaults, selector_kwargs, *, reserved=('file', 'regfile', 'bkregfile')):
-    """Copy caller selector kwargs, reject reserved keys, and apply defaults."""
-
-    if selector_kwargs is None:
-        merged = {}
-    elif isinstance(selector_kwargs, dict):
-        merged = dict(selector_kwargs)
-    else:
-        raise TypeError(
-            f'selector_kwargs must be dict or None, got {type(selector_kwargs).__name__}'
-        )
-
-    conflicts = [key for key in reserved if key in merged]
-    if conflicts:
-        raise ValueError(f'selector_kwargs must not override reserved keys: {conflicts}')
-
-    for key, value in defaults.items():
-        merged.setdefault(key, value)
-
-    return merged
-
-
-def _stage_and_replace_files(cand_outputs, live_targets, remove_targets=()):
-    """Stage candidate files, atomically swap live targets, and drop stale files.
-
-    Moves any existing ``remove_targets`` into managed temporary backups during
-    the same atomic swap phase and derives rollback targets directly from
-    on-disk staged/source file existence so an interruption (including
-    ``KeyboardInterrupt``) before or after ``os.replace`` restores every
-    replaced or moved file cleanly.
-    """
-
-    staged_triples = []
-    staged_removals = []
-    swap_started = False
-    restore_failed = False
-    try:
-        for cand_path, target_path in zip(cand_outputs, live_targets, strict=True):
-            target_dir = os.path.dirname(target_path)
-            os.makedirs(target_dir, exist_ok=True)
-            base_name = os.path.basename(target_path)
-
-            with tempfile.NamedTemporaryFile(
-                dir=target_dir, prefix=f'.{base_name}.staged_', delete=False
-            ) as staged_fh:
-                staged_path = staged_fh.name
-            staged_triples.append((staged_path, target_path, None))
-            shutil.copy2(cand_path, staged_path)
-
-            if os.path.exists(target_path):
-                with tempfile.NamedTemporaryFile(
-                    dir=target_dir, prefix=f'.{base_name}.bak_', delete=False
-                ) as backup_fh:
-                    backup_path = backup_fh.name
-                staged_triples[-1] = (staged_path, target_path, backup_path)
-                shutil.copy2(target_path, backup_path)
-
-        for rem_path in remove_targets:
-            if not os.path.exists(rem_path):
-                continue
-            rem_dir = os.path.dirname(rem_path)
-            rem_base = os.path.basename(rem_path)
-            with tempfile.NamedTemporaryFile(
-                dir=rem_dir, prefix=f'.{rem_base}.bak_', delete=False
-            ) as rem_bak_fh:
-                rem_bak_path = rem_bak_fh.name
-            staged_removals.append((rem_path, rem_bak_path))
-
-        swap_started = True
-        for staged_path, target_path, _ in staged_triples:
-            os.replace(staged_path, target_path)
-
-        for rem_path, rem_bak_path in staged_removals:
-            os.replace(rem_path, rem_bak_path)
-    except BaseException:
-        if swap_started:
-            try:
-                for rem_path, rem_bak_path in reversed(staged_removals):
-                    if not os.path.exists(rem_path) and os.path.exists(rem_bak_path):
-                        os.replace(rem_bak_path, rem_path)
-                for staged_path, target_path, backup_path in reversed(staged_triples):
-                    if not os.path.exists(staged_path):
-                        if backup_path is not None and os.path.exists(backup_path):
-                            os.replace(backup_path, target_path)
-                        elif backup_path is None and os.path.exists(target_path):
-                            os.remove(target_path)
-            except BaseException:
-                restore_failed = True
-                raise
-        raise
-    finally:
-        cleanup_errors = []
-        for staged_path, _, backup_path in staged_triples:
-            if os.path.exists(staged_path):
-                try:
-                    os.remove(staged_path)
-                except OSError as exc:
-                    cleanup_errors.append(f'{staged_path}: {exc}')
-            if not restore_failed and backup_path is not None and os.path.exists(backup_path):
-                try:
-                    os.remove(backup_path)
-                except OSError as exc:
-                    cleanup_errors.append(f'{backup_path}: {exc}')
-        for _, rem_bak_path in staged_removals:
-            if not restore_failed and os.path.exists(rem_bak_path):
-                try:
-                    os.remove(rem_bak_path)
-                except OSError as exc:
-                    cleanup_errors.append(f'{rem_bak_path}: {exc}')
-        if cleanup_errors:
-            warnings.warn(
-                'failed to clean up temporary commit files: ' + '; '.join(cleanup_errors),
-                UserWarning,
-                stacklevel=2,
-            )
-
-
 class Image:
     """Base class for processing X-ray imaging-mode event FITS files.
 
@@ -367,6 +206,101 @@ class Image:
         clear_memoized_property(self)
         self._clear_lc_grid_state()
 
+    @staticmethod
+    def _stage_and_replace_files(cand_outputs, live_targets, remove_targets=()):
+        """Stage candidate files, atomically swap live targets, and drop stale files.
+
+        Moves any existing ``remove_targets`` into managed temporary backups during
+        the same atomic swap phase and derives rollback targets directly from
+        on-disk staged/source file existence so an interruption (including
+        ``KeyboardInterrupt``) before or after ``os.replace`` restores every
+        replaced or moved file cleanly.
+        """
+
+        staged_triples = []
+        staged_removals = []
+        swap_started = False
+        restore_failed = False
+        try:
+            for cand_path, target_path in zip(cand_outputs, live_targets, strict=True):
+                target_dir = os.path.dirname(target_path)
+                os.makedirs(target_dir, exist_ok=True)
+                base_name = os.path.basename(target_path)
+
+                with tempfile.NamedTemporaryFile(
+                    dir=target_dir, prefix=f'.{base_name}.staged_', delete=False
+                ) as staged_fh:
+                    staged_path = staged_fh.name
+                staged_triples.append((staged_path, target_path, None))
+                shutil.copy2(cand_path, staged_path)
+
+                if os.path.exists(target_path):
+                    with tempfile.NamedTemporaryFile(
+                        dir=target_dir, prefix=f'.{base_name}.bak_', delete=False
+                    ) as backup_fh:
+                        backup_path = backup_fh.name
+                    staged_triples[-1] = (staged_path, target_path, backup_path)
+                    shutil.copy2(target_path, backup_path)
+
+            for rem_path in remove_targets:
+                if not os.path.exists(rem_path):
+                    continue
+                rem_dir = os.path.dirname(rem_path)
+                rem_base = os.path.basename(rem_path)
+                with tempfile.NamedTemporaryFile(
+                    dir=rem_dir, prefix=f'.{rem_base}.bak_', delete=False
+                ) as rem_bak_fh:
+                    rem_bak_path = rem_bak_fh.name
+                staged_removals.append((rem_path, rem_bak_path))
+
+            swap_started = True
+            for staged_path, target_path, _ in staged_triples:
+                os.replace(staged_path, target_path)
+
+            for rem_path, rem_bak_path in staged_removals:
+                os.replace(rem_path, rem_bak_path)
+        except BaseException:
+            if swap_started:
+                try:
+                    for rem_path, rem_bak_path in reversed(staged_removals):
+                        if not os.path.exists(rem_path) and os.path.exists(rem_bak_path):
+                            os.replace(rem_bak_path, rem_path)
+                    for staged_path, target_path, backup_path in reversed(staged_triples):
+                        if not os.path.exists(staged_path):
+                            if backup_path is not None and os.path.exists(backup_path):
+                                os.replace(backup_path, target_path)
+                            elif backup_path is None and os.path.exists(target_path):
+                                os.remove(target_path)
+                except BaseException:
+                    restore_failed = True
+                    raise
+            raise
+        finally:
+            cleanup_errors = []
+            for staged_path, _, backup_path in staged_triples:
+                if os.path.exists(staged_path):
+                    try:
+                        os.remove(staged_path)
+                    except OSError as exc:
+                        cleanup_errors.append(f'{staged_path}: {exc}')
+                if not restore_failed and backup_path is not None and os.path.exists(backup_path):
+                    try:
+                        os.remove(backup_path)
+                    except OSError as exc:
+                        cleanup_errors.append(f'{backup_path}: {exc}')
+            for _, rem_bak_path in staged_removals:
+                if not restore_failed and os.path.exists(rem_bak_path):
+                    try:
+                        os.remove(rem_bak_path)
+                    except OSError as exc:
+                        cleanup_errors.append(f'{rem_bak_path}: {exc}')
+            if cleanup_errors:
+                warnings.warn(
+                    'failed to clean up temporary commit files: ' + '; '.join(cleanup_errors),
+                    UserWarning,
+                    stacklevel=2,
+                )
+
     def _init_xselect(self, file_path=None):
 
         target_file = self._file if file_path is None else file_path
@@ -430,7 +364,7 @@ class Image:
             cand_src_filter = Filter(cand_src_event)
             cand_bkg_filter = Filter(cand_bkg_event)
 
-            _stage_and_replace_files(
+            self._stage_and_replace_files(
                 cand_outputs,
                 live_outputs,
                 remove_targets=self._get_commit_removal_paths(target_abs),
@@ -579,7 +513,7 @@ class Image:
                 for expr in saved_info.values():
                     evt_filter.eval(expr)
 
-            _stage_and_replace_files(
+            self._stage_and_replace_files(
                 cand_outputs,
                 live_targets,
                 remove_targets=self._get_commit_removal_paths(),
@@ -622,6 +556,30 @@ class Image:
         self._on_region_commit()
         self._cleanup_unused_rollback_snapshots()
 
+    @staticmethod
+    def _merge_selector_kwargs(
+        defaults, selector_kwargs, *, reserved=('file', 'regfile', 'bkregfile')
+    ):
+        """Copy caller selector kwargs, reject reserved keys, and apply defaults."""
+
+        if selector_kwargs is None:
+            merged = {}
+        elif isinstance(selector_kwargs, dict):
+            merged = dict(selector_kwargs)
+        else:
+            raise TypeError(
+                f'selector_kwargs must be dict or None, got {type(selector_kwargs).__name__}'
+            )
+
+        conflicts = [key for key in reserved if key in merged]
+        if conflicts:
+            raise ValueError(f'selector_kwargs must not override reserved keys: {conflicts}')
+
+        for key, value in defaults.items():
+            merged.setdefault(key, value)
+
+        return merged
+
     @classmethod
     def _selector_defaults_from_init(cls, init_kwargs):
         """Return default select_region kwargs inferred from class init kwargs."""
@@ -663,7 +621,7 @@ class Image:
             RuntimeError: If the selector exits without saving region files.
         """
 
-        kwargs = _merge_selector_kwargs(
+        kwargs = cls._merge_selector_kwargs(
             cls._selector_defaults_from_init(init_kwargs),
             selector_kwargs,
             reserved=cls._RESERVED_SELECTOR_KWARGS,
@@ -694,6 +652,52 @@ class Image:
 
         return None
 
+    @staticmethod
+    def _read_file_bytes_if_exists(path):
+        """Return raw file bytes when ``path`` is an existing file, else ``None``."""
+
+        if not os.path.isfile(path):
+            return None
+
+        with open(path, 'rb') as handle:
+            data = handle.read()
+
+        return data
+
+    @staticmethod
+    def _write_bytes_atomic(path, data):
+        """Atomically write raw bytes to ``path`` using a same-directory temp file."""
+
+        target_dir = os.path.dirname(os.path.abspath(path))
+        os.makedirs(target_dir, exist_ok=True)
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=target_dir, prefix='.tmp_', delete=False
+            ) as handle:
+                temp_path = handle.name
+                handle.write(data)
+            os.replace(temp_path, path)
+        finally:
+            if temp_path is not None and os.path.exists(temp_path):
+                os.remove(temp_path)
+
+    @staticmethod
+    def _allocate_rollback_snapshot_path(events_dir, base_name, avoid_realpaths):
+        """Choose a rollback snapshot path avoiding active target paths."""
+
+        candidate = os.path.join(events_dir, base_name)
+        if os.path.realpath(candidate) not in avoid_realpaths:
+            return candidate
+
+        stem, ext = os.path.splitext(base_name)
+        index = 1
+        while True:
+            candidate = os.path.join(events_dir, f'{stem}_{index}{ext}')
+            if os.path.realpath(candidate) not in avoid_realpaths:
+                return candidate
+            index += 1
+
     def _bind_rollback_snapshots(
         self,
         old_reg_abs,
@@ -718,10 +722,10 @@ class Image:
 
         old_reg_changed = old_reg_bytes is not None and (
             os.path.realpath(old_reg_abs) in saved_realpaths
-            or _read_file_bytes_if_exists(old_reg_abs) != old_reg_bytes
+            or self._read_file_bytes_if_exists(old_reg_abs) != old_reg_bytes
         )
         if old_reg_changed:
-            snap_src = _allocate_rollback_snapshot_path(
+            snap_src = self._allocate_rollback_snapshot_path(
                 events_dir, '.prev_src.reg', avoid_realpaths
             )
             avoid_realpaths.add(os.path.realpath(snap_src))
@@ -731,10 +735,10 @@ class Image:
 
         old_bkg_changed = old_bkg_bytes is not None and (
             os.path.realpath(old_bkg_abs) in saved_realpaths
-            or _read_file_bytes_if_exists(old_bkg_abs) != old_bkg_bytes
+            or self._read_file_bytes_if_exists(old_bkg_abs) != old_bkg_bytes
         )
         if old_bkg_changed:
-            snap_bkg = _allocate_rollback_snapshot_path(
+            snap_bkg = self._allocate_rollback_snapshot_path(
                 events_dir, '.prev_bkg.reg', avoid_realpaths
             )
             pending_writes.append((snap_bkg, old_bkg_bytes))
@@ -742,7 +746,7 @@ class Image:
             preserved_notes.append(f'background snapshot={snap_bkg}')
 
         for snap_path, data in pending_writes:
-            _write_bytes_atomic(snap_path, data)
+            self._write_bytes_atomic(snap_path, data)
 
         if pending_writes:
             snapshots = getattr(self, '_rollback_snapshot_paths', None)
@@ -779,10 +783,10 @@ class Image:
 
         old_reg_abs = os.path.abspath(self._regfile)
         old_bkg_abs = self._get_raw_bkregfile()
-        old_reg_bytes = _read_file_bytes_if_exists(old_reg_abs)
-        old_bkg_bytes = _read_file_bytes_if_exists(old_bkg_abs)
+        old_reg_bytes = self._read_file_bytes_if_exists(old_reg_abs)
+        old_bkg_bytes = self._read_file_bytes_if_exists(old_bkg_abs)
 
-        kwargs = _merge_selector_kwargs(
+        kwargs = self._merge_selector_kwargs(
             self._get_selector_defaults(),
             selector_kwargs,
             reserved=self._RESERVED_SELECTOR_KWARGS,
@@ -2590,7 +2594,7 @@ class epImage(Image):
             target_reg, target_bkg = cls._build_wxt_default_region_paths(
                 file, srcid, regfile, bkregfile
             )
-            kwargs = _merge_selector_kwargs(
+            kwargs = cls._merge_selector_kwargs(
                 {'armregfile': armregfile, 'arm': False},
                 selector_kwargs,
                 reserved=cls._RESERVED_SELECTOR_KWARGS,
@@ -2666,7 +2670,7 @@ class epImage(Image):
             target_reg, target_bkg = cls._build_fxt_default_region_paths(
                 file, obsid, module, regfile, bkregfile
             )
-            kwargs = _merge_selector_kwargs(
+            kwargs = cls._merge_selector_kwargs(
                 {'psf_params': cls._PSF_PARAMS},
                 selector_kwargs,
                 reserved=('file', 'regfile', 'bkregfile'),
@@ -2902,7 +2906,7 @@ class swiftImage(Image):
             target_reg = regfile or os.path.join(evt_dir, f'sw{obsid}x{mode}po.reg')
             target_bkg = bkregfile or os.path.join(evt_dir, f'sw{obsid}x{mode}pobk.reg')
             psf_params = None if str(mode).lower() == 'wt' else cls._PSF_PARAMS
-            kwargs = _merge_selector_kwargs(
+            kwargs = cls._merge_selector_kwargs(
                 {'psf_params': psf_params},
                 selector_kwargs,
                 reserved=('file', 'regfile', 'bkregfile'),
@@ -2918,7 +2922,7 @@ class swiftImage(Image):
     def _update_corr_input(self, attr_name, key, new_value):
 
         validate_required_paths(**{key: new_value})
-        _stage_and_replace_files((), (), remove_targets=self._get_commit_removal_paths())
+        self._stage_and_replace_files((), (), remove_targets=self._get_commit_removal_paths())
         setattr(self, attr_name, new_value)
         clear_memoized_property(self)
         self._clear_lc_grid_state()

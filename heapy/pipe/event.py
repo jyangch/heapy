@@ -56,56 +56,6 @@ from .pipe_util import (
 )
 
 
-def _read_fits_table(hdu_ext):
-    """Read a FITS table extension while suppressing benign Astropy unit warnings."""
-
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', UnitsWarning)
-        warnings.simplefilter('ignore', MergeConflictWarning)
-
-        return table.Table.read(hdu_ext)
-
-
-def _check_matching_ebounds(ebounds_list):
-    """Verify that all EBOUNDS tables in a multi-file load share identical channel grids."""
-
-    if len(ebounds_list) <= 1:
-        return
-    ref = ebounds_list[0]
-    ref_ch = np.asarray(ref['CHANNEL'], dtype=int)
-    ref_emin = np.asarray(ref['E_MIN'], dtype=float)
-    ref_emax = np.asarray(ref['E_MAX'], dtype=float)
-    for ebound in ebounds_list[1:]:
-        if not (
-            np.array_equal(np.asarray(ebound['CHANNEL'], dtype=int), ref_ch)
-            and np.allclose(np.asarray(ebound['E_MIN'], dtype=float), ref_emin)
-            and np.allclose(np.asarray(ebound['E_MAX'], dtype=float), ref_emax)
-        ):
-            raise ValueError('EBOUNDS tables differ across input files')
-
-
-def _parse_bs_ignore(new_bs_ignore):
-    """Validate and copy background-fit ignore intervals into nested float pairs."""
-
-    if new_bs_ignore is None:
-        return None
-
-    if not isinstance(new_bs_ignore, (list, tuple)):
-        raise ValueError('bs_ignore is expected to be list or None')
-
-    if len(new_bs_ignore) == 0:
-        return []
-
-    if (
-        len(new_bs_ignore) == 2
-        and not isinstance(new_bs_ignore[0], (list, tuple))
-        and not isinstance(new_bs_ignore[1], (list, tuple))
-    ):
-        return [parse_range('bs_ignore', new_bs_ignore)]
-
-    return [parse_range('bs_ignore', pair) for pair in new_bs_ignore]
-
-
 class Event:
     """Base class for reading and processing photon event FITS files.
 
@@ -154,6 +104,34 @@ class Event:
 
         self._read()
 
+    @staticmethod
+    def _read_fits_table(hdu_ext):
+        """Read a FITS table extension while suppressing benign Astropy unit warnings."""
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', UnitsWarning)
+            warnings.simplefilter('ignore', MergeConflictWarning)
+
+            return table.Table.read(hdu_ext)
+
+    @staticmethod
+    def _check_matching_ebounds(ebounds_list):
+        """Verify that EBOUNDS tables in a multi-file load share identical channels."""
+
+        if len(ebounds_list) <= 1:
+            return
+        ref = ebounds_list[0]
+        ref_ch = np.asarray(ref['CHANNEL'], dtype=int)
+        ref_emin = np.asarray(ref['E_MIN'], dtype=float)
+        ref_emax = np.asarray(ref['E_MAX'], dtype=float)
+        for ebound in ebounds_list[1:]:
+            if not (
+                np.array_equal(np.asarray(ebound['CHANNEL'], dtype=int), ref_ch)
+                and np.allclose(np.asarray(ebound['E_MIN'], dtype=float), ref_emin)
+                and np.allclose(np.asarray(ebound['E_MAX'], dtype=float), ref_emax)
+            ):
+                raise ValueError('EBOUNDS tables differ across input files')
+
     def _on_event_reload(self):
 
         clear_memoized_property(self)
@@ -167,9 +145,9 @@ class Event:
             return
 
         with fits.open(self._file) as hdu:
-            cand_event = _read_fits_table(hdu['EVENTS'])
-            cand_ebound = _read_fits_table(hdu['EBOUNDS'])
-            cand_gti = _read_fits_table(hdu['GTI'])
+            cand_event = self._read_fits_table(hdu['EVENTS'])
+            cand_ebound = self._read_fits_table(hdu['EBOUNDS'])
+            cand_gti = self._read_fits_table(hdu['GTI'])
             hdr_ch = hdu['EBOUNDS'].header.get(
                 'CHANTYPE', hdu['EVENTS'].header.get('CHANTYPE', None)
             )
@@ -903,6 +881,28 @@ class Event:
 
         return self.lc_src_cts_err / self.lc_exps
 
+    @staticmethod
+    def _parse_bs_ignore(new_bs_ignore):
+        """Validate and copy background-fit ignore intervals into nested float pairs."""
+
+        if new_bs_ignore is None:
+            return None
+
+        if not isinstance(new_bs_ignore, (list, tuple)):
+            raise ValueError('bs_ignore is expected to be list or None')
+
+        if len(new_bs_ignore) == 0:
+            return []
+
+        if (
+            len(new_bs_ignore) == 2
+            and not isinstance(new_bs_ignore[0], (list, tuple))
+            and not isinstance(new_bs_ignore[1], (list, tuple))
+        ):
+            return [parse_range('bs_ignore', new_bs_ignore)]
+
+        return [parse_range('bs_ignore', pair) for pair in new_bs_ignore]
+
     @property
     def bs_ignore(self):
         """Return a copy of the background-fit ignore intervals, or ``None``.
@@ -924,7 +924,7 @@ class Event:
     @bs_ignore.setter
     def bs_ignore(self, new_bs_ignore):
 
-        self._bs_ignore = _parse_bs_ignore(new_bs_ignore)
+        self._bs_ignore = self._parse_bs_ignore(new_bs_ignore)
         clear_curve_result(self, ExposureRebinCurveResult)
 
     @property
@@ -1897,7 +1897,7 @@ class gbmTTE(Event):
         pos_t1t2_list = []
         for pos_path in pos_list:
             with fits.open(pos_path) as hdu:
-                pos = _read_fits_table(hdu[1])
+                pos = Event._read_fits_table(hdu[1])
 
             pos_time = pos['SCLK_UTC']
             pos_t1t2_list.append([float(np.min(pos_time)), float(np.max(pos_time))])
@@ -1919,9 +1919,9 @@ class gbmTTE(Event):
         for file_path in file_list:
             with fits.open(file_path) as hdu:
                 det = hdu['PRIMARY'].header['DETNAM']
-                event = _read_fits_table(hdu['EVENTS'])
-                ebound = _read_fits_table(hdu['EBOUNDS'])
-                gti = _read_fits_table(hdu['GTI'])
+                event = self._read_fits_table(hdu['EVENTS'])
+                ebound = self._read_fits_table(hdu['EBOUNDS'])
+                gti = self._read_fits_table(hdu['GTI'])
 
             pha = np.array(event['PHA']).astype(int)
             ch = np.array(ebound['CHANNEL']).astype(int)
@@ -1938,7 +1938,7 @@ class gbmTTE(Event):
 
         if len(set(det_list)) != 1:
             raise ValueError('currently unsupported for data from different detectors')
-        _check_matching_ebounds(ebound_list)
+        self._check_matching_ebounds(ebound_list)
         cand_det = next(iter(set(det_list)))
 
         cand_event = table.vstack(event_list) if len(event_list) > 1 else event_list[0]
@@ -2194,9 +2194,9 @@ class gecamEVT(Event):
 
         for file_path in file_list:
             with fits.open(file_path) as hdu:
-                event = _read_fits_table(hdu[f'EVENTS{self.det}'])
-                ebound = _read_fits_table(hdu['EBOUNDS'])
-                gti = _read_fits_table(hdu['GTI'])
+                event = self._read_fits_table(hdu[f'EVENTS{self.det}'])
+                ebound = self._read_fits_table(hdu['EBOUNDS'])
+                gti = self._read_fits_table(hdu['GTI'])
 
             gain_types = event['GAIN_TYPE']
             event = event[gain_types == 0] if self.gain_type == 'HG' else event[gain_types == 1]
@@ -2212,7 +2212,7 @@ class gecamEVT(Event):
             ebound_list.append(ebound)
             gti_list.append(gti)
 
-        _check_matching_ebounds(ebound_list)
+        self._check_matching_ebounds(ebound_list)
 
         cand_event = table.vstack(event_list) if len(event_list) > 1 else event_list[0]
         cand_gti = table.vstack(gti_list) if len(gti_list) > 1 else gti_list[0]
@@ -2388,8 +2388,8 @@ class gridTTE(Event):
 
         for file_path, rsp_path in zip(file_list, rsp_list, strict=False):
             with fits.open(file_path) as tte_hdu, fits.open(rsp_path) as rsp_hdu:
-                event = _read_fits_table(tte_hdu[f'T_E{self.det}'])
-                ebound = _read_fits_table(rsp_hdu['EBOUNDS'])
+                event = self._read_fits_table(tte_hdu[f'T_E{self.det}'])
+                ebound = self._read_fits_table(rsp_hdu['EBOUNDS'])
 
             event[f't{self.det}'].name = 'TIME'
             event[f'E{self.det}'].name = 'ENERGY'
@@ -2407,7 +2407,7 @@ class gridTTE(Event):
             event_list.append(event)
             ebound_list.append(ebound)
 
-        _check_matching_ebounds(ebound_list)
+        self._check_matching_ebounds(ebound_list)
 
         cand_event = table.vstack(event_list) if len(event_list) > 1 else event_list[0]
         cand_ebound = ebound_list[0]
@@ -2572,8 +2572,8 @@ class gridgroundTTE(Event):
 
         for file_path in file_list:
             with fits.open(file_path) as tte_hdu:
-                event = _read_fits_table(tte_hdu[f'EVENTS{self.det}'])
-                ebound = _read_fits_table(tte_hdu['EBOUNDS'])
+                event = self._read_fits_table(tte_hdu[f'EVENTS{self.det}'])
+                ebound = self._read_fits_table(tte_hdu['EBOUNDS'])
 
             if 'Channel' in ebound.colnames:
                 ebound['Channel'].name = 'CHANNEL'
@@ -2588,7 +2588,7 @@ class gridgroundTTE(Event):
             event_list.append(event)
             ebound_list.append(ebound)
 
-        _check_matching_ebounds(ebound_list)
+        self._check_matching_ebounds(ebound_list)
 
         cand_event = table.vstack(event_list) if len(event_list) > 1 else event_list[0]
         cand_ebound = ebound_list[0]

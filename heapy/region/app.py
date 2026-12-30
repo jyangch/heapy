@@ -12,6 +12,7 @@ import socket
 import sys
 import threading
 import time
+from types import MappingProxyType
 import urllib.parse
 import webbrowser
 
@@ -46,28 +47,7 @@ from .wcs import (
 
 _LOOPBACK_HOSTS = frozenset({'127.0.0.1', '::1', 'localhost'})
 _EXPORT_COORD_SYSTEMS = ('physical', 'icrs', 'fk5')
-_TOKEN_HEADER = 'X-Heapy-Token'
 _MAX_UPLOAD_BYTES = 5 * 1024 * 1024
-_MAX_UPLOAD_WRAPPER_BYTES = _MAX_UPLOAD_BYTES + 1024 * 1024
-_MAX_UPLOAD_SHAPES = 2000
-_MAX_UPLOAD_VERTICES = 100000
-_MAX_JSON_BODY_BYTES = 8 * 1024 * 1024
-_STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ui')
-_STATIC_MIME_TYPES = {
-    '.html': 'text/html; charset=utf-8',
-    '.css': 'text/css; charset=utf-8',
-    '.js': 'application/javascript; charset=utf-8',
-    '.json': 'application/json; charset=utf-8',
-    '.svg': 'image/svg+xml',
-    '.png': 'image/png',
-}
-_HTML_CSP = (
-    "default-src 'self'; "
-    "img-src 'self' data: blob:; "
-    "style-src 'self' 'unsafe-inline'; "
-    "script-src 'self'; "
-    "connect-src 'self'"
-)
 
 
 class _AppHTTPError(Exception):
@@ -78,95 +58,6 @@ class _AppHTTPError(Exception):
         super().__init__(message)
         self.status = int(status)
         self.message = str(message)
-
-
-def _validate_loopback_host(host):
-    """Validate and normalize a loopback-only bind host string."""
-
-    if not isinstance(host, str) or not host.strip():
-        raise ValueError(f'host must be a loopback host string, got {host!r}')
-    norm = host.strip().lower()
-    if norm not in _LOOPBACK_HOSTS:
-        raise ValueError(f'host must be loopback (127.0.0.1, ::1, or localhost), got {host!r}')
-
-    return norm
-
-
-def _format_display_host(host):
-    """Format a loopback host literal for use inside an HTTP URL."""
-
-    if host == '::1':
-        return '[::1]'
-
-    return host
-
-
-def _parse_host_header(host_header):
-    """Parse an HTTP Host header into ``(hostname_lower, port_or_none)``."""
-
-    if not isinstance(host_header, str):
-        return (None, None)
-    raw = host_header.strip()
-    if not raw or any(ch in raw for ch in ('/', '\\', '@', ' ', '\t', '\r', '\n')):
-        return (None, None)
-
-    if raw.startswith('['):
-        end = raw.find(']')
-        if end < 0:
-            return (None, None)
-        hostname = raw[1:end].lower()
-        rest = raw[end + 1 :]
-        if not rest:
-            return (hostname, None)
-        if not rest.startswith(':'):
-            return (None, None)
-        port_str = rest[1:]
-    elif raw.count(':') == 1:
-        hostname, port_str = raw.rsplit(':', 1)
-        hostname = hostname.lower()
-    elif ':' in raw:
-        return (None, None)
-    else:
-        return (raw.lower(), None)
-
-    if not (port_str.isascii() and port_str.isdigit()):
-        return (None, None)
-    port_num = int(port_str)
-    if port_num < 1 or port_num > 65535:
-        return (None, None)
-
-    return (hostname, port_num)
-
-
-def _is_loopback_origin_matching_host(origin, req_hostname, req_port):
-    """Return ``True`` when an HTTP Origin header matches the request loopback Host."""
-
-    if not isinstance(origin, str):
-        return False
-    raw = origin.strip()
-    if not raw or raw.lower() == 'null':
-        return False
-
-    parsed = urllib.parse.urlsplit(raw)
-    if parsed.scheme != 'http':
-        return False
-    if parsed.username is not None or parsed.password is not None:
-        return False
-    if parsed.path not in ('', '/') or parsed.query or parsed.fragment:
-        return False
-    if not parsed.hostname:
-        return False
-
-    origin_host = parsed.hostname.lower()
-    if origin_host not in _LOOPBACK_HOSTS:
-        return False
-
-    try:
-        origin_port = parsed.port
-    except ValueError:
-        return False
-
-    return origin_host == req_hostname and origin_port == req_port
 
 
 def _is_path_within(path, root_dir):
@@ -180,224 +71,6 @@ def _is_path_within(path, root_dir):
         return False
 
 
-def _strip_event_stem(file_path):
-    """Strip common FITS event suffixes from a filename stem."""
-
-    name = os.path.basename(file_path)
-    for suffix in ('.evt.gz', '.fits.gz', '.evt', '.fits', '.fit.gz', '.fit'):
-        if name.lower().endswith(suffix):
-            return name[: -len(suffix)]
-
-    return os.path.splitext(name)[0]
-
-
-def _sanitize_json_value(value):
-    """Convert non-finite floats and NumPy scalars into strict RFC 8259 values."""
-
-    if value is None or isinstance(value, (bool, str)):
-        return value
-    if isinstance(value, np.bool_):
-        return bool(value)
-    if isinstance(value, (int, np.integer)):
-        return int(value)
-    if isinstance(value, (float, np.floating)):
-        fval = float(value)
-
-        return fval if math.isfinite(fval) else None
-    if isinstance(value, dict):
-        return {str(key): _sanitize_json_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_json_value(item) for item in value]
-    if isinstance(value, np.ndarray):
-        return _sanitize_json_value(value.tolist())
-
-    return value
-
-
-def _serialize_wcs_meta(event_wcs):
-    """Extract compact JSON-serializable WCS metadata for the status bar."""
-
-    if event_wcs is None:
-        return None
-
-    crpix = list(event_wcs.crpix_xy)
-    crval = list(event_wcs.crval_lonlat)
-    cdelt = None
-    try:
-        cdelt = list(event_wcs.cdelt_lonlat)
-    except (IndexError, TypeError, ValueError):
-        cdelt = None
-
-    jacobian = None
-    if event_wcs.is_celestial:
-        try:
-            jacobian = event_wcs.local_jacobian(crpix[0], crpix[1]).tolist()
-        except ValueError:
-            jacobian = None
-
-    return {
-        'radesys': event_wcs.radesys,
-        'equinox': event_wcs.equinox,
-        'pixel_scale_arcsec': event_wcs.pixel_scale_arcsec,
-        'is_celestial': event_wcs.is_celestial,
-        'crpix': crpix,
-        'crval': crval,
-        'cdelt': cdelt,
-        'jacobian': jacobian,
-    }
-
-
-def _parse_sky_input_deg(raw_val, coord_sys, axis_index, label):
-    """Parse a numeric or sexagesimal sky coordinate input into finite degrees."""
-
-    if isinstance(raw_val, bool):
-        raise ValueError(f'{label} must be a coordinate number or string, got bool')
-    if isinstance(raw_val, (int, float, np.integer, np.floating)):
-        val = float(raw_val)
-    elif isinstance(raw_val, str) and raw_val.strip():
-        val = float(_parse_sky_coord_token(raw_val.strip(), coord_sys, axis_index))
-    else:
-        raise ValueError(f'{label} must be a non-empty coordinate number or string')
-
-    if not math.isfinite(val):
-        raise ValueError(f'{label} must be finite, got {val}')
-    if axis_index == 1 and (val < -90.0 or val > 90.0):
-        raise ValueError(f'{label} must lie in [-90, 90] deg, got {val}')
-
-    return val
-
-
-def _parse_arcsec_input(raw_val, label):
-    """Parse an angular size input in arcsec (or suffixed ', \", d) into arcsec."""
-
-    if isinstance(raw_val, bool):
-        raise ValueError(f'{label} must be a positive number, got bool')
-    if isinstance(raw_val, (int, float, np.integer, np.floating)):
-        val = float(raw_val)
-    elif isinstance(raw_val, str) and raw_val.strip():
-        tok = raw_val.strip()
-        if tok.endswith('"'):
-            val = float(tok[:-1])
-        elif tok.endswith("'"):
-            val = float(tok[:-1]) * 60.0
-        elif tok[-1].lower() == 'd':
-            val = float(tok[:-1]) * 3600.0
-        else:
-            val = float(tok)
-    else:
-        raise ValueError(f'{label} must be a positive number in arcsec')
-
-    if not math.isfinite(val) or val <= 0.0:
-        raise ValueError(f'{label} must be positive and finite, got {val}')
-
-    return val
-
-
-def _format_sky_shape_dict(kind, sky_params_deg):
-    """Convert degree-unit DS9 sky params into UI-friendly sky dict (arcsec sizes)."""
-
-    if kind == 'circle':
-        return {
-            'ra_deg': float(sky_params_deg[0]),
-            'dec_deg': float(sky_params_deg[1]),
-            'r_arcsec': float(sky_params_deg[2] * 3600.0),
-        }
-    if kind == 'annulus':
-        return {
-            'ra_deg': float(sky_params_deg[0]),
-            'dec_deg': float(sky_params_deg[1]),
-            'r_in_arcsec': float(sky_params_deg[2] * 3600.0),
-            'r_out_arcsec': float(sky_params_deg[3] * 3600.0),
-        }
-    if kind == 'ellipse':
-        return {
-            'ra_deg': float(sky_params_deg[0]),
-            'dec_deg': float(sky_params_deg[1]),
-            'rx_arcsec': float(sky_params_deg[2] * 3600.0),
-            'ry_arcsec': float(sky_params_deg[3] * 3600.0),
-            'angle_deg': float(sky_params_deg[4]),
-        }
-    if kind == 'box':
-        return {
-            'ra_deg': float(sky_params_deg[0]),
-            'dec_deg': float(sky_params_deg[1]),
-            'w_arcsec': float(sky_params_deg[2] * 3600.0),
-            'h_arcsec': float(sky_params_deg[3] * 3600.0),
-            'angle_deg': float(sky_params_deg[4]),
-        }
-
-    verts = [
-        [float(sky_params_deg[idx]), float(sky_params_deg[idx + 1])]
-        for idx in range(0, len(sky_params_deg), 2)
-    ]
-
-    return {'vertices': verts}
-
-
-def _validate_coord_sys(coord_sys):
-    """Validate an export coordinate system against supported selector frames."""
-
-    if not isinstance(coord_sys, str) or not coord_sys.strip():
-        raise ValueError(f'coord_sys must be one of {_EXPORT_COORD_SYSTEMS}, got {coord_sys!r}')
-    norm = coord_sys.strip().lower()
-    if norm not in _EXPORT_COORD_SYSTEMS:
-        raise ValueError(f'coord_sys must be one of {_EXPORT_COORD_SYSTEMS}, got {coord_sys!r}')
-
-    return norm
-
-
-def _empty_region_set():
-    """Return an empty physical ``RegionSet``."""
-
-    return RegionSet(shapes=(), coord_sys='physical')
-
-
-def _validate_path_string(raw_path, label):
-    """Validate that a user-supplied path string is non-empty and free of null bytes."""
-
-    if not isinstance(raw_path, str) or not raw_path.strip():
-        raise _AppHTTPError(HTTPStatus.BAD_REQUEST, f'{label} must be a non-empty string')
-    if '\x00' in raw_path:
-        raise _AppHTTPError(HTTPStatus.BAD_REQUEST, f'{label} contains invalid null byte')
-
-    return raw_path
-
-
-def _parse_region_dict_arg(payload, key):
-    """Parse and validate a required ``RegionSet`` dictionary field."""
-
-    if key not in payload:
-        raise _AppHTTPError(HTTPStatus.BAD_REQUEST, f'missing required field {key!r}')
-    try:
-        region_set = RegionSet.from_dict(payload[key])
-    except ValueError as exc:
-        raise _AppHTTPError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
-    if region_set.has_unsupported:
-        raise _AppHTTPError(
-            HTTPStatus.BAD_REQUEST,
-            f'{key} contains unsupported shapes and cannot be saved',
-        )
-    if region_set.coord_sys != 'physical':
-        raise _AppHTTPError(
-            HTTPStatus.BAD_REQUEST,
-            f"{key}.coord_sys must be 'physical', got {region_set.coord_sys!r}",
-        )
-
-    return region_set
-
-
-def _make_canonical_region_set(region_set):
-    """Return a physical ``RegionSet`` ordered with includes before excludes."""
-
-    return RegionSet(
-        shapes=region_set.canonical_shapes,
-        coord_sys='physical',
-        warnings=(),
-        has_interleaved_order=False,
-        has_unsupported=False,
-    )
-
-
 class RegionSession:
     """Thread-safe state container for one interactive region-selector session.
 
@@ -406,6 +79,9 @@ class RegionSession:
     mask cache, split read/write sandbox directories, explicit path whitelists,
     authentication token, serialization lock, and last saved snapshot.
     """
+
+    _MAX_UPLOAD_SHAPES = 2000
+    _MAX_UPLOAD_VERTICES = 100000
 
     def __init__(
         self,
@@ -424,7 +100,7 @@ class RegionSession:
     ):
 
         self.dataset = EventDataset.from_fits(file)
-        self.coord_sys = _validate_coord_sys(coord_sys)
+        self.coord_sys = self._validate_coord_sys(coord_sys)
         self.arm = validate_scalar('arm', arm, bool)
         self.timezero = (
             self.dataset.tstart
@@ -456,7 +132,7 @@ class RegionSession:
         explicit_write = set()
         protected_write = set()
 
-        stem = _strip_event_stem(self.dataset.path)
+        stem = self._strip_event_stem(self.dataset.path)
         if regfile is None:
             self.regfile = os.path.abspath(os.path.join(self.output_dir, f'{stem}_src.reg'))
         else:
@@ -538,14 +214,43 @@ class RegionSession:
         self.last_saved_snapshot = None
         self.completed = False
 
+    @staticmethod
+    def _validate_coord_sys(coord_sys):
+        """Validate an export coordinate system against supported selector frames."""
+
+        if not isinstance(coord_sys, str) or not coord_sys.strip():
+            raise ValueError(f'coord_sys must be one of {_EXPORT_COORD_SYSTEMS}, got {coord_sys!r}')
+        norm = coord_sys.strip().lower()
+        if norm not in _EXPORT_COORD_SYSTEMS:
+            raise ValueError(f'coord_sys must be one of {_EXPORT_COORD_SYSTEMS}, got {coord_sys!r}')
+
+        return norm
+
+    @staticmethod
+    def _strip_event_stem(file_path):
+        """Strip common FITS event suffixes from a filename stem."""
+
+        name = os.path.basename(file_path)
+        for suffix in ('.evt.gz', '.fits.gz', '.evt', '.fits', '.fit.gz', '.fit'):
+            if name.lower().endswith(suffix):
+                return name[: -len(suffix)]
+
+        return os.path.splitext(name)[0]
+
+    @staticmethod
+    def _empty_region_set():
+        """Return an empty physical ``RegionSet``."""
+
+        return RegionSet(shapes=(), coord_sys='physical')
+
     def _load_editable_region(self, path, label):
         """Load an editable region file strictly rejecting unsupported shapes."""
 
         if path is None:
-            return _empty_region_set()
+            return self._empty_region_set()
         abs_path = os.path.abspath(os.fspath(path))
         if not os.path.exists(abs_path):
-            return _empty_region_set()
+            return self._empty_region_set()
 
         region_set = read_ds9_region_file(
             abs_path, event_wcs=self.dataset.event_wcs, allow_unsupported=False
@@ -562,6 +267,20 @@ class RegionSession:
             )
 
         return region_set
+
+    @staticmethod
+    def _public_overlay(entry):
+        """Return a deep-copied public overlay dict excluding internal keys."""
+
+        return {
+            'id': entry['id'],
+            'name': entry['name'],
+            'path': entry['path'],
+            'source': entry['source'],
+            'color': entry['color'],
+            'regions': copy.deepcopy(entry['regions']),
+            'warnings': list(entry['warnings']),
+        }
 
     def _append_overlay_locked(self, *, name, path, real_path, source, color, region_set):
         """Append or replace a read-only overlay entry (caller holds state_lock or init)."""
@@ -592,20 +311,6 @@ class RegionSession:
 
         return self._public_overlay(entry)
 
-    @staticmethod
-    def _public_overlay(entry):
-        """Return a deep-copied public overlay dict excluding internal keys."""
-
-        return {
-            'id': entry['id'],
-            'name': entry['name'],
-            'path': entry['path'],
-            'source': entry['source'],
-            'color': entry['color'],
-            'regions': copy.deepcopy(entry['regions']),
-            'warnings': list(entry['warnings']),
-        }
-
     def touch(self):
         """Record activity timestamp for idle-timeout tracking."""
 
@@ -617,6 +322,39 @@ class RegionSession:
 
         with self.state_lock:
             return self.last_activity
+
+    @staticmethod
+    def _serialize_wcs_meta(event_wcs):
+        """Extract compact JSON-serializable WCS metadata for the status bar."""
+
+        if event_wcs is None:
+            return None
+
+        crpix = list(event_wcs.crpix_xy)
+        crval = list(event_wcs.crval_lonlat)
+        cdelt = None
+        try:
+            cdelt = list(event_wcs.cdelt_lonlat)
+        except (IndexError, TypeError, ValueError):
+            cdelt = None
+
+        jacobian = None
+        if event_wcs.is_celestial:
+            try:
+                jacobian = event_wcs.local_jacobian(crpix[0], crpix[1]).tolist()
+            except ValueError:
+                jacobian = None
+
+        return {
+            'radesys': event_wcs.radesys,
+            'equinox': event_wcs.equinox,
+            'pixel_scale_arcsec': event_wcs.pixel_scale_arcsec,
+            'is_celestial': event_wcs.is_celestial,
+            'crpix': crpix,
+            'crval': crval,
+            'cdelt': cdelt,
+            'jacobian': jacobian,
+        }
 
     def build_meta(self):
         """Return JSON-serializable initialization metadata for the frontend."""
@@ -640,7 +378,7 @@ class RegionSession:
                 'tstart': self.dataset.tstart,
                 'timezero': self.timezero,
                 'has_wcs': self.dataset.event_wcs is not None,
-                'wcs': _serialize_wcs_meta(self.dataset.event_wcs),
+                'wcs': self._serialize_wcs_meta(self.dataset.event_wcs),
                 'wt_strip': (
                     None if self.dataset.wt_strip is None else self.dataset.wt_strip.to_dict()
                 ),
@@ -678,13 +416,24 @@ class RegionSession:
                 'last_saved': last_saved,
                 'upload_limits': {
                     'max_bytes': _MAX_UPLOAD_BYTES,
-                    'max_shapes': _MAX_UPLOAD_SHAPES,
-                    'max_vertices': _MAX_UPLOAD_VERTICES,
+                    'max_shapes': self._MAX_UPLOAD_SHAPES,
+                    'max_vertices': self._MAX_UPLOAD_VERTICES,
                 },
                 'warnings': list(self.warnings),
             }
 
         return meta
+
+    @staticmethod
+    def _validate_path_string(raw_path, label):
+        """Validate that a path string is non-empty and has no null bytes."""
+
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise _AppHTTPError(HTTPStatus.BAD_REQUEST, f'{label} must be a non-empty string')
+        if '\x00' in raw_path:
+            raise _AppHTTPError(HTTPStatus.BAD_REQUEST, f'{label} contains invalid null byte')
+
+        return raw_path
 
     def browse_dir(self, requested_dir=None):
         """List subdirectories and ``.reg`` files strictly inside ``allow_browse_dir``."""
@@ -692,7 +441,7 @@ class RegionSession:
         if requested_dir is None or requested_dir == '':
             target = self.allow_browse_dir
         else:
-            clean = _validate_path_string(requested_dir, 'dir')
+            clean = self._validate_path_string(requested_dir, 'dir')
             candidate = (
                 clean if os.path.isabs(clean) else os.path.join(self.allow_browse_dir, clean)
             )
@@ -747,7 +496,7 @@ class RegionSession:
     def load_overlay_file(self, path, *, name=None, color=''):
         """Load a read-only overlay ``.reg`` from the read sandbox or startup whitelist."""
 
-        raw_path = _validate_path_string(path, 'path')
+        raw_path = self._validate_path_string(path, 'path')
         candidate = (
             raw_path if os.path.isabs(raw_path) else os.path.join(self.allow_browse_dir, raw_path)
         )
@@ -815,8 +564,8 @@ class RegionSession:
                 text,
                 event_wcs=self.dataset.event_wcs,
                 allow_unsupported=allow_skip,
-                max_shapes=_MAX_UPLOAD_SHAPES,
-                max_vertices=_MAX_UPLOAD_VERTICES,
+                max_shapes=self._MAX_UPLOAD_SHAPES,
+                max_vertices=self._MAX_UPLOAD_VERTICES,
             )
         except ValueError as exc:
             raise _AppHTTPError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
@@ -854,13 +603,48 @@ class RegionSession:
 
         return overlay
 
+    @staticmethod
+    def _parse_region_dict_arg(payload, key):
+        """Parse and validate a required ``RegionSet`` dictionary field."""
+
+        if key not in payload:
+            raise _AppHTTPError(HTTPStatus.BAD_REQUEST, f'missing required field {key!r}')
+        try:
+            region_set = RegionSet.from_dict(payload[key])
+        except ValueError as exc:
+            raise _AppHTTPError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+        if region_set.has_unsupported:
+            raise _AppHTTPError(
+                HTTPStatus.BAD_REQUEST,
+                f'{key} contains unsupported shapes and cannot be saved',
+            )
+        if region_set.coord_sys != 'physical':
+            raise _AppHTTPError(
+                HTTPStatus.BAD_REQUEST,
+                f"{key}.coord_sys must be 'physical', got {region_set.coord_sys!r}",
+            )
+
+        return region_set
+
+    @staticmethod
+    def _make_canonical_region_set(region_set):
+        """Return a physical ``RegionSet`` ordered with includes before excludes."""
+
+        return RegionSet(
+            shapes=region_set.canonical_shapes,
+            coord_sys='physical',
+            warnings=(),
+            has_interleaved_order=False,
+            has_unsupported=False,
+        )
+
     def _resolve_save_path(self, raw_path, default_path, label):
         """Validate a save target against write sandbox, suffix, and protected paths."""
 
         if raw_path is None:
             candidate = default_path
         else:
-            clean = _validate_path_string(raw_path, label)
+            clean = self._validate_path_string(raw_path, label)
             candidate = clean if os.path.isabs(clean) else os.path.join(self.output_dir, clean)
 
         abs_target = os.path.abspath(candidate)
@@ -899,8 +683,8 @@ class RegionSession:
         with self.save_lock:
             if self.completed:
                 raise _AppHTTPError(HTTPStatus.CONFLICT, 'session already completed')
-            src_raw = _parse_region_dict_arg(payload, 'src_regions')
-            bkg_raw = _parse_region_dict_arg(payload, 'bkg_regions')
+            src_raw = self._parse_region_dict_arg(payload, 'src_regions')
+            bkg_raw = self._parse_region_dict_arg(payload, 'bkg_regions')
 
             confirm_raw = payload.get('confirm_canonicalize', False)
             try:
@@ -927,7 +711,7 @@ class RegionSession:
 
             raw_coord_sys = payload.get('coord_sys', self.coord_sys)
             try:
-                target_coord_sys = _validate_coord_sys(raw_coord_sys)
+                target_coord_sys = self._validate_coord_sys(raw_coord_sys)
             except ValueError as exc:
                 raise _AppHTTPError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
 
@@ -958,8 +742,8 @@ class RegionSession:
                     'regfile and bkregfile must resolve to different paths',
                 )
 
-            src_canon = _make_canonical_region_set(src_raw)
-            bkg_canon = _make_canonical_region_set(bkg_raw)
+            src_canon = self._make_canonical_region_set(src_raw)
+            bkg_canon = self._make_canonical_region_set(bkg_raw)
 
             try:
                 save_warnings = write_region_pair(
@@ -1008,6 +792,93 @@ class RegionSession:
 
             return copy.deepcopy(snapshot)
 
+    @staticmethod
+    def _parse_sky_input_deg(raw_val, coord_sys, axis_index, label):
+        """Parse a numeric or sexagesimal sky coordinate input into finite degrees."""
+
+        if isinstance(raw_val, bool):
+            raise ValueError(f'{label} must be a coordinate number or string, got bool')
+        if isinstance(raw_val, (int, float, np.integer, np.floating)):
+            val = float(raw_val)
+        elif isinstance(raw_val, str) and raw_val.strip():
+            val = float(_parse_sky_coord_token(raw_val.strip(), coord_sys, axis_index))
+        else:
+            raise ValueError(f'{label} must be a non-empty coordinate number or string')
+
+        if not math.isfinite(val):
+            raise ValueError(f'{label} must be finite, got {val}')
+        if axis_index == 1 and (val < -90.0 or val > 90.0):
+            raise ValueError(f'{label} must lie in [-90, 90] deg, got {val}')
+
+        return val
+
+    @staticmethod
+    def _parse_arcsec_input(raw_val, label):
+        """Parse an angular size input in arcsec (or suffixed ', \", d) into arcsec."""
+
+        if isinstance(raw_val, bool):
+            raise ValueError(f'{label} must be a positive number, got bool')
+        if isinstance(raw_val, (int, float, np.integer, np.floating)):
+            val = float(raw_val)
+        elif isinstance(raw_val, str) and raw_val.strip():
+            tok = raw_val.strip()
+            if tok.endswith('"'):
+                val = float(tok[:-1])
+            elif tok.endswith("'"):
+                val = float(tok[:-1]) * 60.0
+            elif tok[-1].lower() == 'd':
+                val = float(tok[:-1]) * 3600.0
+            else:
+                val = float(tok)
+        else:
+            raise ValueError(f'{label} must be a positive number in arcsec')
+
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f'{label} must be positive and finite, got {val}')
+
+        return val
+
+    @staticmethod
+    def _format_sky_shape_dict(kind, sky_params_deg):
+        """Convert degree DS9 sky params into a UI sky dict in arcsec."""
+
+        if kind == 'circle':
+            return {
+                'ra_deg': float(sky_params_deg[0]),
+                'dec_deg': float(sky_params_deg[1]),
+                'r_arcsec': float(sky_params_deg[2] * 3600.0),
+            }
+        if kind == 'annulus':
+            return {
+                'ra_deg': float(sky_params_deg[0]),
+                'dec_deg': float(sky_params_deg[1]),
+                'r_in_arcsec': float(sky_params_deg[2] * 3600.0),
+                'r_out_arcsec': float(sky_params_deg[3] * 3600.0),
+            }
+        if kind == 'ellipse':
+            return {
+                'ra_deg': float(sky_params_deg[0]),
+                'dec_deg': float(sky_params_deg[1]),
+                'rx_arcsec': float(sky_params_deg[2] * 3600.0),
+                'ry_arcsec': float(sky_params_deg[3] * 3600.0),
+                'angle_deg': float(sky_params_deg[4]),
+            }
+        if kind == 'box':
+            return {
+                'ra_deg': float(sky_params_deg[0]),
+                'dec_deg': float(sky_params_deg[1]),
+                'w_arcsec': float(sky_params_deg[2] * 3600.0),
+                'h_arcsec': float(sky_params_deg[3] * 3600.0),
+                'angle_deg': float(sky_params_deg[4]),
+            }
+
+        verts = [
+            [float(sky_params_deg[idx]), float(sky_params_deg[idx + 1])]
+            for idx in range(0, len(sky_params_deg), 2)
+        ]
+
+        return {'vertices': verts}
+
     def convert_shape(self, payload):
         """Convert one region shape between physical pixels and sky coordinates."""
 
@@ -1049,7 +920,7 @@ class RegionSession:
                 'mode': 'to_sky',
                 'coord_sys': coord_sys,
                 'shape': shape.to_dict(),
-                'sky': _format_sky_shape_dict(shape.kind, sky_params_deg),
+                'sky': self._format_sky_shape_dict(shape.kind, sky_params_deg),
                 'warnings': list(diag['warnings']),
                 'max_pix_err': diag['max_pix_err'],
                 'rel_area_err': diag['rel_area_err'],
@@ -1075,29 +946,33 @@ class RegionSession:
                 for v_idx, pair in enumerate(raw_verts):
                     if not isinstance(pair, (list, tuple)) or len(pair) != 2:
                         raise ValueError(f'vertex {v_idx + 1} must be a [ra, dec] pair')
-                    lon_deg = _parse_sky_input_deg(pair[0], coord_sys, 0, f'vertex {v_idx + 1} RA')
-                    lat_deg = _parse_sky_input_deg(pair[1], coord_sys, 1, f'vertex {v_idx + 1} Dec')
+                    lon_deg = self._parse_sky_input_deg(
+                        pair[0], coord_sys, 0, f'vertex {v_idx + 1} RA'
+                    )
+                    lat_deg = self._parse_sky_input_deg(
+                        pair[1], coord_sys, 1, f'vertex {v_idx + 1} Dec'
+                    )
                     sky_vals.extend((lon_deg, lat_deg))
             else:
-                lon_deg = _parse_sky_input_deg(sky_dict.get('ra'), coord_sys, 0, 'RA')
-                lat_deg = _parse_sky_input_deg(sky_dict.get('dec'), coord_sys, 1, 'Dec')
+                lon_deg = self._parse_sky_input_deg(sky_dict.get('ra'), coord_sys, 0, 'RA')
+                lat_deg = self._parse_sky_input_deg(sky_dict.get('dec'), coord_sys, 1, 'Dec')
                 if kind == 'circle':
-                    r_arcsec = _parse_arcsec_input(sky_dict.get('r_arcsec'), 'r_arcsec')
+                    r_arcsec = self._parse_arcsec_input(sky_dict.get('r_arcsec'), 'r_arcsec')
                     sky_vals = (lon_deg, lat_deg, r_arcsec / 3600.0)
                 elif kind == 'annulus':
-                    r_in = _parse_arcsec_input(sky_dict.get('r_in_arcsec'), 'r_in_arcsec')
-                    r_out = _parse_arcsec_input(sky_dict.get('r_out_arcsec'), 'r_out_arcsec')
+                    r_in = self._parse_arcsec_input(sky_dict.get('r_in_arcsec'), 'r_in_arcsec')
+                    r_out = self._parse_arcsec_input(sky_dict.get('r_out_arcsec'), 'r_out_arcsec')
                     if r_in >= r_out:
                         raise ValueError(f'r_in_arcsec ({r_in}) must be < r_out_arcsec ({r_out})')
                     sky_vals = (lon_deg, lat_deg, r_in / 3600.0, r_out / 3600.0)
                 elif kind == 'ellipse':
-                    rx = _parse_arcsec_input(sky_dict.get('rx_arcsec'), 'rx_arcsec')
-                    ry = _parse_arcsec_input(sky_dict.get('ry_arcsec'), 'ry_arcsec')
+                    rx = self._parse_arcsec_input(sky_dict.get('rx_arcsec'), 'rx_arcsec')
+                    ry = self._parse_arcsec_input(sky_dict.get('ry_arcsec'), 'ry_arcsec')
                     ang = validate_scalar('angle_deg', sky_dict.get('angle_deg', 0.0), float)
                     sky_vals = (lon_deg, lat_deg, rx / 3600.0, ry / 3600.0, ang)
                 else:
-                    w_val = _parse_arcsec_input(sky_dict.get('w_arcsec'), 'w_arcsec')
-                    h_val = _parse_arcsec_input(sky_dict.get('h_arcsec'), 'h_arcsec')
+                    w_val = self._parse_arcsec_input(sky_dict.get('w_arcsec'), 'w_arcsec')
+                    h_val = self._parse_arcsec_input(sky_dict.get('h_arcsec'), 'h_arcsec')
                     ang = validate_scalar('angle_deg', sky_dict.get('angle_deg', 0.0), float)
                     sky_vals = (lon_deg, lat_deg, w_val / 3600.0, h_val / 3600.0, ang)
 
@@ -1120,7 +995,7 @@ class RegionSession:
             'mode': 'to_physical',
             'coord_sys': coord_sys,
             'shape': result_shape.to_dict(),
-            'sky': _format_sky_shape_dict(result_shape.kind, norm_sky_params),
+            'sky': self._format_sky_shape_dict(result_shape.kind, norm_sky_params),
             'warnings': list(diag['warnings']),
             'max_pix_err': diag['max_pix_err'],
             'rel_area_err': diag['rel_area_err'],
@@ -1148,85 +1023,31 @@ class RegionSession:
             }
 
 
-def _read_request_bytes(handler, max_bytes):
-    """Read request body up to ``max_bytes`` or raise ``_AppHTTPError(413)``."""
-
-    raw_len = handler.headers.get('Content-Length')
-    if raw_len is None or raw_len == '':
-        return b''
-    try:
-        content_len = int(raw_len)
-    except ValueError as exc:
-        raise _AppHTTPError(HTTPStatus.BAD_REQUEST, 'invalid Content-Length header') from exc
-    if content_len < 0:
-        raise _AppHTTPError(HTTPStatus.BAD_REQUEST, 'negative Content-Length header')
-    if content_len > max_bytes:
-        raise _AppHTTPError(
-            HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-            f'payload exceeds {max_bytes} bytes limit',
-        )
-
-    return handler.rfile.read(content_len) if content_len > 0 else b''
-
-
-def _read_json_body(handler, *, max_bytes=_MAX_JSON_BODY_BYTES, allow_empty=False):
-    """Read and decode a JSON object body from ``handler``."""
-
-    raw = _read_request_bytes(handler, max_bytes)
-    if not raw:
-        if allow_empty:
-            return {}
-        raise _AppHTTPError(HTTPStatus.BAD_REQUEST, 'request body must not be empty')
-    try:
-        decoded = json.loads(raw.decode('utf-8'))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise _AppHTTPError(HTTPStatus.BAD_REQUEST, f'invalid JSON body: {exc}') from exc
-    if not isinstance(decoded, dict):
-        raise _AppHTTPError(HTTPStatus.BAD_REQUEST, 'JSON body must be an object')
-
-    return decoded
-
-
-def _accepts_gzip(handler):
-    """Return ``True`` when the client advertises gzip response encoding."""
-
-    header = handler.headers.get('Accept-Encoding', '')
-    for item in header.split(','):
-        token = item.strip().lower()
-        if not token:
-            continue
-        parts = token.split(';')
-        if parts[0].strip() != 'gzip':
-            continue
-        q_val = 1.0
-        for param in parts[1:]:
-            kv = param.strip().split('=', 1)
-            if len(kv) == 2 and kv[0].strip() == 'q':
-                try:
-                    q_val = float(kv[1].strip())
-                except ValueError:
-                    q_val = 0.0
-        if q_val > 0.0:
-            return True
-
-    return False
-
-
-def _to_pair_or_none(value, label):
-    """Convert an optional 2-element list/tuple to a tuple or return ``None``."""
-
-    if value is None:
-        return None
-    if not isinstance(value, (list, tuple)) or len(value) != 2:
-        raise _AppHTTPError(HTTPStatus.BAD_REQUEST, f'{label} must be a 2-element array or null')
-
-    return (value[0], value[1])
-
-
 class _RegionRequestHandler(BaseHTTPRequestHandler):
     """HTTP request handler enforcing loopback auth, sandboxes, and API routes."""
 
     protocol_version = 'HTTP/1.1'
+    _TOKEN_HEADER = 'X-Heapy-Token'
+    _MAX_UPLOAD_WRAPPER_BYTES = _MAX_UPLOAD_BYTES + 1024 * 1024
+    _MAX_JSON_BODY_BYTES = 8 * 1024 * 1024
+    _STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ui')
+    _STATIC_MIME_TYPES = MappingProxyType(
+        {
+            '.html': 'text/html; charset=utf-8',
+            '.css': 'text/css; charset=utf-8',
+            '.js': 'application/javascript; charset=utf-8',
+            '.json': 'application/json; charset=utf-8',
+            '.svg': 'image/svg+xml',
+            '.png': 'image/png',
+        }
+    )
+    _HTML_CSP = (
+        "default-src 'self'; "
+        "img-src 'self' data: blob:; "
+        "style-src 'self' 'unsafe-inline'; "
+        "script-src 'self'; "
+        "connect-src 'self'"
+    )
 
     def log_message(self, format, *args):
 
@@ -1250,10 +1071,36 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
         self.close_connection = True
 
+    @staticmethod
+    def _sanitize_json_value(value):
+        """Convert non-finite floats and NumPy scalars into strict RFC 8259 values."""
+
+        if value is None or isinstance(value, (bool, str)):
+            return value
+        if isinstance(value, np.bool_):
+            return bool(value)
+        if isinstance(value, (int, np.integer)):
+            return int(value)
+        if isinstance(value, (float, np.floating)):
+            fval = float(value)
+
+            return fval if math.isfinite(fval) else None
+        if isinstance(value, dict):
+            return {
+                str(key): _RegionRequestHandler._sanitize_json_value(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return [_RegionRequestHandler._sanitize_json_value(item) for item in value]
+        if isinstance(value, np.ndarray):
+            return _RegionRequestHandler._sanitize_json_value(value.tolist())
+
+        return value
+
     def _send_json(self, status, payload, *, use_gzip=False):
         """Serialize strict RFC 8259 JSON and optionally compress with gzip."""
 
-        clean = _sanitize_json_value(payload)
+        clean = self._sanitize_json_value(payload)
         raw = json.dumps(clean, allow_nan=False, separators=(',', ':')).encode('utf-8')
         extra = {}
         if use_gzip:
@@ -1263,14 +1110,82 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
 
         self._send_bytes(status, raw, 'application/json; charset=utf-8', extra_headers=extra)
 
+    @staticmethod
+    def _parse_host_header(host_header):
+        """Parse an HTTP Host header into ``(hostname_lower, port_or_none)``."""
+
+        if not isinstance(host_header, str):
+            return (None, None)
+        raw = host_header.strip()
+        if not raw or any(ch in raw for ch in ('/', '\\', '@', ' ', '\t', '\r', '\n')):
+            return (None, None)
+
+        if raw.startswith('['):
+            end = raw.find(']')
+            if end < 0:
+                return (None, None)
+            hostname = raw[1:end].lower()
+            rest = raw[end + 1 :]
+            if not rest:
+                return (hostname, None)
+            if not rest.startswith(':'):
+                return (None, None)
+            port_str = rest[1:]
+        elif raw.count(':') == 1:
+            hostname, port_str = raw.rsplit(':', 1)
+            hostname = hostname.lower()
+        elif ':' in raw:
+            return (None, None)
+        else:
+            return (raw.lower(), None)
+
+        if not (port_str.isascii() and port_str.isdigit()):
+            return (None, None)
+        port_num = int(port_str)
+        if port_num < 1 or port_num > 65535:
+            return (None, None)
+
+        return (hostname, port_num)
+
     def _validate_loopback_host_header(self):
         """Validate the request Host header refers to a loopback host."""
 
-        req_host, req_port = _parse_host_header(self.headers.get('Host'))
+        req_host, req_port = self._parse_host_header(self.headers.get('Host'))
         if req_host not in _LOOPBACK_HOSTS:
             raise _AppHTTPError(HTTPStatus.FORBIDDEN, 'invalid or non-loopback Host header')
 
         return req_host, req_port
+
+    @staticmethod
+    def _is_loopback_origin_matching_host(origin, req_hostname, req_port):
+        """Return ``True`` when an Origin header matches the loopback Host."""
+
+        if not isinstance(origin, str):
+            return False
+        raw = origin.strip()
+        if not raw or raw.lower() == 'null':
+            return False
+
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.scheme != 'http':
+            return False
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        if parsed.path not in ('', '/') or parsed.query or parsed.fragment:
+            return False
+        if not parsed.hostname:
+            return False
+
+        origin_host = parsed.hostname.lower()
+        if origin_host not in _LOOPBACK_HOSTS:
+            return False
+
+        try:
+            origin_port = parsed.port
+        except ValueError:
+            return False
+
+        return origin_host == req_hostname and origin_port == req_port
 
     def _authorize_api(self):
         """Enforce loopback Host, Origin (if present), Sec-Fetch-Site, and token."""
@@ -1278,14 +1193,16 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
         req_host, req_port = self._validate_loopback_host_header()
 
         origin = self.headers.get('Origin')
-        if origin is not None and not _is_loopback_origin_matching_host(origin, req_host, req_port):
+        if origin is not None and not self._is_loopback_origin_matching_host(
+            origin, req_host, req_port
+        ):
             raise _AppHTTPError(HTTPStatus.FORBIDDEN, 'cross-origin request rejected')
 
         sec_fetch_site = self.headers.get('Sec-Fetch-Site')
         if sec_fetch_site is not None and sec_fetch_site.strip().lower() == 'cross-site':
             raise _AppHTTPError(HTTPStatus.FORBIDDEN, 'cross-site request rejected')
 
-        provided = self.headers.get(_TOKEN_HEADER)
+        provided = self.headers.get(self._TOKEN_HEADER)
         if not provided or not secrets.compare_digest(
             provided.encode('utf-8'),
             self.server.session.token.encode('utf-8'),
@@ -1318,32 +1235,107 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
         ):
             raise _AppHTTPError(HTTPStatus.FORBIDDEN, 'invalid static asset path')
 
-        target = os.path.realpath(os.path.join(_STATIC_DIR, rel_path))
-        if not _is_path_within(target, _STATIC_DIR):
+        target = os.path.realpath(os.path.join(self._STATIC_DIR, rel_path))
+        if not _is_path_within(target, self._STATIC_DIR):
             raise _AppHTTPError(HTTPStatus.FORBIDDEN, 'static path escapes asset root')
         if not os.path.isfile(target):
             raise _AppHTTPError(HTTPStatus.NOT_FOUND, f'static asset not found: {rel_path}')
 
         ext = os.path.splitext(target)[1].lower()
-        content_type = _STATIC_MIME_TYPES.get(ext, 'application/octet-stream')
-        extra = {'Content-Security-Policy': _HTML_CSP} if ext == '.html' else None
+        content_type = self._STATIC_MIME_TYPES.get(ext, 'application/octet-stream')
+        extra = {'Content-Security-Policy': self._HTML_CSP} if ext == '.html' else None
         with open(target, 'rb') as handle:
             data = handle.read()
 
         self._send_bytes(HTTPStatus.OK, data, content_type, extra_headers=extra)
 
+    def _read_request_bytes(self, max_bytes):
+        """Read request body up to ``max_bytes`` or raise ``_AppHTTPError(413)``."""
+
+        raw_len = self.headers.get('Content-Length')
+        if raw_len is None or raw_len == '':
+            return b''
+        try:
+            content_len = int(raw_len)
+        except ValueError as exc:
+            raise _AppHTTPError(HTTPStatus.BAD_REQUEST, 'invalid Content-Length header') from exc
+        if content_len < 0:
+            raise _AppHTTPError(HTTPStatus.BAD_REQUEST, 'negative Content-Length header')
+        if content_len > max_bytes:
+            raise _AppHTTPError(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                f'payload exceeds {max_bytes} bytes limit',
+            )
+
+        return self.rfile.read(content_len) if content_len > 0 else b''
+
+    def _read_json_body(self, *, max_bytes=None, allow_empty=False):
+        """Read and decode a JSON object body from the current request."""
+
+        limit = self._MAX_JSON_BODY_BYTES if max_bytes is None else max_bytes
+        raw = self._read_request_bytes(limit)
+        if not raw:
+            if allow_empty:
+                return {}
+            raise _AppHTTPError(HTTPStatus.BAD_REQUEST, 'request body must not be empty')
+        try:
+            decoded = json.loads(raw.decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise _AppHTTPError(HTTPStatus.BAD_REQUEST, f'invalid JSON body: {exc}') from exc
+        if not isinstance(decoded, dict):
+            raise _AppHTTPError(HTTPStatus.BAD_REQUEST, 'JSON body must be an object')
+
+        return decoded
+
+    def _accepts_gzip(self):
+        """Return ``True`` when the client advertises gzip response encoding."""
+
+        header = self.headers.get('Accept-Encoding', '')
+        for item in header.split(','):
+            token = item.strip().lower()
+            if not token:
+                continue
+            parts = token.split(';')
+            if parts[0].strip() != 'gzip':
+                continue
+            q_val = 1.0
+            for param in parts[1:]:
+                kv = param.strip().split('=', 1)
+                if len(kv) == 2 and kv[0].strip() == 'q':
+                    try:
+                        q_val = float(kv[1].strip())
+                    except ValueError:
+                        q_val = 0.0
+            if q_val > 0.0:
+                return True
+
+        return False
+
+    @staticmethod
+    def _to_pair_or_none(value, label):
+        """Convert an optional 2-element list/tuple to a tuple or return ``None``."""
+
+        if value is None:
+            return None
+        if not isinstance(value, (list, tuple)) or len(value) != 2:
+            raise _AppHTTPError(
+                HTTPStatus.BAD_REQUEST, f'{label} must be a 2-element array or null'
+            )
+
+        return (value[0], value[1])
+
     def _handle_image(self):
         """Serve a hard-capped viewport image histogram with optional gzip."""
 
-        payload = _read_json_body(self, allow_empty=True)
+        payload = self._read_json_body(allow_empty=True)
         request_id = payload.get('request_id')
         try:
             result = compute_viewport_image(
                 self.server.session.dataset,
-                x_range=_to_pair_or_none(payload.get('x_range'), 'x_range'),
-                y_range=_to_pair_or_none(payload.get('y_range'), 'y_range'),
-                time_range=_to_pair_or_none(payload.get('time_range'), 'time_range'),
-                pi_range=_to_pair_or_none(payload.get('pi_range'), 'pi_range'),
+                x_range=self._to_pair_or_none(payload.get('x_range'), 'x_range'),
+                y_range=self._to_pair_or_none(payload.get('y_range'), 'y_range'),
+                time_range=self._to_pair_or_none(payload.get('time_range'), 'time_range'),
+                pi_range=self._to_pair_or_none(payload.get('pi_range'), 'pi_range'),
                 max_grid=payload.get('max_grid', 512),
                 bin_factor=payload.get('bin_factor', 'auto'),
             )
@@ -1369,12 +1361,12 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
             'vmax': float(counts.max()) if counts.size > 0 else 0.0,
         }
 
-        self._send_json(HTTPStatus.OK, body, use_gzip=_accepts_gzip(self))
+        self._send_json(HTTPStatus.OK, body, use_gzip=self._accepts_gzip())
 
     def _handle_preview(self):
         """Compute quick-look diagnostics without mutating last saved snapshot."""
 
-        payload = _read_json_body(self)
+        payload = self._read_json_body()
         request_id = payload.get('request_id')
         session = self.server.session
         with session.save_lock, session.state_lock:
@@ -1413,8 +1405,8 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
                     session.dataset,
                     src_set,
                     bkg_set,
-                    time_range=_to_pair_or_none(payload.get('time_range'), 'time_range'),
-                    pi_range=_to_pair_or_none(payload.get('pi_range'), 'pi_range'),
+                    time_range=self._to_pair_or_none(payload.get('time_range'), 'time_range'),
+                    pi_range=self._to_pair_or_none(payload.get('pi_range'), 'pi_range'),
                     arm_set=arm_set,
                     apply_arm=payload.get('apply_arm', default_arm),
                     arm_cache=arm_cache,
@@ -1434,7 +1426,7 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
     def _handle_centroid(self):
         """Compute an iterative event centroid around the requested position."""
 
-        payload = _read_json_body(self)
+        payload = self._read_json_body()
         for req_key in ('x', 'y', 'radius'):
             if req_key not in payload:
                 raise _AppHTTPError(HTTPStatus.BAD_REQUEST, f'missing required field {req_key!r}')
@@ -1444,8 +1436,8 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
                 payload['x'],
                 payload['y'],
                 payload['radius'],
-                time_range=_to_pair_or_none(payload.get('time_range'), 'time_range'),
-                pi_range=_to_pair_or_none(payload.get('pi_range'), 'pi_range'),
+                time_range=self._to_pair_or_none(payload.get('time_range'), 'time_range'),
+                pi_range=self._to_pair_or_none(payload.get('pi_range'), 'pi_range'),
             )
         except (TypeError, ValueError) as exc:
             raise _AppHTTPError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
@@ -1456,7 +1448,7 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
     def _handle_convert_shape(self):
         """Convert one region shape between physical pixels and sky coordinates."""
 
-        payload = _read_json_body(self)
+        payload = self._read_json_body()
         request_id = payload.get('request_id')
         result = self.server.session.convert_shape(payload)
         result['request_id'] = request_id
@@ -1465,7 +1457,7 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
     def _handle_overlay_load(self):
         """Load a read-only overlay file inside the read sandbox."""
 
-        payload = _read_json_body(self)
+        payload = self._read_json_body()
         if 'path' not in payload:
             raise _AppHTTPError(HTTPStatus.BAD_REQUEST, "missing required field 'path'")
         overlay = self.server.session.load_overlay_file(
@@ -1480,7 +1472,7 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
 
         content_type = self.headers.get('Content-Type', '').lower()
         if 'application/json' in content_type:
-            payload = _read_json_body(self, max_bytes=_MAX_UPLOAD_WRAPPER_BYTES)
+            payload = self._read_json_body(max_bytes=self._MAX_UPLOAD_WRAPPER_BYTES)
             if 'text' not in payload:
                 raise _AppHTTPError(HTTPStatus.BAD_REQUEST, "missing required field 'text'")
             result = self.server.session.upload_overlay_text(
@@ -1490,7 +1482,7 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
                 role=payload.get('role', 'overlay'),
             )
         else:
-            raw = _read_request_bytes(self, _MAX_UPLOAD_BYTES)
+            raw = self._read_request_bytes(_MAX_UPLOAD_BYTES)
             try:
                 text = raw.decode('utf-8')
             except UnicodeDecodeError as exc:
@@ -1510,7 +1502,7 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
     def _handle_save(self, *, complete=False):
         """Persist source/background regions and optionally end the session."""
 
-        payload = _read_json_body(self)
+        payload = self._read_json_body()
         snapshot = self.server.session.save_regions(payload, complete=complete)
         try:
             self._send_json(
@@ -1528,13 +1520,13 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
     def _handle_heartbeat(self):
         """Refresh idle-timeout activity timestamp for an active browser tab."""
 
-        _read_request_bytes(self, _MAX_JSON_BODY_BYTES)
+        self._read_request_bytes(self._MAX_JSON_BODY_BYTES)
         self._send_json(HTTPStatus.OK, {'ok': True})
 
     def _handle_cancel(self):
         """End the session without altering disk state or last saved snapshot."""
 
-        _read_request_bytes(self, _MAX_JSON_BODY_BYTES)
+        self._read_request_bytes(self._MAX_JSON_BODY_BYTES)
         snapshot = self.server.session.build_result_snapshot()
         try:
             self._send_json(
@@ -1627,6 +1619,18 @@ class _RegionRequestHandler(BaseHTTPRequestHandler):
         self._dispatch('POST')
 
 
+def _validate_loopback_host(host):
+    """Validate and normalize a loopback-only bind host string."""
+
+    if not isinstance(host, str) or not host.strip():
+        raise ValueError(f'host must be a loopback host string, got {host!r}')
+    norm = host.strip().lower()
+    if norm not in _LOOPBACK_HOSTS:
+        raise ValueError(f'host must be loopback (127.0.0.1, ::1, or localhost), got {host!r}')
+
+    return norm
+
+
 class RegionHTTPServer(ThreadingHTTPServer):
     """Loopback-only threaded HTTP server hosting the region-selector API and UI."""
 
@@ -1670,6 +1674,15 @@ def _should_open_browser(open_browser):
         return True
 
     raise ValueError(f"open_browser must be 'auto', True, or False, got {open_browser!r}")
+
+
+def _format_display_host(host):
+    """Format a loopback host literal for use inside an HTTP URL."""
+
+    if host == '::1':
+        return '[::1]'
+
+    return host
 
 
 def _print_session_banner(url, host, port):

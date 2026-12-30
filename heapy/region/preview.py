@@ -31,7 +31,6 @@ from .wcs import build_event_wcs
 
 MAX_VIEWPORT_GRID = 1024
 _DEFAULT_MAX_GRID = 512
-_WT_DATAMODES = frozenset({'WINDOWED', 'WT'})
 _WT_ANGLE_DRIFT_DEG = 2.0
 _WT_PERP_SHIFT_PX = 2.0
 _WT_SPEED_TOL = 0.15
@@ -72,18 +71,6 @@ def _validate_range_pair(name, pair, *, allow_none=False):
     return (low, high)
 
 
-def _validate_xy_pair(name, pair):
-    """Validate a finite two-element numeric pair ``(x, y)``."""
-
-    if not isinstance(pair, (tuple, list)) or len(pair) != 2:
-        raise ValueError(f'{name} must be a 2-element sequence, got {pair!r}')
-
-    return (
-        validate_scalar(f'{name}[0]', pair[0], float),
-        validate_scalar(f'{name}[1]', pair[1], float),
-    )
-
-
 def _validate_bin_factor(bin_factor):
     """Validate viewport ``bin_factor`` as ``'auto'`` or a positive integer."""
 
@@ -106,17 +93,6 @@ def _find_column_index(table_hdu, col_name):
     return None
 
 
-def _read_header_str(evt_header, prim_header, key):
-    """Return stripped uppercase string keyword from EVENTS or PRIMARY header."""
-
-    for header in (evt_header, prim_header):
-        raw = header.get(key)
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip().upper()
-
-    return ''
-
-
 def _read_header_float(evt_header, prim_header, key):
     """Return finite float keyword from EVENTS or PRIMARY header, or ``None``."""
 
@@ -128,55 +104,6 @@ def _read_header_float(evt_header, prim_header, key):
             value = float(raw)
             if math.isfinite(value):
                 return value
-
-    return None
-
-
-def _is_half_integer(value):
-    """Return ``True`` when ``value`` lies on a half-integer pixel edge."""
-
-    return math.isclose(abs(value - math.floor(value)), 0.5, abs_tol=1e-6)
-
-
-def _resolve_axis_edges(evt_header, col_idx, coord_vals):
-    """Determine physical pixel-edge bounds ``(low_edge, high_edge)`` for an axis."""
-
-    raw_min = evt_header.get(f'TLMIN{col_idx}')
-    raw_max = evt_header.get(f'TLMAX{col_idx}')
-    if (
-        raw_min is not None
-        and raw_max is not None
-        and not isinstance(raw_min, (bool, np.bool_))
-        and not isinstance(raw_max, (bool, np.bool_))
-        and isinstance(raw_min, (int, float, np.integer, np.floating))
-        and isinstance(raw_max, (int, float, np.integer, np.floating))
-    ):
-        tlmin = float(raw_min)
-        tlmax = float(raw_max)
-        if math.isfinite(tlmin) and math.isfinite(tlmax) and tlmax > tlmin:
-            # preserve half-integer edge headers such as FXT [0.5, 600.5]
-            if _is_half_integer(tlmin) and _is_half_integer(tlmax):
-                return (tlmin, tlmax)
-
-            return (tlmin - 0.5, tlmax + 0.5)
-
-    if coord_vals.size > 0:
-        return (math.floor(float(coord_vals.min())) - 0.5, math.ceil(float(coord_vals.max())) + 0.5)
-
-    return (0.5, 1000.5)
-
-
-def _infer_default_psf_params(instrument, is_wt):
-    """Infer nominal King+Gaussian PSF parameters for supported 2-D imaging modes."""
-
-    if is_wt:
-        return None
-
-    inst_upper = instrument.upper()
-    if 'FXT' in inst_upper:
-        return FXT_PSF_PARAMS
-    if 'XRT' in inst_upper:
-        return XRT_PSF_PARAMS
 
     return None
 
@@ -211,8 +138,8 @@ class WTStripSegment:
         t_start = validate_scalar('t_start', self.t_start, float)
         t_stop = validate_scalar('t_stop', self.t_stop, float, ge=t_start)
         exposure = validate_scalar('exposure', self.exposure, float, ge=0.0)
-        origin_xy = _validate_xy_pair('origin_xy', self.origin_xy)
-        raw_vec = _validate_xy_pair('unit_vec', self.unit_vec)
+        origin_xy = self._validate_xy_pair('origin_xy', self.origin_xy)
+        raw_vec = self._validate_xy_pair('unit_vec', self.unit_vec)
         vec_norm = math.hypot(raw_vec[0], raw_vec[1])
         if vec_norm <= 0.0:
             raise ValueError('unit_vec must have non-zero length')
@@ -233,6 +160,18 @@ class WTStripSegment:
         object.__setattr__(self, 's_min', s_min)
         object.__setattr__(self, 's_max', s_max)
         object.__setattr__(self, 'gti', norm_gti)
+
+    @staticmethod
+    def _validate_xy_pair(name, pair):
+        """Validate a finite two-element numeric pair ``(x, y)``."""
+
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            raise ValueError(f'{name} must be a 2-element sequence, got {pair!r}')
+
+        return (
+            validate_scalar(f'{name}[0]', pair[0], float),
+            validate_scalar(f'{name}[1]', pair[1], float),
+        )
 
     def to_dict(self):
         """Return a JSON-serializable dictionary for this strip segment."""
@@ -581,9 +520,26 @@ def _build_wt_strip_model(x, y, time, gti, evt_hdu, prim_header, event_wcs):
     return WTStripModel(segments=tuple(segments), source=source, warnings=tuple(warn_list))
 
 
+class _FilteredTableView:
+    """Minimal header/columns/data adapter holding finite-filtered detector rows."""
+
+    def __init__(self, evt_hdu, row_mask):
+
+        self.header = evt_hdu.header
+        self.columns = evt_hdu.columns
+        self.data = {}
+        for col_name in ('DETX', 'RAWX'):
+            idx = _find_column_index(evt_hdu, col_name)
+            if idx is not None:
+                real_name = evt_hdu.columns.names[idx - 1]
+                self.data[real_name] = np.asarray(evt_hdu.data[real_name])[row_mask]
+
+
 @dataclass
 class EventDataset:
     """Compact in-memory X-ray ``EVENTS`` dataset for quick-look selection."""
+
+    _WT_DATAMODES = frozenset({'WINDOWED', 'WT'})
 
     path: str
     x: np.ndarray
@@ -609,6 +565,69 @@ class EventDataset:
         """Return total number of finite events loaded into memory."""
 
         return int(self.x.size)
+
+    @staticmethod
+    def _read_header_str(evt_header, prim_header, key):
+        """Return stripped uppercase string keyword from EVENTS or PRIMARY header."""
+
+        for header in (evt_header, prim_header):
+            raw = header.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip().upper()
+
+        return ''
+
+    @staticmethod
+    def _is_half_integer(value):
+        """Return ``True`` when ``value`` lies on a half-integer pixel edge."""
+
+        return math.isclose(abs(value - math.floor(value)), 0.5, abs_tol=1e-6)
+
+    @staticmethod
+    def _resolve_axis_edges(evt_header, col_idx, coord_vals):
+        """Determine physical pixel-edge bounds ``(low_edge, high_edge)`` for an axis."""
+
+        raw_min = evt_header.get(f'TLMIN{col_idx}')
+        raw_max = evt_header.get(f'TLMAX{col_idx}')
+        if (
+            raw_min is not None
+            and raw_max is not None
+            and not isinstance(raw_min, (bool, np.bool_))
+            and not isinstance(raw_max, (bool, np.bool_))
+            and isinstance(raw_min, (int, float, np.integer, np.floating))
+            and isinstance(raw_max, (int, float, np.integer, np.floating))
+        ):
+            tlmin = float(raw_min)
+            tlmax = float(raw_max)
+            if math.isfinite(tlmin) and math.isfinite(tlmax) and tlmax > tlmin:
+                # preserve half-integer edge headers such as FXT [0.5, 600.5]
+                if EventDataset._is_half_integer(tlmin) and EventDataset._is_half_integer(tlmax):
+                    return (tlmin, tlmax)
+
+                return (tlmin - 0.5, tlmax + 0.5)
+
+        if coord_vals.size > 0:
+            return (
+                math.floor(float(coord_vals.min())) - 0.5,
+                math.ceil(float(coord_vals.max())) + 0.5,
+            )
+
+        return (0.5, 1000.5)
+
+    @staticmethod
+    def _infer_default_psf_params(instrument, is_wt):
+        """Infer nominal King+Gaussian PSF parameters for supported 2-D imaging modes."""
+
+        if is_wt:
+            return None
+
+        inst_upper = instrument.upper()
+        if 'FXT' in inst_upper:
+            return FXT_PSF_PARAMS
+        if 'XRT' in inst_upper:
+            return XRT_PSF_PARAMS
+
+        return None
 
     @classmethod
     def from_fits(cls, path):
@@ -706,8 +725,8 @@ class EventDataset:
                 else:
                     gti_arr = np.empty((0, 2), dtype=np.float64)
 
-                x_bounds = _resolve_axis_edges(evt_hdr, x_col, x_vals)
-                y_bounds = _resolve_axis_edges(evt_hdr, y_col, y_vals)
+                x_bounds = cls._resolve_axis_edges(evt_hdr, x_col, x_vals)
+                y_bounds = cls._resolve_axis_edges(evt_hdr, y_col, y_vals)
 
                 if time_vals.size > 0:
                     time_bounds = (float(time_vals.min()), float(time_vals.max()))
@@ -726,16 +745,16 @@ class EventDataset:
                 else:
                     tstart = time_bounds[0]
 
-                instrument = _read_header_str(evt_hdr, prim_hdr, 'INSTRUME')
-                telescope = _read_header_str(evt_hdr, prim_hdr, 'TELESCOP')
-                datamode = _read_header_str(evt_hdr, prim_hdr, 'DATAMODE')
-                is_wt = datamode in _WT_DATAMODES or datamode.startswith('WINDOWED')
+                instrument = cls._read_header_str(evt_hdr, prim_hdr, 'INSTRUME')
+                telescope = cls._read_header_str(evt_hdr, prim_hdr, 'TELESCOP')
+                datamode = cls._read_header_str(evt_hdr, prim_hdr, 'DATAMODE')
+                is_wt = datamode in cls._WT_DATAMODES or datamode.startswith('WINDOWED')
                 event_wcs = build_event_wcs(evt_hdr, x_col, y_col)
-                default_psf_params = _infer_default_psf_params(instrument, is_wt)
+                default_psf_params = cls._infer_default_psf_params(instrument, is_wt)
 
                 wt_strip = None
                 if is_wt and x_vals.size >= 2:
-                    det_hdu = _make_filtered_det_view(evt_hdu, finite_mask)
+                    det_hdu = _FilteredTableView(evt_hdu, finite_mask)
                     wt_strip = _build_wt_strip_model(
                         x_vals, y_vals, time_vals, gti_arr, det_hdu, prim_hdr, event_wcs
                     )
@@ -760,27 +779,6 @@ class EventDataset:
             wt_strip=wt_strip,
             default_psf_params=default_psf_params,
         )
-
-
-class _FilteredTableView:
-    """Minimal header/columns/data adapter holding finite-filtered detector rows."""
-
-    def __init__(self, evt_hdu, row_mask):
-
-        self.header = evt_hdu.header
-        self.columns = evt_hdu.columns
-        self.data = {}
-        for col_name in ('DETX', 'RAWX'):
-            idx = _find_column_index(evt_hdu, col_name)
-            if idx is not None:
-                real_name = evt_hdu.columns.names[idx - 1]
-                self.data[real_name] = np.asarray(evt_hdu.data[real_name])[row_mask]
-
-
-def _make_filtered_det_view(evt_hdu, row_mask):
-    """Build a lightweight row-filtered view of detector columns for WT fitting."""
-
-    return _FilteredTableView(evt_hdu, row_mask)
 
 
 def _validate_canvas_args(width_px, height_px, x_edges, y_edges):

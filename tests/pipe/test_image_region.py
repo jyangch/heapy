@@ -896,7 +896,7 @@ def test_edit_region_cross_path_overwrite_failure_snapshots_displaced_bkg(tmp_pa
     assert snap_bkg.read_text(encoding='utf-8') == content_b
 
     # Swap overwrite with failure writing the second snapshot must leave bindings untouched.
-    orig_write_atomic = image_mod._write_bytes_atomic
+    orig_write_atomic = image_mod.Image._write_bytes_atomic
     write_count = {'n': 0}
 
     def fail_second_snapshot(path, data):
@@ -912,7 +912,7 @@ def test_edit_region_cross_path_overwrite_failure_snapshots_displaced_bkg(tmp_pa
     state['fail'] = True
     reg_a.write_text(content_a, encoding='utf-8')
     reg_c.write_text(content_new_bkg, encoding='utf-8')
-    monkeypatch.setattr(image_mod, '_write_bytes_atomic', fail_second_snapshot)
+    monkeypatch.setattr(image_mod.Image, '_write_bytes_atomic', staticmethod(fail_second_snapshot))
     monkeypatch.setattr(
         ra,
         'select_region',

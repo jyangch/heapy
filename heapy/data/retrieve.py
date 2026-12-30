@@ -27,100 +27,6 @@ from ..util.tools import validate_scalar
 from .filefinder import FileFinder
 
 
-def _resolve_default_datapath(*subparts):
-    """Resolve the default local data directory under ``HEAPY_DATA_DIR`` or ``~/Data``."""
-
-    root = os.environ.get('HEAPY_DATA_DIR')
-    base = os.path.expanduser(root) if root else os.path.expanduser('~/Data')
-
-    return os.path.join(base, *subparts)
-
-
-def _extract_burst_yymm(burstid):
-    """Extract ``(year, month)`` strings from a burst ID containing ``YYYYMMDD`` or ``YYMMDD``."""
-
-    if not isinstance(burstid, str):
-        raise TypeError(f'burstid must be str, got {type(burstid).__name__}')
-
-    match4 = re.search(
-        r'(?<!\d)((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)', burstid
-    )
-    if match4 is not None:
-        return match4.group(1), match4.group(2)
-
-    match2 = re.search(r'(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])', burstid)
-    if match2 is not None:
-        return '20' + match2.group(1), match2.group(2)
-
-    raise ValueError(f'cannot extract YYMMDD date from burstid: {burstid!r}')
-
-
-def _resolve_utc_window(utc, t1, t2):
-    """Validate finite numeric offsets ``t1 <= t2`` and compute UTC window bounds."""
-
-    t1_sec = validate_scalar('t1', t1, float)
-    t2_sec = validate_scalar('t2', t2, float)
-    if t2_sec < t1_sec:
-        raise ValueError('t1 must be less than or equal to t2')
-
-    utc_time = utc if isinstance(utc, Time) else Time(utc, format='isot', scale='utc')
-    dt1 = TimeDelta(t1_sec, format='sec')
-    dt2 = TimeDelta(t2_sec, format='sec')
-
-    return utc_time, dt1, dt2, utc_time + dt1, utc_time + dt2
-
-
-def _build_utc_range(tstart, tstop, freq):
-    """Return inclusive hourly (``'h'``) or daily (``'D'``) UTC datetimes covering ``[tstart, tstop]``."""
-
-    if not (np.isfinite(tstart.jd) and np.isfinite(tstop.jd)):
-        raise ValueError('t1 and t2 must produce finite UTC times')
-    if tstop < tstart:
-        raise ValueError('t1 must be less than or equal to t2')
-
-    start_ymdh = tuple(int(part) for part in list(tstart.ymdhms)[:4])
-    stop_ymdh = tuple(int(part) for part in list(tstop.ymdhms)[:4])
-
-    if freq == 'h':
-        cur = datetime(*start_ymdh)
-        end = datetime(*stop_ymdh)
-        delta = timedelta(hours=1)
-    elif freq == 'D':
-        cur = datetime(*start_ymdh[:3])
-        end = datetime(*stop_ymdh[:3])
-        delta = timedelta(days=1)
-    else:
-        raise ValueError(f"unsupported freq {freq!r}; expected 'h' or 'D'")
-
-    dates = []
-    while cur <= end:
-        dates.append(cur)
-        cur += delta
-
-    return dates
-
-
-def _decompress_gz_atomic(gz_path, out_path):
-    """Decompress ``gz_path`` to ``out_path`` atomically if ``out_path`` does not exist."""
-
-    if os.path.exists(out_path):
-        return
-
-    out_dir = os.path.dirname(os.path.abspath(out_path))
-    temp_path = None
-    try:
-        with (
-            gzip.open(gz_path, 'rb') as src_file,
-            tempfile.NamedTemporaryFile(dir=out_dir, suffix='.tmp', delete=False) as dst_file,
-        ):
-            temp_path = dst_file.name
-            shutil.copyfileobj(src_file, dst_file)
-        os.replace(temp_path, out_path)
-    finally:
-        if temp_path is not None and os.path.exists(temp_path):
-            os.remove(temp_path)
-
-
 class Retrieve:
     """Base container for mission data retrieval results.
 
@@ -141,6 +47,79 @@ class Retrieve:
         """
 
         self.rtv_res = rtv_res
+
+    @staticmethod
+    def _resolve_default_datapath(*subparts):
+        """Resolve default data directory under ``HEAPY_DATA_DIR`` or ``~/Data``."""
+
+        root = os.environ.get('HEAPY_DATA_DIR')
+        base = os.path.expanduser(root) if root else os.path.expanduser('~/Data')
+
+        return os.path.join(base, *subparts)
+
+    @staticmethod
+    def _extract_burst_yymm(burstid):
+        """Extract ``(year, month)`` strings from a burst identifier."""
+
+        if not isinstance(burstid, str):
+            raise TypeError(f'burstid must be str, got {type(burstid).__name__}')
+
+        match4 = re.search(
+            r'(?<!\d)((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)', burstid
+        )
+        if match4 is not None:
+            return match4.group(1), match4.group(2)
+
+        match2 = re.search(r'(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])', burstid)
+        if match2 is not None:
+            return '20' + match2.group(1), match2.group(2)
+
+        raise ValueError(f'cannot extract YYMMDD date from burstid: {burstid!r}')
+
+    @staticmethod
+    def _resolve_utc_window(utc, t1, t2):
+        """Validate ``t1 <= t2`` offsets and compute UTC window bounds."""
+
+        t1_sec = validate_scalar('t1', t1, float)
+        t2_sec = validate_scalar('t2', t2, float)
+        if t2_sec < t1_sec:
+            raise ValueError('t1 must be less than or equal to t2')
+
+        utc_time = utc if isinstance(utc, Time) else Time(utc, format='isot', scale='utc')
+        dt1 = TimeDelta(t1_sec, format='sec')
+        dt2 = TimeDelta(t2_sec, format='sec')
+
+        return utc_time, dt1, dt2, utc_time + dt1, utc_time + dt2
+
+    @staticmethod
+    def _build_utc_range(tstart, tstop, freq):
+        """Return inclusive hourly or daily UTC datetimes over ``[tstart, tstop]``."""
+
+        if not (np.isfinite(tstart.jd) and np.isfinite(tstop.jd)):
+            raise ValueError('t1 and t2 must produce finite UTC times')
+        if tstop < tstart:
+            raise ValueError('t1 must be less than or equal to t2')
+
+        start_ymdh = tuple(int(part) for part in list(tstart.ymdhms)[:4])
+        stop_ymdh = tuple(int(part) for part in list(tstop.ymdhms)[:4])
+
+        if freq == 'h':
+            cur = datetime(*start_ymdh)
+            end = datetime(*stop_ymdh)
+            delta = timedelta(hours=1)
+        elif freq == 'D':
+            cur = datetime(*start_ymdh[:3])
+            end = datetime(*stop_ymdh[:3])
+            delta = timedelta(days=1)
+        else:
+            raise ValueError(f"unsupported freq {freq!r}; expected 'h' or 'D'")
+
+        dates = []
+        while cur <= end:
+            dates.append(cur)
+            cur += delta
+
+        return dates
 
     @staticmethod
     def _find_latest(finder, feature):
@@ -204,9 +183,9 @@ class gbmRetrieve(Retrieve):
         """
 
         if datapath is None:
-            datapath = _resolve_default_datapath('fermi', 'data', 'gbm', 'bursts')
+            datapath = cls._resolve_default_datapath('fermi', 'data', 'gbm', 'bursts')
 
-        year, _ = _extract_burst_yymm(burstid)
+        year, _ = cls._extract_burst_yymm(burstid)
 
         local_dir = datapath + '/' + year + '/' + burstid + '/current'
         if not os.path.isdir(local_dir):
@@ -264,16 +243,16 @@ class gbmRetrieve(Retrieve):
         """
 
         if datapath is None:
-            datapath = _resolve_default_datapath('fermi', 'data', 'gbm', 'daily')
+            datapath = cls._resolve_default_datapath('fermi', 'data', 'gbm', 'daily')
 
         ff = FileFinder(
             local_dir=datapath, ftp_url=cls._DAILY_FTP_URL, https_url=cls._DAILY_HTTPS_URL
         )
 
-        utc_time, dt1, dt2, tstart, tstop = _resolve_utc_window(utc, t1, t2)
+        utc_time, dt1, dt2, tstart, tstop = cls._resolve_utc_window(utc, t1, t2)
 
-        hourly_dates = _build_utc_range(tstart, tstop, freq='h')
-        daily_dates = _build_utc_range(tstart, tstop, freq='D')
+        hourly_dates = cls._build_utc_range(tstart, tstop, freq='h')
+        daily_dates = cls._build_utc_range(tstart, tstop, freq='D')
 
         if len(hourly_dates) > 2:
             warnings.warn('the time range is too long', UserWarning, stacklevel=2)
@@ -364,9 +343,9 @@ class gecamRetrieve(Retrieve):
         """
 
         if datapath is None:
-            datapath = _resolve_default_datapath('gecam', 'bursts')
+            datapath = cls._resolve_default_datapath('gecam', 'bursts')
 
-        year, month = _extract_burst_yymm(burstid)
+        year, month = cls._extract_burst_yymm(burstid)
         ff = FileFinder(local_dir=f'{datapath}/{year}/{month}/{burstid}')
 
         rtv_res = {
@@ -409,11 +388,11 @@ class gecamRetrieve(Retrieve):
         """
 
         if datapath is None:
-            datapath = _resolve_default_datapath('gecam', 'daily')
+            datapath = cls._resolve_default_datapath('gecam', 'daily')
 
         ff = FileFinder(local_dir=datapath)
-        utc_time, dt1, dt2, tstart, tstop = _resolve_utc_window(utc, t1, t2)
-        hourly_dates = _build_utc_range(tstart, tstop, freq='h')
+        utc_time, dt1, dt2, tstart, tstop = cls._resolve_utc_window(utc, t1, t2)
+        hourly_dates = cls._build_utc_range(tstart, tstop, freq='h')
 
         if len(hourly_dates) > 2:
             warnings.warn('the time range is too long', UserWarning, stacklevel=2)
@@ -501,11 +480,11 @@ class gridRetrieve(Retrieve):
         """
 
         if datapath is None:
-            datapath = _resolve_default_datapath('grid', 'G05')
+            datapath = cls._resolve_default_datapath('grid', 'G05')
 
         ff = FileFinder(local_dir=datapath)
-        utc_time, dt1, dt2, tstart, tstop = _resolve_utc_window(utc, t1, t2)
-        daily_dates = _build_utc_range(tstart, tstop, freq='D')
+        utc_time, dt1, dt2, tstart, tstop = cls._resolve_utc_window(utc, t1, t2)
+        daily_dates = cls._build_utc_range(tstart, tstop, freq='D')
 
         if len(daily_dates) > 2:
             warnings.warn('the time range is too long', UserWarning, stacklevel=2)
@@ -638,7 +617,7 @@ class epRetrieve(Retrieve):
         """
 
         if datapath is None:
-            datapath = _resolve_default_datapath('ep', 'WXT')
+            datapath = cls._resolve_default_datapath('ep', 'WXT')
 
         ff = FileFinder(local_dir=f'{datapath}/{obsid}')
 
@@ -686,7 +665,7 @@ class epRetrieve(Retrieve):
         """
 
         if datapath is None:
-            datapath = _resolve_default_datapath('ep', 'FXT')
+            datapath = cls._resolve_default_datapath('ep', 'FXT')
 
         ff = FileFinder(local_dir=f'{datapath}/{obsid}')
 
@@ -733,7 +712,7 @@ class epRetrieve(Retrieve):
         """
 
         if datapath is None:
-            datapath = _resolve_default_datapath('ep', 'FXT')
+            datapath = cls._resolve_default_datapath('ep', 'FXT')
 
         ff = FileFinder(local_dir=f'{datapath}/{obsid}')
 
@@ -760,6 +739,27 @@ class swiftRetrieve(Retrieve):
     """
 
     _XRT_MODES = ('wt', 'pc')
+
+    @staticmethod
+    def _decompress_gz_atomic(gz_path, out_path):
+        """Decompress ``gz_path`` to ``out_path`` atomically if absent."""
+
+        if os.path.exists(out_path):
+            return
+
+        out_dir = os.path.dirname(os.path.abspath(out_path))
+        temp_path = None
+        try:
+            with (
+                gzip.open(gz_path, 'rb') as src_file,
+                tempfile.NamedTemporaryFile(dir=out_dir, suffix='.tmp', delete=False) as dst_file,
+            ):
+                temp_path = dst_file.name
+                shutil.copyfileobj(src_file, dst_file)
+            os.replace(temp_path, out_path)
+        finally:
+            if temp_path is not None and os.path.exists(temp_path):
+                os.remove(temp_path)
 
     @classmethod
     def from_xrtobs(cls, obsid, mode, datapath=None):
@@ -790,7 +790,7 @@ class swiftRetrieve(Retrieve):
             raise ValueError("xrt mode only allowed to be 'wt' or 'pc'")
 
         if datapath is None:
-            datapath = _resolve_default_datapath('swift')
+            datapath = cls._resolve_default_datapath('swift')
 
         local_dir = datapath + '/' + obsid
 
@@ -798,7 +798,7 @@ class swiftRetrieve(Retrieve):
         evtgz = cls._find_latest(ff, f'sw{obsid}x{mode}*po_cl.evt.gz')
         if evtgz is not None:
             evt = evtgz[:-3]
-            _decompress_gz_atomic(evtgz, evt)
+            cls._decompress_gz_atomic(evtgz, evt)
         else:
             evt = None
 
@@ -843,7 +843,7 @@ class swiftRetrieve(Retrieve):
         """
 
         if datapath is None:
-            datapath = _resolve_default_datapath('swift')
+            datapath = cls._resolve_default_datapath('swift')
 
         local_dir = datapath + '/' + obsid
 
@@ -851,7 +851,7 @@ class swiftRetrieve(Retrieve):
         ufevtgz = cls._find_latest(ff, 'sw*bevshsp_uf.evt.gz')
         if ufevtgz is not None:
             ufevt = ufevtgz[:-3]
-            _decompress_gz_atomic(ufevtgz, ufevt)
+            cls._decompress_gz_atomic(ufevtgz, ufevt)
         else:
             ufevt = None
         aux = cls._find_latest(ff, 'sw*bevtr.fits.gz')

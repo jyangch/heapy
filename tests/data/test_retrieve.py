@@ -7,7 +7,7 @@ import pytest
 
 import heapy.data.retrieve as rtv_mod
 from heapy.data.retrieve import (
-    _extract_burst_yymm,
+    Retrieve,
     epRetrieve,
     gbmRetrieve,
     gecamRetrieve,
@@ -167,10 +167,10 @@ def test_wxt_ds9_parser_handles_exclusions_semicolons_and_rejects_sky_coords(tmp
 def test_burst_yymm_parsing_and_gbm_utc_dets_validation(tmp_path):
     """Verify burst ID date parsing, NaN window rejection, and GBM detector normalization."""
 
-    assert _extract_burst_yymm('GRB20240101A') == ('2024', '01')
-    assert _extract_burst_yymm('GRB240101A') == ('2024', '01')
-    assert _extract_burst_yymm('bn180703949') == ('2018', '07')
-    assert _extract_burst_yymm('bn200405123') == ('2020', '04')
+    assert Retrieve._extract_burst_yymm('GRB20240101A') == ('2024', '01')
+    assert Retrieve._extract_burst_yymm('GRB240101A') == ('2024', '01')
+    assert Retrieve._extract_burst_yymm('bn180703949') == ('2018', '07')
+    assert Retrieve._extract_burst_yymm('bn200405123') == ('2020', '04')
 
     with pytest.raises(ValueError, match='finite'):
         gbmRetrieve.from_utc(

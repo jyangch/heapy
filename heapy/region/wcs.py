@@ -40,29 +40,6 @@ def _resolve_sky_frame_spec(frame):
     raise ValueError(f'unsupported sky coordinate frame {frame!r}')
 
 
-def _make_astropy_frame(frame_name, equinox):
-    """Build an Astropy coordinate frame instance for ``frame_name`` and ``equinox``."""
-
-    if frame_name == 'icrs':
-        return ICRS()
-    if frame_name == 'galactic':
-        return Galactic()
-    if frame_name == 'fk5':
-        eq_val = 2000.0 if equinox is None else equinox
-
-        return FK5(equinox=f'J{eq_val}')
-    if frame_name == 'fk4':
-        eq_val = 1950.0 if equinox is None else equinox
-
-        return FK4(equinox=f'B{eq_val}')
-    if frame_name == 'fk4-no-e':
-        eq_val = 1950.0 if equinox is None else equinox
-
-        return FK4NoETerms(equinox=f'B{eq_val}')
-
-    raise ValueError(f'unsupported sky coordinate frame {frame_name!r}')
-
-
 def _tangent_offset_arcsec(lon0_deg, lat0_deg, lon_deg, lat_deg):
     """Project sky coordinates onto the orthographic tangent plane in arcsec.
 
@@ -203,6 +180,29 @@ class EventWCS:
             float(self.wcs.wcs.cdelt[self._lat_idx]),
         )
 
+    @staticmethod
+    def _make_astropy_frame(frame_name, equinox):
+        """Build an Astropy frame instance for ``frame_name`` and ``equinox``."""
+
+        if frame_name == 'icrs':
+            return ICRS()
+        if frame_name == 'galactic':
+            return Galactic()
+        if frame_name == 'fk5':
+            eq_val = 2000.0 if equinox is None else equinox
+
+            return FK5(equinox=f'J{eq_val}')
+        if frame_name == 'fk4':
+            eq_val = 1950.0 if equinox is None else equinox
+
+            return FK4(equinox=f'B{eq_val}')
+        if frame_name == 'fk4-no-e':
+            eq_val = 1950.0 if equinox is None else equinox
+
+            return FK4NoETerms(equinox=f'B{eq_val}')
+
+        raise ValueError(f'unsupported sky coordinate frame {frame_name!r}')
+
     def _transform_coords(self, lon_arr, lat_arr, src_frame, src_eq, dst_frame, dst_eq):
         """Transform spherical coordinate arrays between Astropy sky frames."""
 
@@ -215,8 +215,8 @@ class EventWCS:
         if not np.any(finite):
             return (lon_out, lat_out)
 
-        src_obj = _make_astropy_frame(src_frame, src_eq)
-        dst_obj = _make_astropy_frame(dst_frame, dst_eq)
+        src_obj = self._make_astropy_frame(src_frame, src_eq)
+        dst_obj = self._make_astropy_frame(dst_frame, dst_eq)
         coord = SkyCoord(
             lon_arr[finite] * u.deg,
             lat_arr[finite] * u.deg,

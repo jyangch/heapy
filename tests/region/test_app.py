@@ -1203,7 +1203,7 @@ def test_custom_psf_params_enabled_in_meta_and_disabled_in_wt(tmp_path):
 def test_parse_host_header_rejects_non_ascii_digits_with_403(tmp_path):
     """Reject non-ASCII Unicode digits in Host port with 403 instead of 500."""
 
-    assert ra._parse_host_header('127.0.0.1:\xb2\xb2') == (None, None)
+    assert ra._RegionRequestHandler._parse_host_header('127.0.0.1:\xb2\xb2') == (None, None)
 
     evt_path = _write_test_evt(tmp_path / 'host.evt')
     session = RegionSession(str(evt_path), allow_browse_dir=str(tmp_path), output_dir=str(tmp_path))
